@@ -7,13 +7,20 @@
 //! dispatcher of the runtime of a browser Worker ([`dispatch`]) runs the commands of its pages,
 //! as serializable data, on the facade.
 //!
-//! The core uses Tokio's tasks and the native file layer, so in WebAssembly the crate is empty.
-#![cfg(not(target_arch = "wasm32"))]
+//! In WebAssembly the client builds with the feature `wasm`, on the event loop of the browser and
+//! the file layer over its Origin Private File System, and the transport is the application's;
+//! without it, the crate is empty there. The transport over HTTP (`native`) is only outside
+//! WebAssembly.
+#![cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
 #![forbid(unsafe_code)]
 // What does not run in WebAssembly is called only from the runtime of the client (`rt`): the lint
 // that refuses it elsewhere holds for all the code of the crate but its unit tests, which run on
 // Tokio.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
+// In WebAssembly the client runs on the thread of its Worker, and the `Arc`s it shares in native
+// between threads hold what is not `Send` there: the transport, the metadata and the token
+// provider of the platform, over objects of JavaScript.
+#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 
 mod api;
 mod client;
@@ -21,7 +28,7 @@ mod config;
 pub mod dispatch;
 mod error;
 mod events;
-#[cfg(feature = "native")]
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod http_transport;
 mod metadata;
 mod rt;
@@ -34,9 +41,10 @@ pub use api::{ChangeStream, Direction, Key, RoomHandle, Row, Scan, TableHandle, 
 pub use client::{Client, RoomStatus};
 pub use config::{ClientConfig, Freshness};
 pub use error::{ClientError, Rejection, Violation};
-#[cfg(feature = "native")]
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use http_transport::{HttpTransport, HttpTransportConfig};
 pub use metadata::{FileMetadata, MemoryMetadata, MetadataStore, RoomMetadata};
+pub use rt::ClientConcurrencyBounds;
 pub use token::{TokenError, TokenProvider};
 pub use transport::{endpoint, EventBlocks, EventStream, TransportClient, TransportError};
 pub use worker::WorkerStatus;

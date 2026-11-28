@@ -19,6 +19,10 @@ crate-type = ["cdylib", "rlib"]
 zemdb-core = { path = "../../../crates/core" }
 # The file layer over the OPFS, which the suite `files` tests.
 zemdb-storage = { path = "../../../crates/storage" }
+# The client in wasm32, which the suite `client` tests, without the transport over HTTP.
+zemdb-client = { path = "../../../crates/client", default-features = false, features = ["wasm"] }
+async-trait = "0.1"
+base64 = "0.22"
 futures = "0.3"
 # The same version as in the Cargo.lock of the root, and as the CLI that the CI installs.
 wasm-bindgen = "=0.2.129"

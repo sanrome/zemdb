@@ -10,11 +10,14 @@ workspace = true
 
 [features]
 default = ["native"]
-# The transport over HTTP (`HttpTransport`), with `reqwest`, outside WebAssembly.
+# The transport over HTTP (`HttpTransport`), with `reqwest`, outside WebAssembly: in WebAssembly it
+# has no effect.
 native = ["dep:reqwest", "dep:http-body"]
+# The client in WebAssembly, on the event loop of the browser (`src/rt.rs`): without it, the crate
+# is empty in WebAssembly. Outside WebAssembly it has no effect.
+wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys", "dep:getrandom"]
 
-# The core uses Tokio's tasks and the native file layer: in WebAssembly the crate is empty.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[dependencies]
 zemdb-core = { workspace = true }
 zemdb-storage = { workspace = true }
 async-trait = { workspace = true }
@@ -23,15 +26,29 @@ bincode = { workspace = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true }
 futures = { workspace = true }
-http-body = { workspace = true, optional = true }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+http-body = { workspace = true, optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"], optional = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
-[dev-dependencies]
+# In WebAssembly Tokio has no runtime: only its locks and channels, and `select!`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1.49", default-features = false, features = ["sync", "macros"] }
+# The randomness of `rt::random_uuid`, from `crypto.getRandomValues`, as in the storage.
+getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
+# The tasks, the timers, the clock and the wall clock of `rt`. The version of wasm-bindgen is the
+# one of the CLI of the browser harness (tools/browser/build.sh).
+wasm-bindgen = { version = "0.2.129", optional = true }
+wasm-bindgen-futures = { version = "0.4.79", optional = true }
+js-sys = { version = "0.3.106", optional = true }
+web-sys = { version = "0.3.106", features = ["Performance"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zemdb-server = { path = "../server" }
 axum = { workspace = true }
 blake3 = { workspace = true }
@@ -40,7 +57,13 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.4", features = ["util"] }
 
-# The reference app, which reaches its server with the transport over HTTP (`native`).
+# The unit tests of `rt` in wasm32 (`cargo test --target wasm32-unknown-unknown -p zemdb-client
+# --no-default-features --features wasm --lib`), which run in a dedicated Worker of a browser with
+# the `wasm-bindgen-test-runner` of `.cargo/config.toml`: the version of the lock of the browser
+# harness.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3.79"
+
 [[example]]
 name = "ranking"
 required-features = ["native"]

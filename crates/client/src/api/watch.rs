@@ -1,13 +1,14 @@
 //! `watch`: the stream of the values of a read of the replica, which its subscription
 //! reads again once the applier marks it after a change, and emits only when they change.
 
-use futures::stream::{BoxStream, Stream, StreamExt};
+use futures::stream::{Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use super::{Key, RoomHandle, Row, Scan, TableHandle};
 use crate::client::Subscription;
+use crate::rt::{self, BoxStream, MaybeSend};
 use crate::ClientError;
 
 /// The values of a [`watch`](TableHandle::watch) or a [`watch_scan`](TableHandle::watch_scan):
@@ -27,6 +28,8 @@ use crate::ClientError;
 /// its worker in `Live` ([`RoomHandle::set_freshness`](super::RoomHandle::set_freshness)): its
 /// first stream asks the worker for `Live`, and dropping its last one for `Periodic`, at once
 /// and without waiting, also without a runtime.
+///
+/// `Send`, except in WebAssembly, where the client runs on the thread of its Worker.
 pub struct ChangeStream<T> {
     values: BoxStream<'static, Result<T, ClientError>>,
     /// Dropped after `values`, once the subscription is out of the room.
@@ -56,10 +59,13 @@ pub(super) enum Watch {
     Rows(Scan),
 }
 
-impl<T: Clone + PartialEq + Send + 'static> ChangeStream<T> {
+impl<T: Clone + PartialEq + 'static> ChangeStream<T> {
     /// The stream of `watch` of `table`, whose value is `value` of the rows it reads. Its
     /// subscription is entered now, before its first read.
-    pub(super) fn new(table: TableHandle, watch: Watch, value: fn(Vec<Row>) -> T) -> Self {
+    pub(super) fn new(table: TableHandle, watch: Watch, value: fn(Vec<Row>) -> T) -> Self
+    where
+        T: MaybeSend,
+    {
         let room = table.room().clone();
         let subscription = room.client().core().subscribe(room.room_id());
         room.client().tune(room.room_id());
@@ -75,7 +81,7 @@ impl<T: Clone + PartialEq + Send + 'static> ChangeStream<T> {
             Some((next, watcher))
         });
         Self {
-            values: values.fuse().boxed(),
+            values: rt::boxed(values.fuse()),
             _tuned: Tuned(room),
         }
     }

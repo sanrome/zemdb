@@ -273,6 +273,6 @@ pub(super) fn no_engine(table: &str, column: &str) -> ClientError {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "tests/crypto.rs"]
 mod tests;
