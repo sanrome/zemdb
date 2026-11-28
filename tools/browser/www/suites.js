@@ -75,18 +75,43 @@ export const suites = {
     { closePeer: true },
     { run: 'engine_dropped' },
   ],
+  // The client of the SDK in wasm32, on the engine and the metadata of the OPFS, with a transport
+  // of the steps that answers with frames: a room that registers, syncs and writes, a write
+  // dropped by its caller and a `watch`, and after the reload the room that opens without network;
+  // the timers of the browser (the heartbeats, the deadline of a write and their backoffs, and the
+  // worker stopped); and the metadata saved again after the reload and after a save that failed.
+  client: [
+    { run: 'client_open' },
+    { run: 'client_dropped_write' },
+    { run: 'client_watch' },
+    { reload: true },
+    { run: 'client_after_reload' },
+    { run: 'client_heartbeats' },
+    { run: 'client_write_deadline' },
+    { run: 'client_stop' },
+    { run: 'client_metadata_save' },
+    { reload: true },
+    { run: 'client_metadata_after_reload' },
+  ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
   // that its steps have the time of a page of their own; `quota` in Chromium, in another context
-  // whose quota it makes small; the other three in its self-check, which checks that a step that
-  // fails, in either page, or that panics, fails the run with its name and its error.
+  // whose quota it makes small (a room of the client, the quota filled, and after the reload the
+  // room that does not open and its discard, which frees room; then a write over the quota); the
+  // other three in its self-check, which checks that a step that fails, in either page, or that
+  // panics, fails the run with its name and its error.
   isolation: [{ run: 'reload_isolated' }],
   rooms: [{ run: 'engine_rooms_10' }, { run: 'engine_rooms_30' }, { run: 'engine_rooms_60' }],
-  quota: [{ run: 'handles_quota' }],
+  quota: [
+    { run: 'client_quota' },
+    { reload: true },
+    { run: 'client_quota_full' },
+    { run: 'handles_quota' },
+  ],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],
   panics: [{ run: 'panics_on_purpose' }],
 };
 
 // The suites of a page whose URL names none.
-export const defaults = ['reload', 'tabs', 'server', 'files', 'handles', 'engine'];
+export const defaults = ['reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client'];

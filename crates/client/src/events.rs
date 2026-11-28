@@ -284,6 +284,6 @@ fn decode_ops(data: &str) -> Result<OpsEvent, EventError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "tests/events.rs"]
 mod tests;
