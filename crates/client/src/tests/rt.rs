@@ -205,6 +205,16 @@ async fn a_timeout_counts_from_its_call() {
     assert_eq!(now(), polled);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_timeout_polls_its_future_before_its_deadline() {
+    // Its deadline came already, and its future is ready: it gives what its future gives, as in
+    // WebAssembly.
+    assert_eq!(timeout_at(now(), async { 7 }).await, Ok(7));
+    assert_eq!(timeout(Duration::ZERO, async { 7 }).await, Ok(7));
+    let late = timeout(Duration::ZERO, std::future::pending::<()>()).await;
+    assert_eq!(late, Err(Elapsed));
+}
+
 #[test]
 fn a_random_uuid_is_of_version_4_and_at_random() {
     let ids: HashSet<u128> = (0..1000).map(|_| random_uuid()).collect();

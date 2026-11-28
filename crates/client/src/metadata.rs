@@ -8,9 +8,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use zemdb_core::{RoomId, Schema, SchemaId};
-use zemdb_storage::files::{NativeFiles, RoomFile, RoomFiles};
+use zemdb_storage::files::{PlatformFiles, RoomFile, RoomFiles};
 
 use crate::rt::{self, MaybeSend};
+use crate::ClientConcurrencyBounds;
 
 /// The metadata of the replica of a room, which describe all of its data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +25,10 @@ pub struct RoomMetadata {
 }
 
 /// Where a client keeps its durable metadata: the device id and the metadata of each room.
-#[async_trait]
-pub trait MetadataStore: Debug + Send + Sync {
+/// `Send + Sync`, except in WebAssembly ([`ClientConcurrencyBounds`]).
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait MetadataStore: Debug + ClientConcurrencyBounds {
     /// Takes the store for a client until [`close`](Self::close), and returns the device id,
     /// generating and saving one the first time. Fails if another client holds the store. An
     /// error reading the device id is an error, never a missing id.
@@ -75,7 +78,7 @@ pub trait MetadataStore: Debug + Send + Sync {
 /// waiting, after the operations before it: none lands after a later one, and the lock of
 /// `client.lock` is released only once the last one ended.
 #[derive(Debug)]
-pub struct FileMetadata<F: RoomFiles = NativeFiles> {
+pub struct FileMetadata<F: RoomFiles = PlatformFiles> {
     files: Arc<F>,
     dir: PathBuf,
     state: Arc<tokio::sync::Mutex<State<F>>>,
@@ -111,9 +114,11 @@ enum Known {
 type Held<F> = tokio::sync::OwnedMutexGuard<State<F>>;
 
 impl FileMetadata {
-    /// The metadata in `dir`, on the file system of the process.
+    /// The metadata in `dir`, on the file layer of the platform (`PlatformFiles`, that of
+    /// `DiskStorageEngine::new`): natively the file system of the process, and in WebAssembly the
+    /// Origin Private File System, where `dir` is relative to its root.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self::with_files(dir, NativeFiles)
+        Self::with_files(dir, PlatformFiles::default())
     }
 }
 
@@ -203,7 +208,8 @@ struct Device {
     device_id: u128,
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl<F: RoomFiles> MetadataStore for FileMetadata<F> {
     async fn open(&self) -> io::Result<u128> {
         let (lock, device_id) = self
@@ -307,7 +313,8 @@ pub struct MemoryMetadata {
     rooms: Mutex<HashMap<RoomId, RoomMetadata>>,
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl MetadataStore for MemoryMetadata {
     async fn open(&self) -> io::Result<u128> {
         Ok(rt::random_uuid())

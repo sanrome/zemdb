@@ -290,6 +290,6 @@ fn owner_given(table: &TableSchema, owner: &ColumnDef) -> ClientError {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "tests/write.rs"]
 mod tests;
