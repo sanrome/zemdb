@@ -1,0 +1,9 @@
+{"case":"fsync","k":1,"tps":3654.634307,"latency_ms":0.274}
+{"case":"fsync","k":8,"tps":14046.964089,"latency_ms":0.570}
+{"case":"fsync","k":64,"tps":20592.243322,"latency_ms":3.108}
+{"case":"async","k":1,"tps":14705.160343,"latency_ms":0.068}
+{"case":"async","k":8,"tps":41152.847264,"latency_ms":0.194}
+{"case":"async","k":64,"tps":35096.475300,"latency_ms":1.824}
+{"case":"tmpfs","k":1,"tps":16803.825955,"latency_ms":0.060}
+{"case":"tmpfs","k":8,"tps":43137.275163,"latency_ms":0.185}
+{"case":"tmpfs","k":64,"tps":33213.462288,"latency_ms":1.927}
