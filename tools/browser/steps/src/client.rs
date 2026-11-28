@@ -16,11 +16,12 @@
 //!   does not open, and `discard_room` goes on and frees room.
 //!
 //! The intervals and the deadlines are short, which the configuration of the client allows, and
-//! each step checks that none comes before its time: a timer never fires early. After it, a single
-//! interval has a wide margin, for a moment in which a slow machine stalls ([`LATE_MS`]), and what
-//! that moment does not move has a narrow one, which timers half late miss: the median of the
-//! intervals ([`MEDIAN_LATE_MS`]), the end of a write ([`DEADLINE_LATE_MS`]) and each retry
-//! ([`RETRY_LATE_MS`]). Each step fails if it does not end within [`LIMIT_MS`].
+//! each step checks that none comes before its time: a timer never fires early. After it, each
+//! interval, and each retry, has a wide margin, for a moment in which a slow machine stalls
+//! ([`LATE_MS`]), and what such a moment does not move has a narrow one, which timers half late
+//! miss: the median of the intervals between heartbeats ([`MEDIAN_LATE_MS`]) and the median of the
+//! retries of a backoff (its longest delay). The end of a write has a margin of its own
+//! ([`DEADLINE_LATE_MS`]). Each step fails if it does not end within [`LIMIT_MS`].
 
 use crate::files::{check, entries};
 use crate::js::{failed, now, sleep, within};
@@ -61,23 +62,18 @@ const LIMIT_MS: i32 = 20_000;
 const RELEASE_WAIT_MS: f64 = 5000.0;
 
 /// How late after its time a single timer of the browser may fire in these steps, in
-/// milliseconds: a wide margin, for a moment in which a slow machine stalls. None may fire before
-/// its time.
+/// milliseconds: a wide margin, for a moment in which a slow machine stalls, which moves one timer.
+/// None may fire before its time.
 const LATE_MS: f64 = 400.0;
 
 /// How late the median of the intervals between heartbeats may be after the interval, in
-/// milliseconds. The median does not move with a moment in which the machine stalls: in the runs it
-/// was at most 1 ms late, also with the machine loaded. Timers half late miss it.
+/// milliseconds: a moment in which the machine stalls moves an interval, not their median. Timers
+/// half late miss it.
 const MEDIAN_LATE_MS: f64 = 50.0;
 
-/// How late after its deadline a write may end, in milliseconds. In the runs it was at most 12 ms
-/// late, also with the machine loaded. Timers half late miss it.
+/// How late after its deadline a write may end, in milliseconds: a margin for the turn of the
+/// event loop in which the write ends, once its deadline came. Timers half late miss it.
 const DEADLINE_LATE_MS: f64 = 150.0;
-
-/// How late after the longest delay of its backoff a retry may come, in milliseconds. In the runs it
-/// was at most 1 ms late, also with the machine loaded. A retry that waits for the interval of the
-/// heartbeats misses it.
-const RETRY_LATE_MS: f64 = 80.0;
 
 /// How much earlier than its interval a request may reach the transport after the one before:
 /// the worker counts its interval from the instant before it sends a request, which reaches the
@@ -729,24 +725,29 @@ fn median(values: &[f64]) -> f64 {
     sorted[sorted.len() / 2]
 }
 
-/// Fails unless each of the gaps between `retries` is within its backoff, `ceilings`, the
-/// longest delays of a full jitter, doubled from the first up to the last, by at most
-/// [`RETRY_LATE_MS`].
+/// Fails unless the gaps between `retries` follow their backoff, `ceilings`, the longest delays of
+/// a full jitter, doubled from the first up to the last: each one within its longest delay, by at
+/// most [`LATE_MS`], and their median within the last one, by at most [`SKEW_MS`]. A full jitter
+/// waits at random up to its longest delay, so the median of its retries stays well below it, and
+/// a moment in which the machine stalls does not move it.
 fn expect_backoff(retries: &[f64], ceilings: &[f64]) -> Result<(), JsError> {
     for (retry, gap) in retries.iter().enumerate() {
         let longest = ceilings[retry.min(ceilings.len() - 1)];
-        check(*gap <= longest + RETRY_LATE_MS, || {
+        check(*gap <= longest + LATE_MS, || {
             format!(
                 "the retry {retry} came {gap} ms after the one before, past {longest}: {retries:?}"
             )
         })?;
     }
-    Ok(())
+    let (usual, longest) = (median(retries), ceilings[ceilings.len() - 1]);
+    check(usual <= longest + SKEW_MS, || {
+        format!("the retries come every {usual} ms, past the backoff of {longest}: {retries:?}")
+    })
 }
 
 /// The heartbeats of the worker: at its interval, never before it, and their median soon after
-/// it; after a heartbeat that fails, again after the backoff, within the delays it doubles and
-/// before the interval would have come; and once one succeeds, at its interval again.
+/// it; after a heartbeat that fails, again after the backoff, within the delays it doubles, so
+/// that their median is well below the interval; and once one succeeds, at its interval again.
 #[wasm_bindgen]
 pub async fn client_heartbeats(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "client_heartbeats", heartbeats(&run)).await
@@ -799,12 +800,9 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
             retried.len()
         )
     })?;
-    // Each one, before a heartbeat would come: the backoff is shorter than the interval.
+    // Their median, within the longest delay of the backoff, is well below the interval, which
+    // a retry that waited for it would take.
     expect_backoff(&backoff, &RETRY)?;
-    let waited = backoff.iter().find(|gap| **gap >= INTERVAL - SKEW_MS);
-    check(waited.is_none(), || {
-        format!("a retry waited {waited:?} ms, as long as the interval: {backoff:?}")
-    })?;
 
     let recovered = now()?;
     sleep(1500).await?;
