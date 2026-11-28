@@ -16,9 +16,11 @@
 //!   does not open, and `discard_room` goes on and frees room.
 //!
 //! The intervals and the deadlines are short, which the configuration of the client allows, and
-//! each step checks that none comes before its time: a timer never fires early. Their tolerances
-//! after it are wide, so that a slow machine does not fail them. Each step fails if it does not
-//! end within [`LIMIT_MS`].
+//! each step checks that none comes before its time: a timer never fires early. After it, a single
+//! interval has a wide margin, for a moment in which a slow machine stalls ([`LATE_MS`]), and what
+//! that moment does not move has a narrow one, which timers half late miss: the median of the
+//! intervals ([`MEDIAN_LATE_MS`]), the end of a write ([`DEADLINE_LATE_MS`]) and each retry
+//! ([`RETRY_LATE_MS`]). Each step fails if it does not end within [`LIMIT_MS`].
 
 use crate::files::{check, entries};
 use crate::js::{failed, now, sleep, within};
@@ -58,9 +60,24 @@ const LIMIT_MS: i32 = 20_000;
 /// releases on its own time, in milliseconds.
 const RELEASE_WAIT_MS: f64 = 5000.0;
 
-/// How late after its time a timer of the browser may fire in these steps, in milliseconds: a
-/// wide margin, for a slow machine. None may fire before it.
+/// How late after its time a single timer of the browser may fire in these steps, in
+/// milliseconds: a wide margin, for a moment in which a slow machine stalls. None may fire before
+/// its time.
 const LATE_MS: f64 = 400.0;
+
+/// How late the median of the intervals between heartbeats may be after the interval, in
+/// milliseconds. The median does not move with a moment in which the machine stalls: in the runs it
+/// was at most 1 ms late, also with the machine loaded. Timers half late miss it.
+const MEDIAN_LATE_MS: f64 = 50.0;
+
+/// How late after its deadline a write may end, in milliseconds. In the runs it was at most 12 ms
+/// late, also with the machine loaded. Timers half late miss it.
+const DEADLINE_LATE_MS: f64 = 150.0;
+
+/// How late after the longest delay of its backoff a retry may come, in milliseconds. In the runs it
+/// was at most 1 ms late, also with the machine loaded. A retry that waits for the interval of the
+/// heartbeats misses it.
+const RETRY_LATE_MS: f64 = 80.0;
 
 /// How much earlier than its interval a request may reach the transport after the one before:
 /// the worker counts its interval from the instant before it sends a request, which reaches the
@@ -452,8 +469,8 @@ fn engine(dir: &Path) -> Result<DiskStorageEngine, JsError> {
         .map_err(|err| JsError::new(&format!("DiskStorageEngine::new: {err}")))
 }
 
-/// Retries `open` while it fails with `Storage`, for the files of a Worker that ended, which the
-/// browser releases on its own time.
+/// Retries `open` while it fails because a file of a Worker that ended is still taken, which the
+/// browser releases on its own time ([`taken`]); any other error fails at once.
 async fn released<T, F>(what: &str, mut open: impl FnMut() -> F) -> Result<T, JsError>
 where
     F: Future<Output = Result<T, ClientError>>,
@@ -462,7 +479,7 @@ where
     loop {
         match open().await {
             Ok(opened) => return Ok(opened),
-            Err(ClientError::Storage(_)) if now()? < deadline => sleep(20).await?,
+            Err(ClientError::Storage(err)) if taken(&err) && now()? < deadline => sleep(20).await?,
             Err(err) => return Err(client(what)(err)),
         }
     }
@@ -713,11 +730,12 @@ fn median(values: &[f64]) -> f64 {
 }
 
 /// Fails unless each of the gaps between `retries` is within its backoff, `ceilings`, the
-/// longest delays of a full jitter, doubled from the first up to the last.
+/// longest delays of a full jitter, doubled from the first up to the last, by at most
+/// [`RETRY_LATE_MS`].
 fn expect_backoff(retries: &[f64], ceilings: &[f64]) -> Result<(), JsError> {
     for (retry, gap) in retries.iter().enumerate() {
         let longest = ceilings[retry.min(ceilings.len() - 1)];
-        check(*gap <= longest + LATE_MS, || {
+        check(*gap <= longest + RETRY_LATE_MS, || {
             format!(
                 "the retry {retry} came {gap} ms after the one before, past {longest}: {retries:?}"
             )
@@ -726,9 +744,9 @@ fn expect_backoff(retries: &[f64], ceilings: &[f64]) -> Result<(), JsError> {
     Ok(())
 }
 
-/// The heartbeats of the worker: at its interval, never before it; after a heartbeat that fails,
-/// again after the backoff, within the delays it doubles; and once one succeeds, at its interval
-/// again.
+/// The heartbeats of the worker: at its interval, never before it, and their median soon after
+/// it; after a heartbeat that fails, again after the backoff, within the delays it doubles and
+/// before the interval would have come; and once one succeeds, at its interval again.
 #[wasm_bindgen]
 pub async fn client_heartbeats(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "client_heartbeats", heartbeats(&run)).await
@@ -761,8 +779,12 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
         )
     })?;
     let usual = median(&every);
-    check(usual <= INTERVAL + LATE_MS, || {
+    check(usual <= INTERVAL + MEDIAN_LATE_MS, || {
         format!("the heartbeats come every {usual} ms, not every {INTERVAL}: {every:?}")
+    })?;
+    let late = every.iter().find(|gap| **gap > INTERVAL + LATE_MS);
+    check(late.is_none(), || {
+        format!("a heartbeat came {late:?} ms after the one before, past its interval: {every:?}")
     })?;
 
     frames.fail(beat, true);
@@ -777,7 +799,12 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
             retried.len()
         )
     })?;
+    // Each one, before a heartbeat would come: the backoff is shorter than the interval.
     expect_backoff(&backoff, &RETRY)?;
+    let waited = backoff.iter().find(|gap| **gap >= INTERVAL - SKEW_MS);
+    check(waited.is_none(), || {
+        format!("a retry waited {waited:?} ms, as long as the interval: {backoff:?}")
+    })?;
 
     let recovered = now()?;
     sleep(1500).await?;
@@ -797,9 +824,9 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
 }
 
 /// The deadline of a write of the core: one whose commit gets no response is cut at its deadline,
-/// never before, and is uncertain; one whose commits fail at once retries them with its backoff,
-/// within the delays it doubles, sends none after the deadline, and ends there; and a write after
-/// them goes.
+/// never before and soon after it, and is uncertain; one whose commits fail at once retries them
+/// with its backoff, within the delays it doubles, sends none after the deadline, and ends soon
+/// after it; and a write after them goes.
 #[wasm_bindgen]
 pub async fn client_write_deadline(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "client_write_deadline", write_deadline(&run)).await
@@ -829,9 +856,14 @@ async fn write_deadline(run: &str) -> Result<(), JsError> {
     check(matches!(written, Err(ClientError::OutcomeUnknown)), || {
         format!("a write without a response gave {written:?}")
     })?;
-    check((DEADLINE..DEADLINE + LATE_MS).contains(&unanswered), || {
-        format!("a write without a response took {unanswered} ms, with a deadline of {DEADLINE} ms")
-    })?;
+    check(
+        (DEADLINE..DEADLINE + DEADLINE_LATE_MS).contains(&unanswered),
+        || {
+            format!(
+                "a write without a response took {unanswered} ms, with a deadline of {DEADLINE} ms"
+            )
+        },
+    )?;
     check(frames.held() == (0, 1), || {
         format!(
             "of the commits held, (waiting, dropped) is {:?}",
@@ -847,9 +879,14 @@ async fn write_deadline(run: &str) -> Result<(), JsError> {
     check(matches!(written, Err(ClientError::OutcomeUnknown)), || {
         format!("a write whose commits fail gave {written:?}")
     })?;
-    check((DEADLINE..DEADLINE + LATE_MS).contains(&failing), || {
-        format!("a write whose commits fail took {failing} ms, with a deadline of {DEADLINE} ms")
-    })?;
+    check(
+        (DEADLINE..DEADLINE + DEADLINE_LATE_MS).contains(&failing),
+        || {
+            format!(
+                "a write whose commits fail took {failing} ms, with a deadline of {DEADLINE} ms"
+            )
+        },
+    )?;
     let attempts = frames.times(commit, started);
     let late = attempts.iter().find(|at| **at - started >= DEADLINE);
     check(late.is_none(), || {
@@ -920,9 +957,8 @@ async fn stop(run: &str) -> Result<(), JsError> {
         .status(room_id.clone())
         .await
         .map_err(client("status"))?;
-    let running = status.worker.as_ref().map(|worker| worker.running);
-    check(running != Some(true), || {
-        "the worker runs once stopped".to_string()
+    check(status.worker.is_none(), || {
+        format!("the room has a worker once stopped: {:?}", status.worker)
     })?;
     let beats = frames.count(ClientMessageKind::Heartbeat);
     sleep((3.0 * INTERVAL) as i32).await?;
@@ -1033,7 +1069,7 @@ async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
         match metadata_store.open().await {
             Ok(_) => break,
             // `client.lock` of the Worker that ended, which the browser releases on its own time.
-            Err(_) if now()? < deadline => sleep(20).await?,
+            Err(err) if taken(&err.to_string()) && now()? < deadline => sleep(20).await?,
             Err(err) => return Err(store("open")(err)),
         }
     }
@@ -1186,7 +1222,7 @@ async fn quota_full(run: &str) -> Result<(), JsError> {
         let room_id = opened.clone();
         async move {
             match opening.room(room_id).await {
-                // A file of the Worker that ended, still taken.
+                // A file of the Worker that ended, still taken, which `released` retries.
                 Err(ClientError::Storage(err)) if taken(&err) => Err(ClientError::Storage(err)),
                 Err(err) => Ok(err),
                 Ok(_) => Err(ClientError::Config(

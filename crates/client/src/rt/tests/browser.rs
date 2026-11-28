@@ -1,8 +1,9 @@
 //! The unit tests of the runtime of the client in WebAssembly, in a dedicated Worker of a browser
 //! with `wasm-bindgen-test`: what the steps of the browser harness do not reach. The tasks, cut or
-//! dropped; the timers, which sleep again when they fire early, wait at most the longest
-//! `setTimeout`, and are cleared with their handlers once dropped; a deadline that does not fit in
-//! the clock; and the clock, the randomness and the wall clock of the browser.
+//! dropped; the timers, which sleep again when they fire early, wake soon after their deadline,
+//! wait at most the longest `setTimeout`, and are cleared with their handlers once dropped; a
+//! timeout, which polls its future first; a deadline that does not fit in the clock; and the
+//! clock, the randomness and the wall clock of the browser.
 
 use super::*;
 use futures::task::noop_waker_ref;
@@ -113,6 +114,8 @@ async fn cutting_a_task_stops_it_at_its_next_await_and_drops_what_it_holds() {
     running.await.unwrap();
     assert!(!task.is_finished());
     task.abort();
+    // It ends once the event loop runs it again, not in the call.
+    assert!(!task.is_finished());
     // What would wake it, once it was cut.
     let _ = go.send(());
     let mut task = task;
@@ -168,6 +171,35 @@ async fn a_sleep_until_wakes_at_its_deadline_and_never_before() {
     let start = now();
     sleep(Duration::from_millis(30)).await;
     assert!(now().saturating_duration_since(start) >= Duration::from_millis(30));
+}
+
+#[wasm_bindgen_test]
+async fn a_sleep_wakes_soon_after_its_deadline() {
+    // A margin wide enough for a busy machine, and narrow enough that a timer half late misses it.
+    let late = Duration::from_millis(100);
+    let deadline = now() + Duration::from_millis(300);
+    sleep_until(deadline).await;
+    let woke = now().saturating_duration_since(deadline);
+    assert!(woke < late, "it woke {woke:?} after its deadline");
+    let start = now();
+    let ended = timeout(Duration::from_millis(300), std::future::pending::<()>()).await;
+    assert_eq!(ended, Err(Elapsed));
+    let took = now().saturating_duration_since(start);
+    let expected = Duration::from_millis(300)..Duration::from_millis(300) + late;
+    assert!(
+        expected.contains(&took),
+        "a timeout of 300 ms took {took:?}"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn a_timeout_polls_its_future_before_its_deadline() {
+    // Its deadline came already, and its future is ready: it gives what its future gives, as the
+    // timeout of Tokio does.
+    assert_eq!(timeout_at(now(), async { 7 }).await, Ok(7));
+    assert_eq!(timeout(Duration::ZERO, async { 7 }).await, Ok(7));
+    let late = timeout(Duration::ZERO, std::future::pending::<()>()).await;
+    assert_eq!(late, Err(Elapsed));
 }
 
 #[wasm_bindgen_test]

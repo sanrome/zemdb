@@ -124,17 +124,28 @@ where
     let (given, output) = oneshot::channel();
     let (cut, registration) = AbortHandle::new_pair();
     let ended = Rc::new(Cell::new(false));
-    let ending = Rc::clone(&ended);
+    let ending = Ending(Rc::clone(&ended));
     wasm_bindgen_futures::spawn_local(async move {
+        // Dropped last, once what the task holds was dropped, however it ends.
+        let _ending = ending;
         // Dropped once this statement ends: a task that was cut drops what it holds there.
         let output = Abortable::new(future, registration).await;
         if let Ok(output) = output {
             // The receiver is gone if nobody waits any more: the task ran to its end all the same.
             drop(given.send(output));
         }
-        ending.set(true);
     });
     Task { output, cut, ended }
+}
+
+/// Marks its task ended once dropped: when the task returned or was cut, and also if the event
+/// loop dropped it before its end.
+struct Ending(Rc<Cell<bool>>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
 }
 
 /// Runs `work`, work of the CPU, in place: WebAssembly has no threads, so it holds the event loop
