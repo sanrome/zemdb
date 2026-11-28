@@ -45,8 +45,7 @@ impl State {
     }
 }
 
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl TokenProvider for PageTokens {
     async fn token(&self, client_id: &ClientId, room_id: &RoomId) -> Result<String, TokenError> {
         let no_token = || TokenError("The page gave no token".to_string());
@@ -74,6 +73,6 @@ impl TokenProvider for PageTokens {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "tests/token.rs"]
 mod tests;

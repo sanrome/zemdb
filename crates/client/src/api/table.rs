@@ -578,6 +578,6 @@ fn named(columns: &[String], row: CompactRow) -> Row {
     columns.iter().map(value).collect()
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "tests/table.rs"]
 mod tests;

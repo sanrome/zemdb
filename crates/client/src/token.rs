@@ -4,8 +4,6 @@ use base64::Engine;
 use std::fmt::Debug;
 use zemdb_core::{ClientId, RoomId};
 
-use crate::ClientConcurrencyBounds;
-
 /// Where the client gets a new token of a room: the application, whose backend issues them. The
 /// client asks for one when the server refuses the token of a room (`Unauthorized`), and before
 /// the next request of a room after the server forbade its token (`Forbidden`).
@@ -16,11 +14,8 @@ use crate::ClientConcurrencyBounds;
 /// (60 s) and drops it, and the request goes on as without a new token. If the registration is
 /// one of the worker of the room, a discard from inside it stops that worker first, which drops
 /// the registration with the discard in it: nothing is discarded, and the room has no worker.
-///
-/// `Send + Sync`, except in WebAssembly ([`ClientConcurrencyBounds`]).
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-pub trait TokenProvider: Debug + ClientConcurrencyBounds {
+#[async_trait]
+pub trait TokenProvider: Debug + Send + Sync {
     /// A new token of `client_id` for `room_id`, as the backend issues them.
     async fn token(&self, client_id: &ClientId, room_id: &RoomId) -> Result<String, TokenError>;
 }
@@ -57,6 +52,6 @@ pub(crate) fn issued_to(token: &str, client_id: &ClientId) -> bool {
         && id(client).is_some_and(|client| client == client_id.as_str().as_bytes())
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "tests/token.rs"]
 mod tests;

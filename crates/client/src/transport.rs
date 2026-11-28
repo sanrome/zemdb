@@ -5,13 +5,9 @@ use std::fmt::{self, Debug};
 use std::pin::Pin;
 use zemdb_core::{encode_message, ClientMessage, ErrorCode, RoomId, ServerMessage};
 
-use crate::ClientConcurrencyBounds;
-
-/// How the client reaches the server. `Send + Sync`, except in WebAssembly
-/// ([`ClientConcurrencyBounds`]).
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-pub trait TransportClient: Debug + ClientConcurrencyBounds {
+/// How the client reaches the server.
+#[async_trait]
+pub trait TransportClient: Debug + Send + Sync {
     /// Sends `message` to the Data Plane endpoint of its kind ([`endpoint`]), with `token` as
     /// its bearer token, and returns the bytes of the response, whatever its HTTP status: every
     /// Data Plane response is a frame, which the client decodes. A registration also carries
@@ -37,13 +33,8 @@ pub trait TransportClient: Debug + ClientConcurrencyBounds {
 }
 
 /// The body of an open event stream, in the blocks of bytes the transport receives: an error
-/// ends it. `Send`, except in WebAssembly, where the objects of JavaScript are not.
-#[cfg(not(target_arch = "wasm32"))]
+/// ends it.
 pub type EventBlocks = Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>> + Send>>;
-/// The body of an open event stream, in the blocks of bytes the transport receives: an error
-/// ends it. `Send`, except in WebAssembly, where the objects of JavaScript are not.
-#[cfg(target_arch = "wasm32")]
-pub type EventBlocks = Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>>>>;
 
 /// What the server answered to opening an event stream ([`TransportClient::events`]).
 pub enum EventStream {

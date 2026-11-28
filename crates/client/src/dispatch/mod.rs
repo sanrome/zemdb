@@ -25,24 +25,16 @@ pub use command::{
 };
 pub use token::PageTokens;
 
-use crate::rt::{self, MaybeSend};
-use crate::{ClientConcurrencyBounds, ClientError, ZemdbClient};
+use crate::{rt, ClientError, ZemdbClient};
 use subscription::Watcher;
 
 /// What a command gives.
 type Outcome = Result<Answer, ClientError>;
 
-/// What publishes the replies and the notices of a dispatcher.
-trait Publish: Fn(Message) + ClientConcurrencyBounds {}
-
-impl<T: Fn(Message) + ClientConcurrencyBounds> Publish for T {}
-
 /// What opens the client of a dispatcher: the platform, which builds the storage engine, the
-/// metadata and the transport over what the configuration names. `Send + Sync`, except in
-/// WebAssembly ([`ClientConcurrencyBounds`]).
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-pub trait Platform: ClientConcurrencyBounds {
+/// metadata and the transport over what the configuration names.
+#[async_trait]
+pub trait Platform: Send + Sync {
     /// Opens the client of `config`, as [`ZemdbClient::open`] does, with `tokens` as its token
     /// provider, which asks the pages for the tokens.
     async fn open(
@@ -76,7 +68,7 @@ pub struct Dispatcher {
 /// The state of a dispatcher, which its tasks share.
 struct Shared {
     platform: Box<dyn Platform>,
-    publish: Box<dyn Publish>,
+    publish: Box<dyn Fn(Message) + Send + Sync>,
     /// Held by an open and by a shutdown: an open is refused while another one or a shutdown is
     /// in flight, and a shutdown waits for the open in flight.
     life: Arc<tokio::sync::Mutex<()>>,
@@ -111,11 +103,10 @@ struct State {
 
 impl Dispatcher {
     /// A dispatcher whose client `platform` opens, which publishes its replies and its notices
-    /// with `publish`, without holding any lock: `publish` may dispatch a command. `publish` is
-    /// `Send + Sync`, except in WebAssembly ([`ClientConcurrencyBounds`]).
+    /// with `publish`, without holding any lock: `publish` may dispatch a command.
     pub fn new(
         platform: impl Platform + 'static,
-        publish: impl Fn(Message) + ClientConcurrencyBounds + 'static,
+        publish: impl Fn(Message) + Send + Sync + 'static,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -127,8 +118,7 @@ impl Dispatcher {
         }
     }
 
-    /// Runs `command` in a task of its own (in native, of the Tokio runtime it is called in; in
-    /// WebAssembly, of the event loop of the browser), and publishes
+    /// Runs `command` in a task of its own, of the Tokio runtime it is called in, and publishes
     /// its reply once it ends. A command that does not reach the client (a `ClientId`, or a
     /// command on a room before the open or after the shutdown) replies at once, and so do
     /// `Watch`, `Confirm` and `Token`. `Unwatch`, `Confirm` and `Token` change nothing for a
@@ -322,7 +312,7 @@ impl Shared {
     /// gives.
     fn spawn<F>(self: &Arc<Self>, tab: u64, id: u64, call: F)
     where
-        F: Future<Output = Outcome> + MaybeSend + 'static,
+        F: Future<Output = Outcome> + Send + 'static,
     {
         let shared = Arc::clone(self);
         rt::spawn(async move {
@@ -467,6 +457,6 @@ async fn on_table(client: ZemdbClient, table: Table, call: TableCall) -> Outcome
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "../tests/dispatch.rs"]
 mod tests;

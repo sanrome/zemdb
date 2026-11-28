@@ -188,6 +188,6 @@ impl fmt::Debug for ZemdbClient {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "tests/client.rs"]
 mod tests;

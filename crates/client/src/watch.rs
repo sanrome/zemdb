@@ -158,6 +158,6 @@ impl Watches {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "tests/watch.rs"]
 mod tests;

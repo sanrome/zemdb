@@ -4,13 +4,13 @@
 //! last one meanwhile.
 
 use futures::future::{FutureExt, Shared as Ended};
-use futures::stream::StreamExt;
+use futures::stream::{BoxStream, StreamExt};
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
 use super::{Answer, Notice, Outcome, Shared, Table, Watch};
-use crate::rt::{self, BoxStream};
+use crate::rt;
 
 /// A subscription in the dispatcher, until its task ended, also once an `Unwatch` or the notice
 /// that its tab left cut it.
@@ -66,10 +66,10 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
     let values = shared.client(&table.room_id).and_then(|client| {
         let table = client.handle(table.room_id).table(&table.name)?;
         Ok(match watch {
-            Watch::Row(key) => rt::boxed(table.watch(&key).map(|row| row.map(Answer::Row))),
-            Watch::Rows(scan) => {
-                rt::boxed(table.watch_scan(&scan).map(|rows| rows.map(Answer::Rows)))
-            }
+            Watch::Row(key) => table.watch(&key).map(|row| row.map(Answer::Row)).boxed(),
+            Watch::Rows(scan) => (table.watch_scan(&scan))
+                .map(|rows| rows.map(Answer::Rows))
+                .boxed(),
         })
     });
     let values = match values {
@@ -137,6 +137,6 @@ async fn run(mut running: Running, tab: u64, started: oneshot::Receiver<()>) {
     running.shared.notice(Notice::Ended { tab, subscription });
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "tests/subscription.rs"]
 mod tests;
