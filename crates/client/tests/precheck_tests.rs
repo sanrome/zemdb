@@ -473,7 +473,9 @@ async fn a_write_whose_storage_room_closes_during_its_precheck_is_room_closed() 
 
 /// Ana's facade of `room_id` over a [`TestEngine`] and a transport, with her ranking 2 in the
 /// replica, which then opens again with its registration refused, unregistered, while the room is
-/// created again with `schema`.
+/// created again with `schema`. The tests that use it run with the clock paused: the first
+/// heartbeat of the worker, at a random moment of its interval, would otherwise be able to
+/// register the replica, and so discard it, before the precheck of their write.
 async fn reopened_before_the_room_is_created_again(
     server: &TestServer,
     room_id: &RoomId,
@@ -539,7 +541,7 @@ async fn discarded_during_the_precheck(
     written
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_write_whose_replica_is_discarded_during_its_precheck_is_room_closed() {
     let (server, room_id) = league().await;
     let dir = tempdir().unwrap();
@@ -557,7 +559,7 @@ async fn a_write_whose_replica_is_discarded_during_its_precheck_is_room_closed()
     assert_eq!(head(&server, &room_id).await, 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_write_whose_replica_is_discarded_during_its_precheck_does_not_take_its_decision() {
     let (server, room_id) = league().await;
     let dir = tempdir().unwrap();

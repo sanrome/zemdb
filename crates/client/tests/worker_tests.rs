@@ -1113,11 +1113,14 @@ async fn heartbeats_with_the_head_ahead_during_a_held_sync_of_the_worker_ask_for
     tokio::time::sleep(past(interval)).await;
     held.replied().await;
     // Three heartbeats find the head ahead while the sync of the worker is held: no sync more is
-    // sent meanwhile.
+    // sent meanwhile. The sync is released halfway between two heartbeats, which go every
+    // interval from the first, at a random moment: one at the instant of the release would
+    // acknowledge the head the sync leaves.
     server.commit(&room_id, 2..=4).await;
-    let before = heartbeats(&transport, &room_id).len();
-    tokio::time::sleep(interval * 3).await;
-    assert!(heartbeats(&transport, &room_id).len() >= before + 3);
+    let before = heartbeats(&transport, &room_id);
+    let last = *before.last().unwrap();
+    tokio::time::sleep_until(last + interval * 3 + interval / 2).await;
+    assert!(heartbeats(&transport, &room_id).len() >= before.len() + 3);
     assert_eq!(requests(&transport), [("sync", 0)]);
 
     // Once it ends, one more, from where it left the replica, long before the next heartbeat.
