@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! zemdb-perf http   --addr HOST:PORT --room ROOM --k K [--warmup S] [--secs S] [--server-pid PID]
+//!                   [--op commit|heartbeat|unmatched]
 //! zemdb-perf inproc --data-dir DIR --k K [--warmup S] [--secs S]
 //! zemdb-perf ideal  [--n COMMITS] [--echo 0|1]
 //! ```
@@ -99,6 +100,17 @@ struct HttpCommitter {
     room_id: RoomId,
     client_id: ClientId,
     next_correlation: u64,
+    /// What each request is: a commit, or one of the floors `--op` names.
+    op: Op,
+}
+
+/// What `http` sends with `--op`: `commit` (the default); `heartbeat`, which reaches the room
+/// actor and writes nothing; or `unmatched`, a path with no route, answered by the router.
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Commit,
+    Heartbeat,
+    Unmatched,
 }
 
 impl Committer for HttpCommitter {
@@ -117,9 +129,21 @@ impl Committer for HttpCommitter {
             last_ack_seq: SequenceNumber::new(last_ack_seq),
             op,
         };
+        let (path, msg) = match self.op {
+            Op::Commit => (self.path.clone(), msg),
+            Op::Heartbeat => (
+                self.path.replace("/commit", "/heartbeat"),
+                ClientMessage::Heartbeat {
+                    correlation_id: CorrelationId::new(self.next_correlation),
+                    room_id: self.room_id.clone(),
+                    client_id: self.client_id.clone(),
+                },
+            ),
+            Op::Unmatched => ("/no-such-route".to_string(), msg),
+        };
         let body = encode_message(&msg).map_err(|e| e.to_string())?;
         self.sender.ready().await.map_err(|e| e.to_string())?;
-        let req = Request::post(&self.path)
+        let req = Request::post(&path)
             .header("host", "zemdb")
             .header("authorization", &self.auth)
             .header("content-type", "application/octet-stream")
@@ -141,6 +165,8 @@ impl Committer for HttpCommitter {
             Ok(ServerMessage::CommitAck { assigned_seq, .. }) if status == StatusCode::OK => {
                 Ok(assigned_seq.get())
             }
+            Ok(ServerMessage::HeartbeatAck { .. }) if self.op == Op::Heartbeat => Ok(0),
+            _ if self.op == Op::Unmatched && status == StatusCode::NOT_FOUND => Ok(0),
             other => Err(format!("{status}: {other:?}")),
         }
     }
@@ -482,6 +508,12 @@ async fn http_mode(args: &HashMap<String, String>, run_args: Run) {
             room_id: room_id.clone(),
             client_id: client_id.clone(),
             next_correlation: 1,
+            op: match args.get("op").map(String::as_str) {
+                None | Some("commit") => Op::Commit,
+                Some("heartbeat") => Op::Heartbeat,
+                Some("unmatched") => Op::Unmatched,
+                Some(other) => panic!("unknown op {other}"),
+            },
         });
     }
     let head = async {

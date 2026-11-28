@@ -96,7 +96,8 @@ PostgreSQL 16 con `pgbench`: un `INSERT` de una fila equivalente por transacció
 
 - **Con un commit a la vez, Postgres hace el doble** (2 veces con disco, 2,6 en memoria). Con carga y disco quedan iguales: manda el disco.
 - **La diferencia está en el camino, no en la base de datos.** Un proceso de Postgres lee, escribe y responde sin cambiar de hilo y sin HTTP; en ZemDB eso es el 60–90% del commit.
-- **El `fsync` de Postgres tardó 118 µs en este disco** (`pg_test_fsync`) y el de ZemDB 332 µs. Escribir sobre un archivo ya reservado, como hace Postgres, explica un 20% (medido aparte: 134 µs contra 167); el resto no está explicado.
+- **El `fsync` de Postgres no es más rápido: lo llama más seguido.** Este disco responde más lento cuanto más espaciados llegan los `fsync`; Postgres tarda 95 µs entre uno y otro y ZemDB 210 µs, así que a Postgres le cuesta 179 µs y a ZemDB 332 µs.
+- **ZemDB hace 16 llamadas al sistema por commit y Postgres 4,5.** Las 5 útiles son las mismas; las otras 11 son despertar y dormir hilos. El detalle está en [por qué Postgres hace el doble](2026-11-escrituras-contra-postgres.md).
 - **No es la misma tarea:** Postgres mantiene un índice y MVCC, y ZemDB secuencia y reparte. Es una referencia de orden de magnitud. Los datos de Postgres son una corrida de 12 s por punto.
 
 ## 7. Llevado a AWS (estimaciones)

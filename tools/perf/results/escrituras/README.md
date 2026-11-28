@@ -9,3 +9,6 @@ Los datos crudos del [análisis de las escrituras del servidor](../../../../docs
 - `multi-room.jsonl`: varias salas a la vez, un generador por sala, una corrida de 12 s por configuración, con el servidor sin sondas activas.
 - `postgres.jsonl`: PostgreSQL 16.15 en la misma VM, el 28 de Noviembre de 2026: `pgbench -M prepared` por TCP local con 1, 8 y 64 clientes, 12 s, un `INSERT` de una fila como la del generador; el servidor en los núcleos 0 y 1 y `pgbench` en el 2 y el 3. `fsync` es de fábrica en el disco, `async` con `synchronous_commit=off`, y `tmpfs` con los datos en `/dev/shm`. Una corrida por punto.
 - `zemdb-junto-a-postgres.jsonl`: `run_e1.sh disk` y `tmpfs` (1 repetición de 12 s) en esa misma sesión, con el servidor sin parche, para comparar en las mismas condiciones.
+- `fsync-gap.jsonl`: cuánto tarda `fdatasync` en el disco de la VM según la pausa entre llamadas, agregando al archivo y sobre espacio ya reservado (un programa de Python, 1.500 llamadas de 254 bytes por punto, 2 pasadas).
+- `floors.jsonl`: los pisos de cada servidor en tmpfs, con 1 y 8 en vuelo, 8 s: ZemDB con `--op unmatched`, `heartbeat` y `commit`; Postgres con `SELECT 1` y el `INSERT`. Con la CPU del servidor y sus cambios de contexto por pedido.
+- `syscalls.txt`: las llamadas al sistema por commit de cada uno (`strace -c -f`, 3 s).

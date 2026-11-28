@@ -1,0 +1,10 @@
+{"system":"zemdb","op":"unmatched","k":1,"per_sec":17153,"mean_us":57.6,"server_cpu_us":44.1,"ctx":1.96,"errors":0}
+{"system":"zemdb","op":"heartbeat","k":1,"per_sec":10839,"mean_us":91.6,"server_cpu_us":80.4,"ctx":2.88,"errors":0}
+{"system":"zemdb","op":"commit","k":1,"per_sec":6788,"mean_us":146.6,"server_cpu_us":138.6,"ctx":5.69,"errors":0}
+{"system":"zemdb","op":"unmatched","k":8,"per_sec":87780,"mean_us":90.4,"server_cpu_us":19.6,"ctx":0.19,"errors":0}
+{"system":"zemdb","op":"heartbeat","k":8,"per_sec":54713,"mean_us":145.5,"server_cpu_us":34.6,"ctx":0.1,"errors":0}
+{"system":"zemdb","op":"commit","k":8,"per_sec":22799,"mean_us":350.1,"server_cpu_us":76.3,"ctx":1.72,"errors":0}
+{"system": "postgres", "op": "select", "k": 1, "per_sec": 24059, "mean_us": 42.0, "server_cpu_us": 22.2, "ctx": 1.02}
+{"system": "postgres", "op": "insert", "k": 1, "per_sec": 16819, "mean_us": 59.0, "server_cpu_us": 38.6, "ctx": 1.0}
+{"system": "postgres", "op": "select", "k": 8, "per_sec": 96009, "mean_us": 83.0, "server_cpu_us": 20.6, "ctx": 1.04}
+{"system": "postgres", "op": "insert", "k": 8, "per_sec": 42372, "mean_us": 189.0, "server_cpu_us": 45.5, "ctx": 1.18}
