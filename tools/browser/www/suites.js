@@ -100,6 +100,7 @@ export const suites = {
   // the syncs and of the downloads of the workers; and the acceptance with the real server, across
   // a reload: offline, and caught up once the network is back, in `Live`.
   fetch: [
+    { run: 'fetch_open' },
     { run: 'fetch_messages' },
     { run: 'fetch_limits' },
     { run: 'fetch_timeouts' },

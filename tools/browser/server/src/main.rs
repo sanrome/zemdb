@@ -25,6 +25,11 @@
 //! - the vias, `/harness/via/{id}/...`, of any method: the router under that path, through the cut
 //!   of the network, with the faults of the via ([`via`]).
 //!
+//! With `ZEMDB_HARNESS_PRIME_STREAMS=1` in its environment, every event stream of the router
+//! starts with a comment (`: prime`), sent at once: the router sends nothing until its first
+//! keep-alive, 15 s after the stream opens. It is a diagnosis of a browser that gives the response
+//! of a `fetch` only once its body brings something.
+//!
 //! It prints `listening on http://127.0.0.1:<port>/` once it accepts connections. It stops when
 //! its standard input closes (the runner that started it ends) or on Ctrl+C: it closes the
 //! connections, shuts every room down and deletes its data directory. It exits with an error if
@@ -150,6 +155,7 @@ async fn serve(config: ServerConfig, args: Args) -> Result<(), Box<dyn Error>> {
         www: args.www,
         network,
         vias: via::Vias::new(state.shutdown.clone()),
+        prime_streams: std::env::var("ZEMDB_HARNESS_PRIME_STREAMS").is_ok_and(|on| on == "1"),
     });
     println!("listening on http://{}/", listener.local_addr()?);
 
@@ -277,6 +283,8 @@ struct Harness {
     /// Whether the network between the page and the router is up.
     network: watch::Sender<bool>,
     vias: via::Vias,
+    /// Whether every event stream of the router starts with a comment, sent at once.
+    prime_streams: bool,
 }
 
 impl Harness {
@@ -376,7 +384,21 @@ impl Harness {
             },
             () = went_down(network.clone()) => return Err(Cut),
         };
+        let stream = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
+        let prime = self.prime_streams && stream;
         Ok(response.map(|body| {
+            let body = match prime {
+                true => {
+                    let primed = futures::stream::once(async {
+                        Ok::<_, axum::Error>(Bytes::from_static(b": prime\n\n"))
+                    });
+                    Body::from_stream(primed.chain(body.into_data_stream()))
+                }
+                false => body,
+            };
             Body::new(CutWhenDown {
                 body,
                 down: Box::pin(went_down(network)),

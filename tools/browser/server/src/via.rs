@@ -30,7 +30,11 @@
 //! - `join`, of an event stream: the stream of the router, its blocks that come within `ms`
 //!   milliseconds of the first written as one;
 //! - `oversized`, of an event stream: an event of 70 KiB, longer than the client reads, and then
-//!   the stream of the router.
+//!   the stream of the router;
+//! - `late`: the headers of the response of the router at once, and its body `ms` milliseconds
+//!   later;
+//! - `prime`, of an event stream: a comment at once (`: prime`), and then the stream of the
+//!   router, which brings nothing until its first keep-alive.
 
 use crate::{status, text, Cut, Harness, MAX_HARNESS_BODY};
 use axum::body::Body;
@@ -119,6 +123,10 @@ enum Fault {
         ms: u64,
     },
     Oversized,
+    Late {
+        ms: u64,
+    },
+    Prime,
 }
 
 /// What a via saw.
@@ -316,7 +324,9 @@ impl Vias {
                 | Fault::Slow { .. }
                 | Fault::Split { .. }
                 | Fault::Join { .. }
-                | Fault::Oversized),
+                | Fault::Oversized
+                | Fault::Late { .. }
+                | Fault::Prime),
             ) => {
                 let response = forward(body).await?;
                 flight.ready(response.status().as_u16(), None, self.millis());
@@ -391,6 +401,16 @@ impl Vias {
         tokio::spawn(async move {
             let _flight = flight;
             let send = |block: Bytes| blocks.send(Ok(block));
+            if let Fault::Late { ms } = fault {
+                if !pause(&shutdown, ms).await {
+                    return;
+                }
+            }
+            if let Fault::Prime = fault {
+                if send(Bytes::from_static(b": prime\n\n")).await.is_err() {
+                    return;
+                }
+            }
             if let Fault::Oversized = fault {
                 let event = format!("event: ops\ndata: {}\n\n", "A".repeat(OVERSIZED_BYTES));
                 if send(Bytes::from(event)).await.is_err() {
