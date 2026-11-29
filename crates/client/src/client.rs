@@ -20,7 +20,7 @@ use crate::events::{EventReader, OpsEvent};
 use crate::rt::{self, Instant, MaybeSend};
 use crate::token::issued_to;
 use crate::watch::{Change, Watched, Watches};
-use crate::worker::{Ended, Worker};
+use crate::worker::{Ended, Permits, Worker};
 use crate::{
     ClientConfig, ClientError, EventStream, Freshness, MetadataStore, RoomMetadata, TokenProvider,
     TransportClient, WorkerStatus,
@@ -59,6 +59,8 @@ pub struct Client {
     /// go, each a count that only grows ([`Held`]).
     taken: AtomicU64,
     released: AtomicU64,
+    /// The permits of the syncs and of the transfers of its workers, in WebAssembly.
+    permits: Permits,
 }
 
 /// The diagnosis of a room open in the client ([`Client::status`]).
@@ -897,6 +899,7 @@ impl Client {
             correlation_ids: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             released: AtomicU64::new(0),
+            permits: Permits::new(),
         })
     }
 
@@ -1348,24 +1351,38 @@ impl Client {
     /// A batch that asks the client for a snapshot (`snapshot_wanted`) is confirmed with a
     /// heartbeat once the sync ends, which uploads it as [`heartbeat`](Self::heartbeat) says.
     pub async fn sync(&self, room_id: RoomId) -> Result<(), ClientError> {
-        match self.synced(room_id.clone(), true).await? {
+        match self.synced(room_id.clone(), true, None).await? {
             true => self.heartbeat(room_id).await,
             false => Ok(()),
         }
     }
 
     /// A sync of the worker of `room_id`: [`sync`](Self::sync) without its heartbeat nor its
-    /// acknowledgement. Returns whether a batch asked the client for a snapshot.
+    /// acknowledgement, with the permit of the syncs of the workers ([`Permits`]), which it waits
+    /// for as a sync in progress of its room, and holds while it syncs; a download of the sync
+    /// goes with the permit of the transfers instead. Returns whether a batch asked the client
+    /// for a snapshot.
     pub(crate) async fn worker_sync(&self, room_id: &RoomId) -> Result<bool, ClientError> {
-        self.synced(room_id.clone(), false).await
+        let permits = Some(&self.permits);
+        self.synced(room_id.clone(), false, permits).await
     }
 
     /// [`sync`](Self::sync) without its heartbeat, and without acknowledging the head reached
-    /// unless `ack`: returns whether a batch asked the client for a snapshot.
-    async fn synced(&self, room_id: RoomId, ack: bool) -> Result<bool, ClientError> {
+    /// unless `ack`, with the permits of the workers if it has them: returns whether a batch asked
+    /// the client for a snapshot.
+    async fn synced(
+        &self,
+        room_id: RoomId,
+        ack: bool,
+        permits: Option<&Permits>,
+    ) -> Result<bool, ClientError> {
         let room = self.room(&room_id)?;
         let (mut again, mut wanted) = (false, false);
+        let mut permit = None;
         loop {
+            if let (Some(permits), None) = (permits, &permit) {
+                permit = permits.sync().await;
+            }
             let request = self.change(&room, Local::request).await?;
             let Some((from_seq, _)) = request.cursor.filter(|_| request.registered) else {
                 let _registration = room.registration.lock().await;
@@ -1378,6 +1395,12 @@ impl Client {
                         "The replica waits for a snapshot".to_string(),
                     ));
                 }
+                // The syncs of the other rooms go on meanwhile.
+                permit = None;
+                let _transfer = match permits {
+                    Some(permits) => permits.transfer().await,
+                    None => None,
+                };
                 self.snapshot(&room, &mut again).await?;
                 continue;
             }
@@ -1770,7 +1793,7 @@ impl Client {
             // snapshot wanted: the decision would wait for its upload.
             let _ = match room.awaits_snapshot() {
                 true => self.heartbeat(room.id.clone()).await,
-                false => self.synced(room.id.clone(), true).await.map(|_| ()),
+                false => self.synced(room.id.clone(), true, None).await.map(|_| ()),
             };
             if let Some(decision) = room.decision(&mutation_id) {
                 return decision;
@@ -2055,13 +2078,16 @@ impl Client {
         self.room(room_id).is_ok_and(|room| room.awaits_snapshot())
     }
 
-    /// Runs `transfer` for the worker of `room_id`, as a heartbeat would.
+    /// Runs `transfer` for the worker of `room_id`, as a heartbeat would, with the permit of the
+    /// transfers of the workers ([`Permits`]), also the heartbeat of a [`Transfer::Beat`], whose
+    /// ack decides its transfer once it holds the permit.
     pub(crate) async fn transfer(
         &self,
         room_id: &RoomId,
         transfer: Transfer,
     ) -> Result<(), ClientError> {
         let room = self.room(room_id)?;
+        let _permit = self.permits.transfer().await;
         let mut again = false;
         match transfer {
             Transfer::Upload(epoch) => self.upload(&room, epoch, &mut again).await,

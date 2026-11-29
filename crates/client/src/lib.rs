@@ -8,9 +8,9 @@
 //! as serializable data, on the facade.
 //!
 //! In WebAssembly the client builds with the feature `wasm`, on the event loop of the browser and
-//! the file layer over its Origin Private File System, and the transport is the application's;
-//! without it, the crate is empty there. The transport over HTTP (`native`) is only outside
-//! WebAssembly.
+//! the file layer over its Origin Private File System, with the transport over `fetch`
+//! (`FetchTransport`); without it, the crate is empty there. The transport over HTTP (`native`)
+//! is only outside WebAssembly.
 #![cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
 #![forbid(unsafe_code)]
 // What does not run in WebAssembly is called only from the runtime of the client (`rt`): the lint
@@ -28,6 +28,8 @@ mod config;
 pub mod dispatch;
 mod error;
 mod events;
+#[cfg(target_arch = "wasm32")]
+mod fetch_transport;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod http_transport;
 mod metadata;
@@ -41,6 +43,8 @@ pub use api::{ChangeStream, Direction, Key, RoomHandle, Row, Scan, TableHandle, 
 pub use client::{Client, RoomStatus};
 pub use config::{ClientConfig, Freshness};
 pub use error::{ClientError, Rejection, Violation};
+#[cfg(target_arch = "wasm32")]
+pub use fetch_transport::{FetchTransport, FetchTransportConfig};
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use http_transport::{HttpTransport, HttpTransportConfig};
 pub use metadata::{FileMetadata, MemoryMetadata, MetadataStore, RoomMetadata};

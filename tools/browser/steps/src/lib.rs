@@ -10,6 +10,7 @@
 
 mod client;
 mod engine;
+mod fetch;
 mod files;
 mod handles;
 mod js;

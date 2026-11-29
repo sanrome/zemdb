@@ -54,7 +54,11 @@ pub(crate) async fn text(response: &Response) -> Result<String, JsError> {
 }
 
 /// `POST`s `body` as JSON to `path` of the harness; the body of a response with `expected`.
-async fn harness(path: &str, body: serde_json::Value, expected: u16) -> Result<String, JsError> {
+pub(crate) async fn harness(
+    path: &str,
+    body: serde_json::Value,
+    expected: u16,
+) -> Result<String, JsError> {
     let body = body.to_string();
     let response = fetch(
         "POST",
@@ -72,7 +76,7 @@ async fn harness(path: &str, body: serde_json::Value, expected: u16) -> Result<S
     Ok(text)
 }
 
-async fn set_network(up: bool) -> Result<(), JsError> {
+pub(crate) async fn set_network(up: bool) -> Result<(), JsError> {
     harness("/harness/network", json!({ "up": up }), 204).await?;
     Ok(())
 }
