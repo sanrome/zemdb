@@ -42,56 +42,6 @@ const WAITING_BEATS: u32 = 10;
 /// it did not move.
 const ACK_AGAIN_BEATS: u32 = 10;
 
-/// The permits of the workers of every room of a client, in WebAssembly: one for their syncs and
-/// one for their transfers (a download with the installation of its snapshot, or an upload), so
-/// that the syncs go one at a time, the transfers too, and a long download holds back no sync of
-/// another room. Each response is decoded with up to some 24 times its size, and an installation
-/// may take twice the replica, in the memory of the Worker, where an allocation that fails leaves
-/// the instance unusable. They are fixed: with more than one little is gained, since everything
-/// runs on one thread. A task holds its permit until it ends, also once it is cut, and a cut task
-/// stops waiting for it. In native there are none, and nothing waits.
-pub(crate) struct Permits {
-    #[cfg(target_arch = "wasm32")]
-    syncs: tokio::sync::Semaphore,
-    #[cfg(target_arch = "wasm32")]
-    transfers: tokio::sync::Semaphore,
-}
-
-/// A permit of [`Permits`], held while it lives.
-#[cfg(target_arch = "wasm32")]
-pub(crate) type Permit<'a> = tokio::sync::SemaphorePermit<'a>;
-/// A permit of [`Permits`], held while it lives.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type Permit<'a> = std::marker::PhantomData<&'a ()>;
-
-impl Permits {
-    pub(crate) fn new() -> Self {
-        Self {
-            #[cfg(target_arch = "wasm32")]
-            syncs: tokio::sync::Semaphore::new(1),
-            #[cfg(target_arch = "wasm32")]
-            transfers: tokio::sync::Semaphore::new(1),
-        }
-    }
-
-    /// The permit of the syncs, once no sync of another room holds it: in native, none at once.
-    pub(crate) async fn sync(&self) -> Option<Permit<'_>> {
-        #[cfg(target_arch = "wasm32")]
-        return self.syncs.acquire().await.ok();
-        #[cfg(not(target_arch = "wasm32"))]
-        None
-    }
-
-    /// The permit of the transfers, once no transfer of another room holds it: in native, none at
-    /// once.
-    pub(crate) async fn transfer(&self) -> Option<Permit<'_>> {
-        #[cfg(target_arch = "wasm32")]
-        return self.transfers.acquire().await.ok();
-        #[cfg(not(target_arch = "wasm32"))]
-        None
-    }
-}
-
 /// The instant `delay` from now, or [`NEVER`] from now if it is longer: one that fits in the
 /// clock by less than the timer of Tokio rounds it up by would panic the timer. The waits of the
 /// backoffs need none: they are at most `u64::MAX` nanoseconds, which fit.

@@ -64,12 +64,12 @@ const RELEASE_WAIT_MS: f64 = 5000.0;
 /// How late after its time a single timer of the browser may fire in these steps, in
 /// milliseconds: a wide margin, for a moment in which a slow machine stalls, which moves one timer.
 /// None may fire before its time.
-pub(crate) const LATE_MS: f64 = 400.0;
+const LATE_MS: f64 = 400.0;
 
 /// How late the median of the intervals between heartbeats may be after the interval, in
 /// milliseconds: a moment in which the machine stalls moves an interval, not their median. Timers
 /// half late miss it.
-pub(crate) const MEDIAN_LATE_MS: f64 = 50.0;
+const MEDIAN_LATE_MS: f64 = 50.0;
 
 /// How late after its deadline a write may end, in milliseconds: a margin for the turn of the
 /// event loop in which the write ends, once its deadline came. Timers half late miss it.
@@ -90,7 +90,7 @@ thread_local! {
 
 /// The schema of the rooms of the suite: a table `users` (id 0) with an integer key `id` and a
 /// string `name`.
-pub(crate) fn schema() -> Schema {
+fn schema() -> Schema {
     let users = TableSchema::builder("users")
         .table_id(0)
         .primary_key("id", DataType::Int)
@@ -99,7 +99,7 @@ pub(crate) fn schema() -> Schema {
 }
 
 /// The insert of the row of `key` with `name`, as another client writes it.
-pub(crate) fn insert(key: i64, name: &str) -> Operation {
+fn insert(key: i64, name: &str) -> Operation {
     let row = CompactRow::new(vec![Value::Int(key), Value::from(name)]);
     Operation::insert(0, PrimaryKey::single(key), row, 100)
 }
@@ -119,7 +119,7 @@ fn row(key: i64, name: &str) -> Row {
         .with("name", Value::from(name))
 }
 
-pub(crate) fn room_id(name: &str) -> Result<RoomId, JsError> {
+fn room_id(name: &str) -> Result<RoomId, JsError> {
     RoomId::new(name).map_err(|err| JsError::new(&err.to_string()))
 }
 
@@ -129,7 +129,7 @@ fn scenario(run: &str, name: &str) -> PathBuf {
 }
 
 /// Makes an error of the client the failure of `what`.
-pub(crate) fn client(what: &str) -> impl FnOnce(ClientError) -> JsError + '_ {
+fn client(what: &str) -> impl FnOnce(ClientError) -> JsError + '_ {
     move |err| JsError::new(&format!("{what}: {err:?}"))
 }
 
@@ -139,7 +139,7 @@ fn store(what: &str) -> impl FnOnce(std::io::Error) -> JsError + '_ {
 }
 
 /// Prints `what` as a note of the run, which the runner shows (`run.mjs`).
-pub(crate) fn note(what: &str) {
+fn note(what: &str) {
     web_sys::console::log_1(&format!("harness note: {what}").into());
 }
 
@@ -460,14 +460,14 @@ fn config() -> ClientConfig {
 }
 
 /// The engine of the OPFS in `dir`.
-pub(crate) fn engine(dir: &Path) -> Result<DiskStorageEngine, JsError> {
+fn engine(dir: &Path) -> Result<DiskStorageEngine, JsError> {
     DiskStorageEngine::new(DiskStorageOptions::new(dir))
         .map_err(|err| JsError::new(&format!("DiskStorageEngine::new: {err}")))
 }
 
 /// Retries `open` while it fails because a file of a Worker that ended is still taken, which the
 /// browser releases on its own time ([`taken`]); any other error fails at once.
-pub(crate) async fn released<T, F>(what: &str, mut open: impl FnMut() -> F) -> Result<T, JsError>
+async fn released<T, F>(what: &str, mut open: impl FnMut() -> F) -> Result<T, JsError>
 where
     F: Future<Output = Result<T, ClientError>>,
 {
@@ -714,12 +714,12 @@ async fn after_reload(run: &str) -> Result<(), JsError> {
 }
 
 /// The gaps between consecutive instants of `times`.
-pub(crate) fn gaps(times: &[f64]) -> Vec<f64> {
+fn gaps(times: &[f64]) -> Vec<f64> {
     times.windows(2).map(|pair| pair[1] - pair[0]).collect()
 }
 
 /// The median of `values`, which are not empty.
-pub(crate) fn median(values: &[f64]) -> f64 {
+fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     sorted[sorted.len() / 2]

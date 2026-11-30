@@ -69,11 +69,10 @@ fn ops_frame(len: u64) -> Vec<u8> {
     .unwrap()
 }
 
-/// The events of the server, as it writes them: the comment with which it opens the stream, an
-/// `ops` and a keep-alive between them.
+/// The events of the server, as it writes them: an `ops` and a keep-alive between them.
 fn server_stream() -> String {
     format!(
-        ": open\n\nevent: ops\ndata: {}\n\n:\n\nevent: head_advanced\ndata: 7\n\n\
+        "event: ops\ndata: {}\n\n:\n\nevent: head_advanced\ndata: 7\n\n\
          event: schema_reloaded\ndata: tasks\n\nevent: snapshot_wanted\ndata: \n\n\
          event: snapshot_available\ndata: 9\n\nevent: lagged\ndata: true\n\n",
         STANDARD.encode(ops_frame(3))
@@ -123,10 +122,6 @@ fn comments_and_unknown_fields_are_skipped() {
     let skipped =
         events(b":\n\n: keep-alive\nid: 5\nretry: 10\nfoo: bar\nevent: lagged\ndata: true\n\n");
     assert_eq!(skipped, [event("lagged", "true")]);
-    // A comment with text, alone before the first event, as the server opens the stream.
-    let opened = events(b": open\n\nevent: lagged\ndata: true\n\n");
-    assert_eq!(opened, [event("lagged", "true")]);
-    assert_eq!(events(b": open\n\n"), []);
 }
 
 #[test]
