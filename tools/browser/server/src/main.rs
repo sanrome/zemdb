@@ -16,7 +16,15 @@
 //!   - `/harness/snapshot/check?head=<n>`: applies the snapshot of the body, made in the browser,
 //!     to a native `MemoryStorageEngine` at the head `n`, and answers `{same} of {rows}`: how many
 //!     of its rows are the rows `1..=n` of the schema of the snapshots as the browser wrote them,
-//!     and how many rows it holds.
+//!     and how many rows it holds;
+//!   - `/harness/behind`: a room behind the log, with a snapshot in the relay, and
+//!     `/harness/stage`, which stages one later; `/harness/needs`, a room in which the server asks
+//!     a client of the page to upload a snapshot ([`behind`]);
+//!   - `/harness/fault` and `/harness/fault/check`: the faults of a via, and what it saw ([`via`]);
+//!   - `/harness/cookie`: sets a cookie of the origin (`zemdb-harness=1`), which a request without
+//!     credentials does not carry.
+//! - the vias, `/harness/via/{id}/...`, of any method: the router under that path, with the faults
+//!   of the via, and nothing with the network cut ([`via`]).
 //!
 //! It prints `listening on http://127.0.0.1:<port>/` once it accepts connections. It stops when
 //! its standard input closes (the runner that started it ends) or on Ctrl+C: it closes the
@@ -25,7 +33,7 @@
 //! closed connection.
 
 use axum::body::Body;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use axum::Router;
 use bytes::Bytes;
@@ -61,6 +69,9 @@ use zemdb_server::{
 use zemdb_storage::{
     DiskStorageEngine, DiskStorageOptions, MemoryStorageEngine, ScanOptions, StorageEngine,
 };
+
+mod behind;
+mod via;
 
 /// The secret of the client tokens. The server only listens on `127.0.0.1`, for the tests.
 const AUTH_SECRET: &str = "zemdb browser harness: client tokens";
@@ -139,6 +150,7 @@ async fn serve(config: ServerConfig, args: Args) -> Result<(), Box<dyn Error>> {
         router: build_router(state.clone()),
         www: args.www,
         network,
+        vias: via::Vias::new(state.shutdown.clone()),
     });
     println!("listening on http://{}/", listener.local_addr()?);
 
@@ -265,11 +277,15 @@ struct Harness {
     www: PathBuf,
     /// Whether the network between the page and the router is up.
     network: watch::Sender<bool>,
+    vias: via::Vias,
 }
 
 impl Harness {
     async fn handle(&self, request: Request<Body>) -> Result<Response<Body>, Cut> {
         let path = request.uri().path().to_owned();
+        if let Some(route) = path.strip_prefix("/harness/via/") {
+            return self.vias.request(self, route, request).await;
+        }
         if let Some(route) = path.strip_prefix("/harness/") {
             return Ok(self.harness_route(route, request).await);
         }
@@ -299,6 +315,12 @@ impl Harness {
             "network" => self.set_network(&body),
             "snapshot" => native_snapshot(&body).await,
             "snapshot/check" => check_snapshot(&query, body).await,
+            "behind" => behind::behind(self, &body).await,
+            "stage" => behind::stage_later(self, &body).await,
+            "needs" => behind::needs(self, &body).await,
+            "fault" => self.vias.configure(&body),
+            "fault/check" => self.vias.check(&body),
+            "cookie" => cookie(),
             _ => status(StatusCode::NOT_FOUND),
         }
     }
@@ -456,10 +478,39 @@ fn snapshot_values(key: u64) -> CompactRow {
     ])
 }
 
+/// The insert of the row of the key `key`.
+fn snapshot_op(key: u64) -> Operation {
+    Operation::insert(0, PrimaryKey::single(key as i64), snapshot_values(key), 100)
+}
+
 /// The insert of the row of the key `key`, at the sequence `key`.
 fn snapshot_row(key: u64) -> SequencedOperation {
-    let op = Operation::insert(0, PrimaryKey::single(key as i64), snapshot_values(key), 100);
-    SequencedOperation::new(key, op)
+    SequencedOperation::new(key, snapshot_op(key))
+}
+
+/// The snapshot of a room of a native disk engine with the rows `1..=rows`, compressed with `zstd`
+/// at the default level of the engine.
+async fn snapshot_of(rows: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = DiskStorageEngine::new(DiskStorageOptions::new(dir.path()))?;
+    let room = RoomId::new("harness-snapshot")?;
+    engine.open_room(&room, snapshot_schema()).await?;
+    for key in 1..=rows {
+        engine.apply_batch(&room, vec![snapshot_row(key)]).await?;
+    }
+    let snapshot = engine.create_snapshot(&room).await?;
+    engine.close_room(&room).await?;
+    Ok(snapshot)
+}
+
+/// Sets a cookie of the origin, which the requests that carry credentials carry from then on.
+fn cookie() -> Response<Body> {
+    let mut response = status(StatusCode::NO_CONTENT);
+    response.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_static("zemdb-harness=1; Path=/; SameSite=Strict"),
+    );
+    response
 }
 
 /// The snapshot of a room of a native disk engine with the rows of `{"rows": n}`, compressed
@@ -475,19 +526,7 @@ async fn native_snapshot(body: &[u8]) -> Response<Body> {
         Ok(_) => return text(StatusCode::BAD_REQUEST, "too many rows".into()),
         Err(err) => return text(StatusCode::BAD_REQUEST, err.to_string()),
     };
-    let made = async {
-        let dir = tempfile::tempdir()?;
-        let engine = DiskStorageEngine::new(DiskStorageOptions::new(dir.path()))?;
-        let room = RoomId::new("harness-snapshot")?;
-        engine.open_room(&room, snapshot_schema()).await?;
-        for key in 1..=rows {
-            engine.apply_batch(&room, vec![snapshot_row(key)]).await?;
-        }
-        let snapshot = engine.create_snapshot(&room).await?;
-        engine.close_room(&room).await?;
-        Ok::<_, Box<dyn Error>>(snapshot)
-    };
-    match made.await {
+    match snapshot_of(rows).await {
         Ok(snapshot) => {
             let mut response = Response::new(Body::from(snapshot));
             response.headers_mut().insert(

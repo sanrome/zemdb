@@ -93,6 +93,29 @@ export const suites = {
     { reload: true },
     { run: 'client_metadata_after_reload' },
   ],
+  // The transport of the browser over `fetch`, against the real router through the vias of the
+  // test server, which record each request and inject the faults of a step: the event stream that
+  // opens at once, with the comment of the server; each message at its endpoint with its token;
+  // the limit of a response; the timeouts; dropped requests, aborted; the event stream block by
+  // block, its refusals and the limit of the streams; the permits of the syncs and of the
+  // transfers of the workers, downloads and uploads; and the acceptance with the real server,
+  // across a reload: offline, and caught up once the network is back, in `Live`.
+  fetch: [
+    { run: 'fetch_open' },
+    { run: 'fetch_messages' },
+    { run: 'fetch_limits' },
+    { run: 'fetch_timeouts' },
+    { run: 'fetch_dropped' },
+    { run: 'fetch_stream' },
+    { run: 'fetch_refusals' },
+    { run: 'fetch_streams' },
+    { run: 'fetch_permits_syncs' },
+    { run: 'fetch_permits_transfers' },
+    { run: 'fetch_permits_uploads' },
+    { run: 'fetch_accept' },
+    { reload: true },
+    { run: 'fetch_accept_after_reload' },
+  ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
   // that its steps have the time of a page of their own; `quota` in Chromium, in another context
@@ -114,4 +137,4 @@ export const suites = {
 };
 
 // The suites of a page whose URL names none.
-export const defaults = ['reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client'];
+export const defaults = ['reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch'];

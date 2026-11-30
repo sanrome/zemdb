@@ -692,6 +692,45 @@ async fn a_stream_receives_only_the_events_of_its_room() {
     assert_eq!(event.ops[0].op, op_with_title(99, 8));
 }
 
+/// The stream opens with a comment (`: open`), sent at once, before any event and without waiting
+/// for the keep-alive (15 s), also in a room that stays silent: a client that gives the response
+/// only once its body brings something opens it then. The events come after it.
+#[tokio::test]
+async fn the_event_stream_opens_with_a_comment_at_once() {
+    use futures::StreamExt;
+    let server = TestServer::start(|_| {}).await;
+    let (_, room_id) = server
+        .room_with_schema("todo-schema", "room-sse-open")
+        .await;
+    let listener = client("listener");
+    let (token, _) = server.register(&room_id, &listener).await;
+    let events = server.events(&room_id, &token).await;
+    assert_eq!(events.status(), StatusCode::OK);
+    let mut stream = events.bytes_stream();
+    // At once: well before the first keep-alive, with nothing written in the room.
+    let mut opened = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !opened.windows(2).any(|pair| pair == b"\n\n") {
+            let chunk = stream.next().await.expect("SSE stream closed").unwrap();
+            opened.extend_from_slice(&chunk);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the stream did not open in 1 s: {opened:?}"));
+    assert_eq!(String::from_utf8_lossy(&opened), ": open\n\n");
+
+    let writer = client("writer");
+    let (writer_token, _) = server.register(&room_id, &writer).await;
+    let msg = commit_msg(&room_id, &writer, 1, 0, op_with_title(1, 8));
+    let (status, _) = server
+        .post_message(&room_id, "commit", &writer_token, &msg)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let read = read_events_until_head(&mut stream, 1).await;
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0].0, "ops");
+}
+
 /// With `max_sse_streams` at 0 the event stream is off: an authenticated `GET /events` is
 /// answered `EventsDisabled` (HTTP 404), an unauthenticated one still `Unauthorized`, and the
 /// rest of the protocol works as before.

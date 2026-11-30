@@ -13,8 +13,9 @@ default = ["native"]
 # The transport over HTTP (`HttpTransport`), with `reqwest`, outside WebAssembly: in WebAssembly it
 # has no effect.
 native = ["dep:reqwest", "dep:http-body"]
-# The client in WebAssembly, on the event loop of the browser (`src/rt.rs`): without it, the crate
-# is empty in WebAssembly. Outside WebAssembly it has no effect.
+# The client in WebAssembly, on the event loop of the browser (`src/rt.rs`), with its transport over
+# `fetch` (`FetchTransport`): without it, the crate is empty in WebAssembly. Outside WebAssembly it
+# has no effect.
 wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys", "dep:getrandom"]
 
 [dependencies]
@@ -41,12 +42,28 @@ uuid = { workspace = true }
 tokio = { version = "1.49", default-features = false, features = ["sync", "macros"] }
 # The randomness of `rt::random_uuid`, from `crypto.getRandomValues`, as in the storage.
 getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
-# The tasks, the timers, the clock and the wall clock of `rt`. The version of wasm-bindgen is the
-# one of the CLI of the browser harness (tools/browser/build.sh).
+# The tasks, the timers, the clock and the wall clock of `rt`, and the transport over `fetch`
+# (`FetchTransport`). The version of wasm-bindgen is the one of the CLI of the browser harness
+# (tools/browser/build.sh).
 wasm-bindgen = { version = "0.2.129", optional = true }
 wasm-bindgen-futures = { version = "0.4.79", optional = true }
 js-sys = { version = "0.3.106", optional = true }
-web-sys = { version = "0.3.106", features = ["Performance"], optional = true }
+web-sys = { version = "0.3.106", features = [
+    "AbortController",
+    "AbortSignal",
+    "Headers",
+    "Performance",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamReadResult",
+    "Request",
+    "RequestCache",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestRedirect",
+    "Response",
+    "Url",
+], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zemdb-server = { path = "../server" }
@@ -63,6 +80,8 @@ tower = { version = "0.4", features = ["util"] }
 # harness.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3.79"
+# The responses that the unit tests of the transport of the browser make in the Worker.
+web-sys = { version = "0.3.106", features = ["ResponseInit"] }
 
 [[example]]
 name = "ranking"

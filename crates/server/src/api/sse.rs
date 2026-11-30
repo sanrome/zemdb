@@ -26,13 +26,16 @@ use crate::error::ServerError;
 /// for operations too large for an event or without room in the server's total of retained
 /// events), `schema_reloaded` (schema id), `snapshot_wanted` (a client was designated to upload
 /// a snapshot; empty data, the designee learns it is the one from a heartbeat) and
-/// `snapshot_available` (sequence of a new usable snapshot). The replies to heartbeats, syncs
-/// and commits remain the source of truth; these events only let foreground clients learn
-/// sooner, and a client that misses one sees a gap after its cursor and syncs. The stream ends
-/// when the room actor stops, the server begins shutting down, its token expires, or the same
-/// client opens a newer stream for the room that leaves it over `STREAMS_PER_CLIENT`. With
-/// `config.sse_stream_limit()` at 0 every stream is refused with `EventsDisabled`; over it, a
-/// new one is refused with `RateLimited`.
+/// `snapshot_available` (sequence of a new usable snapshot). The stream opens with a comment
+/// (`: open`), sent at once, before any event: a client that gives the response only once its
+/// body brings something (the `fetch` of Firefox, or a proxy that holds a response until it has
+/// data) would otherwise open the stream only with its first event, or with the first keep-alive,
+/// 15 s later. The replies to heartbeats, syncs and commits remain the source of truth; these
+/// events only let foreground clients learn sooner, and a client that misses one sees a gap after
+/// its cursor and syncs. The stream ends when the room actor stops, the server begins shutting
+/// down, its token expires, or the same client opens a newer stream for the room that leaves it
+/// over `STREAMS_PER_CLIENT`. With `config.sse_stream_limit()` at 0 every stream is refused with
+/// `EventsDisabled`; over it, a new one is refused with `RateLimited`.
 pub async fn room_events(
     State(state): State<AppState>,
     EventStreamAuth {
@@ -55,7 +58,8 @@ pub async fn room_events(
     // The stream carries the room's operations, so it ends when its token expires: tokens are
     // not revoked, and their expiry is what ends the access of a member who was removed.
     let expiry = tokio::time::sleep(until(expires_at));
-    let stream = futures::stream::unfold(receiver, |mut rx| async move {
+    let opened = futures::stream::once(async { Ok(Event::default().comment("open")) });
+    let events = futures::stream::unfold(receiver, |mut rx| async move {
         let event = Event::default();
         let event = match rx.recv().await {
             Ok(RoomEvent::HeadAdvanced(seq)) => event.event("head_advanced").data(seq.to_string()),
@@ -72,11 +76,12 @@ pub async fn room_events(
             Err(broadcast::error::RecvError::Closed) => return None,
         };
         Some((Ok::<_, Infallible>(event), rx))
-    })
-    // End the stream when the server shuts down (otherwise the graceful shutdown would wait
-    // for this connection forever), when a newer stream takes its slot, or when its token
-    // expires. The slot is held until then.
-    .take_until(async move {
+    });
+    // The comment first, at once, also in a room that stays silent. End the stream when the
+    // server shuts down (otherwise the graceful shutdown would wait for this connection
+    // forever), when a newer stream takes its slot, or when its token expires. The slot is held
+    // until then.
+    let stream = opened.chain(events).take_until(async move {
         tokio::select! {
             () = shutdown.wait() => {}
             _ = &mut slot.replaced => {}
