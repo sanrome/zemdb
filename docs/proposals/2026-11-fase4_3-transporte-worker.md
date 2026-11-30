@@ -784,6 +784,7 @@ Los dos opcionales que el plan de la fase deja a 4.3. Solo los dispara una respu
     - **Fix:** encontrar el camino. Candidatos: una secuencia que depende de los tiempos (el reparto de los pedidos entre los clientes, la poda, las respuestas del fuzzing), con un snapshot, un catch-up o una restricción de por medio; o el oráculo de la simulación.
     - **Test:** la simulación con la semilla 11 hasta que vuelva a fallar, con un registro de los pasos de la réplica que diverge; después, un test determinista del camino.
     - El log de la corrida quedó en el scratchpad de la sesión, fuera del repositorio.
+    - **Otra vez** (del Lote 9 de 4.5): el 28 de Noviembre de 2026, sobre `main` en `98871fb` (el Lote 8 de 4.5, que no cambia nada nativo), en 1 de 17 corridas de un bucle de las dos simulaciones largas, en el otro test largo (`no_reply_or_event_in_place_of_the_servers_panics_a_client_over_many_long_simulations`), con la semilla 10 (esquema `Random`, con fuzzing y **con workers**). Una réplica, en el head 110, tenía `-0.0` (`F8000000000000000`) en una columna float que no es clave, donde el oráculo tenía `+0.0` (`F0000000000000000`): al revés que la primera vez. El log quedó en el scratchpad de la sesión, fuera del repositorio. Sigue en el backlog, Bajo.
 
 ### Lote 5 · Los modos `periodic` y `manual` (`zemdb-client`) · ✅ Hecho
 **Objetivo:** que en `periodic` la réplica se entere sola de lo que escriben los demás, sin un `Ack` por sync (DC24, DC25).
