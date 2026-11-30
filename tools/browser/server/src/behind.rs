@@ -58,7 +58,74 @@ struct Native<'a> {
     correlation: u64,
 }
 
-impl Native<'_> {
+impl<'a> Native<'a> {
+    /// The client `client_id` of the server in `room_id`, with a token of five minutes.
+    fn new(
+        harness: &'a Harness,
+        room_id: &RoomId,
+        client_id: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let client_id = ClientId::new(client_id)?;
+        let ttl = Duration::from_secs(300);
+        let token = generate_client_token(&client_id, room_id, ttl, AUTH_SECRET);
+        Ok(Self {
+            harness,
+            room_id: room_id.clone(),
+            client_id,
+            token,
+            correlation: 0,
+        })
+    }
+
+    /// Its registration without a cursor.
+    fn registration(&self, correlation_id: CorrelationId) -> ClientMessage {
+        ClientMessage::RegisterClient {
+            correlation_id,
+            room_id: self.room_id.clone(),
+            client_id: self.client_id.clone(),
+            auth_token: self.token.clone(),
+            current_seq: None,
+            known_incarnation: None,
+        }
+    }
+
+    /// Registers it without a cursor, in a room whose head is `head`.
+    async fn register(&mut self, head: u64) -> Result<(), Box<dyn Error>> {
+        let correlation_id = self.correlation_id();
+        match self.send(self.registration(correlation_id)).await? {
+            ServerMessage::Registered { head_seq, .. } if head_seq.get() == head => Ok(()),
+            reply => Err(format!("the registration got {reply:?}, not a head of {head}").into()),
+        }
+    }
+
+    /// Acknowledges `head`.
+    async fn ack(&mut self, head: u64) -> Result<(), Box<dyn Error>> {
+        let correlation_id = self.correlation_id();
+        let acked = self
+            .send(ClientMessage::Ack {
+                correlation_id,
+                room_id: self.room_id.clone(),
+                client_id: self.client_id.clone(),
+                ack_seq: SequenceNumber::new(head),
+            })
+            .await?;
+        match acked {
+            ServerMessage::AckConfirmed { .. } => Ok(()),
+            acked => Err(format!("the ack got {acked:?}").into()),
+        }
+    }
+
+    async fn deregister(&mut self) -> Result<(), Box<dyn Error>> {
+        let correlation_id = self.correlation_id();
+        self.send(ClientMessage::DeregisterClient {
+            correlation_id,
+            room_id: self.room_id.clone(),
+            client_id: self.client_id.clone(),
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Sends `message` to its endpoint, with the token of the client, and decodes the reply.
     async fn send(&mut self, message: ClientMessage) -> Result<ServerMessage, Box<dyn Error>> {
         let path = endpoint(&message);
@@ -114,6 +181,57 @@ fn endpoint(message: &ClientMessage) -> String {
     format!("/rooms/{room_id}/{endpoint}")
 }
 
+/// `POST /harness/needs`: for `{"room_id", "rows": n}`, a room in which the server asks a client
+/// of the page to upload a snapshot. On a new room of the schema of the snapshots whose lifecycle
+/// seals a segment every few operations, in which the clients of the page registered at its start
+/// and stay `Connected`, the client of the server itself (`harness#native`) registers, commits the
+/// rows `1..=n`, acknowledges the head and deregisters; once those clients acknowledged the head
+/// too, which prunes the sealed segments below it, and the tail of the log passed its start,
+/// another (`harness#needy`) registers without a cursor and stays: behind the log, with no snapshot
+/// in the relay, it needs one, and the server designates a `Connected` client to upload it. It
+/// answers `{"tail", "snapshot"}`, the tail of the log and the snapshot that the registration of
+/// the second announced (`null`). These requests go to the router directly, without the cut of the
+/// network.
+pub(crate) async fn needs(harness: &Harness, body: &[u8]) -> Response<Body> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Needs {
+        room_id: String,
+        rows: u64,
+    }
+    let request = match serde_json::from_slice::<Needs>(body) {
+        Ok(request) if request.rows > 0 && request.rows <= MAX_ROWS => request,
+        Ok(_) => return text(StatusCode::BAD_REQUEST, "rows out of range".into()),
+        Err(err) => return text(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let needed = async {
+        let room_id = RoomId::new(request.room_id)?;
+        let mut native = Native::new(harness, &room_id, "harness#native")?;
+        native.register(0).await?;
+        native.commit(1, request.rows).await?;
+        native.ack(request.rows).await?;
+        native.deregister().await?;
+        let tail = pruned(harness, &room_id).await?;
+        let mut needy = Native::new(harness, &room_id, "harness#needy")?;
+        let correlation_id = needy.correlation_id();
+        let reply = needy.send(needy.registration(correlation_id)).await?;
+        match reply {
+            ServerMessage::Registered {
+                active_snapshot_seq,
+                ..
+            } => Ok::<_, Box<dyn Error>>(format!(
+                r#"{{"tail": {tail}, "snapshot": {}}}"#,
+                active_snapshot_seq.map_or("null".to_string(), |seq| seq.to_string())
+            )),
+            reply => Err(format!("the registration got {reply:?}").into()),
+        }
+    };
+    match needed.await {
+        Ok(answer) => text(StatusCode::OK, answer),
+        Err(err) => text(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 /// `POST /harness/stage`: stages the snapshot of the rows `1..=rows` at the sequence `rows` in
 /// the room `{"room_id", "rows"}`, which `/harness/behind` left without it (`"stage": false`).
 pub(crate) async fn stage_later(harness: &Harness, body: &[u8]) -> Response<Body> {
@@ -152,57 +270,17 @@ pub(crate) async fn behind(harness: &Harness, body: &[u8]) -> Response<Body> {
 
 async fn made(harness: &Harness, request: Behind) -> Result<String, Box<dyn Error>> {
     let room_id = RoomId::new(request.room_id)?;
-    let client_id = ClientId::new("harness#native")?;
-    let token = generate_client_token(&client_id, &room_id, Duration::from_secs(300), AUTH_SECRET);
-    let mut native = Native {
-        harness,
-        room_id: room_id.clone(),
-        client_id: client_id.clone(),
-        token: token.clone(),
-        correlation: 0,
-    };
-    let correlation_id = native.correlation_id();
-    let registered = native
-        .send(ClientMessage::RegisterClient {
-            correlation_id,
-            room_id: room_id.clone(),
-            client_id: client_id.clone(),
-            auth_token: token,
-            current_seq: None,
-            known_incarnation: None,
-        })
-        .await?;
-    match registered {
-        ServerMessage::Registered { head_seq, .. } if head_seq.get() == 0 => {}
-        reply => return Err(format!("the registration got {reply:?}, not a new room").into()),
-    }
+    let mut native = Native::new(harness, &room_id, "harness#native")?;
+    native.register(0).await?;
     let (rows, more) = (request.rows, request.more);
     native.commit(1, rows).await?;
-    let correlation_id = native.correlation_id();
-    let acked = native
-        .send(ClientMessage::Ack {
-            correlation_id,
-            room_id: room_id.clone(),
-            client_id: client_id.clone(),
-            ack_seq: SequenceNumber::new(rows),
-        })
-        .await?;
-    if !matches!(acked, ServerMessage::AckConfirmed { .. }) {
-        return Err(format!("the ack got {acked:?}").into());
-    }
+    native.ack(rows).await?;
     let tail = pruned(harness, &room_id).await?;
     if request.stage {
         stage(harness, &room_id, rows).await?;
     }
     native.commit(rows + 1, rows + more).await?;
-    let correlation_id = native.correlation_id();
-    native
-        .send(ClientMessage::DeregisterClient {
-            correlation_id,
-            room_id,
-            client_id,
-        })
-        .await?;
+    native.deregister().await?;
     Ok(format!(
         r#"{{"head": {}, "tail": {tail}, "snapshot": {rows}}}"#,
         rows + more

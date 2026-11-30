@@ -69,7 +69,7 @@ pub(crate) const LATE_MS: f64 = 400.0;
 /// How late the median of the intervals between heartbeats may be after the interval, in
 /// milliseconds: a moment in which the machine stalls moves an interval, not their median. Timers
 /// half late miss it.
-const MEDIAN_LATE_MS: f64 = 50.0;
+pub(crate) const MEDIAN_LATE_MS: f64 = 50.0;
 
 /// How late after its deadline a write may end, in milliseconds: a margin for the turn of the
 /// event loop in which the write ends, once its deadline came. Timers half late miss it.

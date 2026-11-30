@@ -50,8 +50,9 @@ async fn a_refusal_is_the_frame_of_its_error_with_its_status() {
         (ErrorCode::Forbidden, StatusCode::FORBIDDEN),
         (ErrorCode::RateLimited, StatusCode::TOO_MANY_REQUESTS),
     ] {
-        let response = refusal(Some("room-a"), code);
+        let response = refusal(Some("room-a"), code, None);
         assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key(CACHE_CONTROL));
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("the body of a refusal");
@@ -67,4 +68,26 @@ async fn a_refusal_is_the_frame_of_its_error_with_its_status() {
         };
         assert_eq!((room_id.as_str(), of), ("room-a", code));
     }
+}
+
+#[test]
+fn a_refusal_with_an_age_says_that_a_browser_may_keep_it() {
+    let response = refusal(Some("room-a"), ErrorCode::RoomNotFound, Some(600));
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let cache = response.headers().get(CACHE_CONTROL);
+    assert_eq!(
+        cache.and_then(|cache| cache.to_str().ok()),
+        Some("max-age=600")
+    );
+}
+
+#[test]
+fn the_ends_of_an_event_of_a_block_are_its_blank_lines() {
+    assert_eq!(ends(b"event: ops\ndata: x"), 0);
+    assert_eq!(ends(b"\n"), 0);
+    assert_eq!(ends(b"event: ops\ndata: x\n\n"), 1);
+    assert_eq!(
+        ends(b":\n\nevent: ops\ndata: x\n\nevent: ops\ndata: y\n\n"),
+        3
+    );
 }

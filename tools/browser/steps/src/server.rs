@@ -1,8 +1,7 @@
 //! The suite `server`: the test server builds the real router, and cuts the network between
 //! the page and the router when asked to.
 
-use crate::client::note;
-use crate::js::{describe, failed, now, scope, timer, within};
+use crate::js::{describe, failed, scope, timer};
 use js_sys::{Array, Promise, Reflect, Uint8Array};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -18,16 +17,6 @@ const CLIENT: &str = "harness#page";
 
 /// How long the cut of an open event stream may take to show, in milliseconds.
 const CUT_WAIT_MS: i32 = 5000;
-
-/// The longest a request to the harness may take, in milliseconds: one that hangs fails with its
-/// path.
-const HARNESS_MS: i32 = 10_000;
-
-/// Notes how long `what` took since `started`.
-fn timing(what: &str, started: f64) {
-    let took = now().unwrap_or(f64::NAN) - started;
-    note(&format!("timing {what}: {took:.1} ms"));
-}
 
 /// A request to the origin of the page, from the Worker.
 pub(crate) async fn fetch(
@@ -71,19 +60,16 @@ pub(crate) async fn harness(
     expected: u16,
 ) -> Result<String, JsError> {
     let body = body.to_string();
-    let asked = async {
-        let response = fetch(
-            "POST",
-            path,
-            &[("content-type", "application/json")],
-            Some(body.as_bytes()),
-        )
-        .await
-        .map_err(failed(path))?;
-        let status = response.status();
-        Ok((status, text(&response).await?))
-    };
-    let (status, text) = within(HARNESS_MS, path, asked).await?;
+    let response = fetch(
+        "POST",
+        path,
+        &[("content-type", "application/json")],
+        Some(body.as_bytes()),
+    )
+    .await
+    .map_err(failed(path))?;
+    let status = response.status();
+    let text = text(&response).await?;
     if status != expected {
         return Err(JsError::new(&format!("{path}: HTTP {status}: {text}")));
     }
@@ -179,33 +165,24 @@ pub async fn server_register(run: String) -> Result<(), JsError> {
 pub async fn server_offline(run: String) -> Result<(), JsError> {
     let room = room_of(&run);
     let token = token(&room).await?;
-    let started = now()?;
     registers(&room, &token).await?;
-    timing("server_offline: the registration", started);
     let offline = offline(&room, &token).await;
     // The network comes back also when a check failed, for the steps that follow.
     set_network(true).await?;
     offline?;
-    let started = now()?;
-    registers(&room, &token).await?;
-    timing(
-        "server_offline: the registration with the network back",
-        started,
-    );
-    Ok(())
+    registers(&room, &token).await
 }
 
 async fn offline(room: &str, token: &str) -> Result<(), JsError> {
     let bearer = format!("Bearer {token}");
-    let started = now()?;
-    let path = format!("/rooms/{room}/events");
-    let headers = [("authorization", bearer.as_str())];
-    let events = async {
-        let events = fetch("GET", &path, &headers, None).await;
-        events.map_err(failed("opening the event stream"))
-    };
-    let events = within(20_000, "opening the event stream", events).await?;
-    timing("server_offline: the response of the event stream", started);
+    let events = fetch(
+        "GET",
+        &format!("/rooms/{room}/events"),
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await
+    .map_err(failed("opening the event stream"))?;
     if events.status() != 200 {
         let status = events.status();
         return Err(JsError::new(&format!(
@@ -218,14 +195,9 @@ async fn offline(room: &str, token: &str) -> Result<(), JsError> {
         .ok_or_else(|| JsError::new("the event stream has no body"))?;
     let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
 
-    let started = now()?;
     set_network(false).await?;
     stream_is_cut(&reader).await?;
-    timing("server_offline: the cut of the stream", started);
-    let started = now()?;
-    let registered = register(room, token).await;
-    timing("server_offline: a registration without network", started);
-    match registered {
+    match register(room, token).await {
         Err(_) => Ok(()),
         Ok(reply) => Err(JsError::new(&format!(
             "with the network down, register got an answer: {}",

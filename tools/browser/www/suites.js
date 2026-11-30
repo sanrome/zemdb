@@ -110,6 +110,7 @@ export const suites = {
     { run: 'fetch_streams' },
     { run: 'fetch_permits_syncs' },
     { run: 'fetch_permits_transfers' },
+    { run: 'fetch_permits_uploads' },
     { run: 'fetch_accept' },
     { reload: true },
     { run: 'fetch_accept_after_reload' },

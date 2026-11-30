@@ -1,8 +1,11 @@
 //! The faults of the harness between the page and the router, for the transport of the browser:
 //! a *via* is a path, `/harness/via/{id}`, under which the page reaches the router as under `/`
-//! (`/harness/via/{id}/rooms/{room}/commit` is `/rooms/{room}/commit`), through the cut of the
-//! network, with the faults that `POST /harness/fault` gave it, and what it saw, which
-//! `POST /harness/fault/check` answers.
+//! (`/harness/via/{id}/rooms/{room}/commit` is `/rooms/{room}/commit`), with the faults that
+//! `POST /harness/fault` gave it, and what it saw, which `POST /harness/fault/check` answers. With
+//! the network cut, a request to a via closes its connection without an answer, whatever its fault;
+//! a response of the router through a via is cut as one straight from the router, and one that a
+//! fault makes without the router (`silent`, `long`, `redirect`, `refuse`) is not cut once it
+//! started.
 //!
 //! Each request records its endpoint (what follows the room in its path, such as `commit`,
 //! `snapshot/chunk` or `events`), its method, its query, its `Authorization`, whether it carried a
@@ -21,24 +24,30 @@
 //! - `slow`: the response of the router, its body in `pieces` pieces, `ms` milliseconds apart;
 //! - `long`: a response of `status` (200 by default) with a body of `len` bytes, with its
 //!   `Content-Length` if `announce`, written in pieces of 64 KiB, `pace_ms` milliseconds apart:
-//!   the record says how many bytes the connection took, and whether it closed before the end;
+//!   the record says how many bytes it handed to the connection (`written`, which may be a piece
+//!   more than the connection took: they go through a channel of one piece), and whether the
+//!   connection closed before the end;
 //! - `redirect`: a redirect (302) to `/harness/via/{id}/landing`, which the via records if it is
 //!   followed;
-//! - `refuse`: the refusal of the server with `code`, as the frame of its error with its status;
+//! - `refuse`: the refusal of the server with `code`, as the frame of its error with its status,
+//!   and with `Cache-Control: max-age={max_age}` if it gives one, so that a browser may keep it in
+//!   its cache;
 //! - `split`, of an event stream: the stream of the router, each block of it in `pieces` pieces,
 //!   `ms` milliseconds apart;
 //! - `join`, of an event stream: the stream of the router, its blocks that come within `ms`
 //!   milliseconds of the first written as one;
 //! - `oversized`, of an event stream: an event of 70 KiB, longer than the client reads, and then
-//!   the stream of the router;
-//! - `late`: the headers of the response of the router at once, and its body `ms` milliseconds
-//!   later;
-//! - `prime`, of an event stream: a comment at once (`: prime`), and then the stream of the
-//!   router, which brings nothing until its first keep-alive.
+//!   the stream of the router.
+//!
+//! Of the faults that reshape the response of the router (`stall`, `slow`, `split`, `join` and
+//! `oversized`), the record says how many ends of an event (blank lines) each block it wrote holds
+//! (`blocks`): a piece of an event holds none, and a block of several events, several.
 
 use crate::{status, text, Cut, Harness, MAX_HARNESS_BODY};
 use axum::body::Body;
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION,
+};
 use axum::http::{HeaderValue, Request, Response, StatusCode, Uri};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -114,6 +123,8 @@ enum Fault {
     Redirect,
     Refuse {
         code: ErrorCode,
+        #[serde(default)]
+        max_age: Option<u64>,
     },
     Split {
         pieces: usize,
@@ -123,10 +134,6 @@ enum Fault {
         ms: u64,
     },
     Oversized,
-    Late {
-        ms: u64,
-    },
-    Prime,
 }
 
 /// What a via saw.
@@ -154,10 +161,13 @@ struct Record {
     status: Option<u16>,
     response: Option<usize>,
     fault: Option<String>,
-    /// Of a `long` response: the bytes of its body that the connection took, and whether it
-    /// closed before the end.
+    /// Of a `long` response: the bytes of its body handed to the connection (up to a piece more
+    /// than it took), and whether it closed before the end.
     written: Option<usize>,
     closed: Option<bool>,
+    /// Of a response reshaped by a fault: the ends of an event (blank lines) of each block it
+    /// wrote.
+    blocks: Vec<usize>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,6 +229,10 @@ impl Vias {
         route: &str,
         request: Request<Body>,
     ) -> Result<Response<Body>, Cut> {
+        // With the network down, nothing through a via is answered, whatever its fault.
+        if !*harness.network.borrow() {
+            return Err(Cut);
+        }
         let (id, path) = route.split_at(route.find('/').unwrap_or(route.len()));
         let Some(via) = lock(&self.vias).get(id).cloned() else {
             return Ok(status(StatusCode::NOT_FOUND));
@@ -251,6 +265,7 @@ impl Vias {
             fault: None,
             written: None,
             closed: None,
+            blocks: Vec::new(),
         };
         let body = axum::body::to_bytes(body, MAX_FRAME_SIZE + MAX_HARNESS_BODY).await;
         let Ok(body) = body else {
@@ -318,15 +333,13 @@ impl Vias {
                 }
                 response
             }
-            Some(Fault::Refuse { code }) => refusal(room.as_deref(), code),
+            Some(Fault::Refuse { code, max_age }) => refusal(room.as_deref(), code, max_age),
             Some(
                 fault @ (Fault::Stall { .. }
                 | Fault::Slow { .. }
                 | Fault::Split { .. }
                 | Fault::Join { .. }
-                | Fault::Oversized
-                | Fault::Late { .. }
-                | Fault::Prime),
+                | Fault::Oversized),
             ) => {
                 let response = forward(body).await?;
                 flight.ready(response.status().as_u16(), None, self.millis());
@@ -399,18 +412,10 @@ impl Vias {
         let shutdown = self.shutdown.clone();
         let mut body = body.into_data_stream();
         tokio::spawn(async move {
-            let _flight = flight;
-            let send = |block: Bytes| blocks.send(Ok(block));
-            if let Fault::Late { ms } = fault {
-                if !pause(&shutdown, ms).await {
-                    return;
-                }
-            }
-            if let Fault::Prime = fault {
-                if send(Bytes::from_static(b": prime\n\n")).await.is_err() {
-                    return;
-                }
-            }
+            let send = |block: Bytes| {
+                flight.wrote(&block);
+                blocks.send(Ok(block))
+            };
             if let Fault::Oversized = fault {
                 let event = format!("event: ops\ndata: {}\n\n", "A".repeat(OVERSIZED_BYTES));
                 if send(Bytes::from(event)).await.is_err() {
@@ -519,6 +524,13 @@ impl InFlight {
         }
     }
 
+    /// Records that its response wrote `block`, with how many ends of an event it holds.
+    fn wrote(&self, block: &[u8]) {
+        lock(&self.via.seen).requests[self.index]
+            .blocks
+            .push(ends(block));
+    }
+
     /// Its response is ready, with `status`, and a body of `len` bytes if it is known.
     fn ready(&mut self, status: u16, len: Option<usize>, at: f64) {
         let mut seen = lock(&self.via.seen);
@@ -550,8 +562,9 @@ async fn pause(shutdown: &ShutdownSignal, ms: u64) -> bool {
     }
 }
 
-/// The refusal of the server with `code`, for `room`: the frame of its error, with its status.
-fn refusal(room: Option<&str>, code: ErrorCode) -> Response<Body> {
+/// The refusal of the server with `code`, for `room`: the frame of its error, with its status, and
+/// with `Cache-Control: max-age={max_age}` if it gives one.
+fn refusal(room: Option<&str>, code: ErrorCode, max_age: Option<u64>) -> Response<Body> {
     let refusal = ServerMessage::Error {
         correlation_id: None,
         room_id: room.and_then(|room| RoomId::new(room).ok()),
@@ -574,7 +587,18 @@ fn refusal(room: Option<&str>, code: ErrorCode) -> Response<Body> {
         CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    if let Some(max_age) = max_age {
+        let cache = HeaderValue::from_str(&format!("max-age={max_age}"));
+        if let Ok(cache) = cache {
+            response.headers_mut().insert(CACHE_CONTROL, cache);
+        }
+    }
     response
+}
+
+/// How many ends of an event (blank lines, `\n\n`) `block` holds.
+fn ends(block: &[u8]) -> usize {
+    block.windows(2).filter(|pair| pair == b"\n\n").count()
 }
 
 /// The blocks that `taken` receives, as a stream.

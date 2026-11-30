@@ -5,15 +5,19 @@
 //! token, its cookies, the length of its body and of its response, and when it came) and gives the
 //! faults of the step: responses that announce or bring more than a frame, that are silent or slow,
 //! event streams with their blocks split or joined, refusals and delays. A room behind the log, with
-//! a snapshot in the relay, comes from `/harness/behind`.
+//! a snapshot in the relay, comes from `/harness/behind`, and one in which the server asks the
+//! client to upload a snapshot, from `/harness/needs`.
 //!
 //! The transport measures its timeouts with the clock of the browser, with an idle timeout of
 //! [`IDLE_MS`]: a timeout never comes before its time, and each one, a single interval, has the
 //! wide margin of the suite `client` ([`LATE_MS`]) after it, for a moment in which the machine
-//! stalls. What a step checks of the worker (its retries and its permits) has margins of its own,
-//! which say why. Each step fails if it does not end within [`LIMIT_MS`].
+//! stalls; the median of the timeouts of a step has its narrow one ([`MEDIAN_LATE_MS`]), which a
+//! timeout of twice its time misses. What a step checks of the worker (its retries and its permits)
+//! has margins of its own, which say why. Each step fails if it does not end within [`LIMIT_MS`].
 
-use crate::client::{client, engine, gaps, insert, note, released, room_id, schema, LATE_MS};
+use crate::client::{
+    client, engine, gaps, insert, median, note, released, room_id, schema, LATE_MS, MEDIAN_LATE_MS,
+};
 use crate::files::check;
 use crate::js::{describe, failed, now, sleep, within};
 use crate::server::{fetch, harness, set_network};
@@ -51,6 +55,14 @@ const IDLE_MS: f64 = 300.0;
 /// The longest a step waits for what it expects to come, in milliseconds.
 const WAIT_MS: f64 = 5000.0;
 
+/// The longest the event stream may take to open, in milliseconds: well before the first
+/// keep-alive of the server (15 s), with which it would open in a browser that gives a response
+/// only once its body brings something, without the comment that the server sends at once.
+const OPEN_MS: f64 = 1000.0;
+
+/// The comment with which the server opens an event stream.
+const OPENING: &str = ": open\n\n";
+
 /// The bytes of a response that announces or brings more than a frame: twice a frame.
 const LONG: usize = 2 * MAX_FRAME_SIZE;
 
@@ -69,100 +81,6 @@ fn fail(what: impl AsRef<str>) -> JsError {
     JsError::new(what.as_ref())
 }
 
-thread_local! {
-    /// When the step in progress has to end, by the clock of the Worker.
-    static DEADLINE: Cell<f64> = const { Cell::new(f64::INFINITY) };
-}
-
-/// Runs the step `name`, failed if it does not end within `limit_ms`, and notes how long it took.
-/// Its parts note theirs ([`part`]), so that a run says where the time of a step went, and a part
-/// that hangs fails with its own name, before the step does.
-async fn step<T>(
-    name: &str,
-    limit_ms: i32,
-    step: impl Future<Output = Result<T, JsError>>,
-) -> Result<T, JsError> {
-    let started = now()?;
-    DEADLINE.with(|deadline| deadline.set(started + f64::from(limit_ms)));
-    // Boxed: a step is a large future, which moved by value would take the stack of the Worker.
-    let done = within(limit_ms, name, Box::pin(step)).await;
-    timing(name, started, done.is_ok());
-    done
-}
-
-/// The milliseconds left of the step in progress, but `margin`, so that what waits within it
-/// fails with its own name before the step does.
-fn left(margin: f64) -> i32 {
-    let left = DEADLINE.with(Cell::get) - now().unwrap_or(0.0) - margin;
-    left.clamp(1.0, 120_000.0) as i32
-}
-
-/// `part`, failed with `name` if it does not end before the step in progress, noting how long it
-/// took.
-async fn part<T>(name: &str, part: impl Future<Output = Result<T, JsError>>) -> Result<T, JsError> {
-    let started = now()?;
-    let done = within(left(300.0), name, Box::pin(part)).await;
-    timing(name, started, done.is_ok());
-    done
-}
-
-/// What a helper waits for, failed with `name` before the part that calls it does, without a note.
-async fn bounded<T>(
-    name: &str,
-    wait: impl Future<Output = Result<T, JsError>>,
-) -> Result<T, JsError> {
-    within(left(600.0), name, Box::pin(wait)).await
-}
-
-/// Notes how long `what` took since `started`, and whether it failed.
-fn timing(what: &str, started: f64, ended: bool) {
-    let took = now().unwrap_or(f64::NAN) - started;
-    let failed = if ended { "" } else { ", and failed" };
-    note(&format!("timing {what}: {took:.1} ms{failed}"));
-}
-
-/// Opens `room_id` through the facade, as a part.
-async fn open_room(zemdb: &ZemdbClient, room_id: RoomId) -> Result<RoomHandle, JsError> {
-    let name = format!("opening the room {room_id}");
-    let opened = zemdb.room(room_id);
-    part(&name, async { opened.await.map_err(client("room")) }).await
-}
-
-/// Shuts the facade down, as a part.
-async fn shut_down(zemdb: &ZemdbClient) -> Result<(), JsError> {
-    let shutdown = zemdb.shutdown();
-    part("shutting the client down", async {
-        shutdown.await.map_err(client("shutdown"))
-    })
-    .await
-}
-
-/// Closes `room`, as a part.
-async fn close(room: &RoomHandle) -> Result<(), JsError> {
-    let name = format!("closing the room {}", room.room_id());
-    part(&name, async { room.close().await.map_err(client("close")) }).await
-}
-
-/// What `transport` gives for `message`, as a part.
-async fn sending(
-    transport: &FetchTransport,
-    message: &ClientMessage,
-    token: &str,
-) -> Result<Result<Vec<u8>, zemdb_client::TransportError>, JsError> {
-    let name = format!("sending a {:?}", message.kind());
-    part(&name, async { Ok(transport.send(message, token).await) }).await
-}
-
-/// What `transport` gives for opening the stream of `room_id`, as a part.
-async fn opening(
-    transport: &FetchTransport,
-    room_id: &RoomId,
-    token: &str,
-) -> Result<Result<EventStream, zemdb_client::TransportError>, JsError> {
-    let name = format!("opening the stream of {room_id}");
-    part(&name, async { Ok(transport.events(room_id, token).await) }).await
-}
-
 /// The directory of the scenario `name` of the run, relative to the root of the OPFS.
 fn scenario(run: &str, name: &str) -> PathBuf {
     PathBuf::from(format!("harness/fetch-{run}/{name}"))
@@ -174,26 +92,21 @@ async fn create_room(run: &str, name: &str, lifecycle: Json) -> Result<RoomId, J
     let id = format!("f-{run}-{name}");
     let schema = serde_json::to_value(schema()).map_err(|err| fail(err.to_string()))?;
     let declared = json!({ "schema_id": id, "schema": schema });
+    harness("/harness/admin/schemas", declared, 201).await?;
     let room = json!({ "room_id": id, "schema_id": id, "lifecycle": lifecycle });
-    part(&format!("creating the room {id}"), async {
-        harness("/harness/admin/schemas", declared, 201).await?;
-        harness("/harness/admin/rooms", room, 201).await
-    })
-    .await?;
+    harness("/harness/admin/rooms", room, 201).await?;
     room_id(&id)
 }
 
 /// A via of the test server with `faults`: the path under which the router is.
 async fn via(id: &str, faults: Json) -> Result<String, JsError> {
-    let configured = harness("/harness/fault", json!({ "id": id, "faults": faults }), 204);
-    bounded(&format!("configuring the via {id}"), configured).await?;
+    harness("/harness/fault", json!({ "id": id, "faults": faults }), 204).await?;
     Ok(format!("/harness/via/{id}"))
 }
 
 /// What the via `id` saw.
 async fn seen(id: &str) -> Result<Json, JsError> {
-    let saw = harness("/harness/fault/check", json!({ "id": id }), 200);
-    let saw = bounded(&format!("checking the via {id}"), saw).await?;
+    let saw = harness("/harness/fault/check", json!({ "id": id }), 200).await?;
     serde_json::from_str(&saw).map_err(|err| fail(err.to_string()))
 }
 
@@ -253,12 +166,8 @@ impl TokenProvider for Tokens {
             "room_id": room_id.as_str(),
             "ttl_secs": ttl,
         });
-        let token = bounded("asking the test server for a token", async {
-            harness("/harness/token", asked, 200).await
-        });
-        token
-            .await
-            .map_err(|err| TokenError(describe(&JsValue::from(err))))
+        let token = harness("/harness/token", asked, 200).await;
+        token.map_err(|err| TokenError(describe(&JsValue::from(err))))
     }
 }
 
@@ -281,7 +190,7 @@ async fn facade(
     config: ClientConfig,
     tokens: &Tokens,
 ) -> Result<ZemdbClient, JsError> {
-    let opened = released("ZemdbClient::open", || {
+    released("ZemdbClient::open", || {
         let (transport, config, tokens) = (transport.clone(), config.clone(), tokens.clone());
         let opened = engine(dir).map(|engine| {
             let metadata = FileMetadata::new(dir);
@@ -293,8 +202,8 @@ async fn facade(
                 Err(err) => Err(ClientError::Config(format!("{err:?}"))),
             }
         }
-    });
-    part(&format!("opening the client in {}", dir.display()), opened).await
+    })
+    .await
 }
 
 /// Another client of the rooms, in memory, which writes as another device would, straight to the
@@ -312,10 +221,7 @@ impl Writer {
         let transport = transport("/", 60_000.0, 2)?;
         let config = ClientConfig::new("writer");
         let opened = Client::open(config, storage, metadata, transport, tokens.clone());
-        let opened = part("opening the writer", async {
-            opened.await.map_err(client("Client::open of the writer"))
-        });
-        let opened = opened.await?;
+        let opened = opened.await.map_err(client("Client::open of the writer"))?;
         Ok(Self {
             client: opened,
             tokens,
@@ -325,11 +231,6 @@ impl Writer {
 
     /// Writes the row of `key` in `room_id`.
     async fn write(&self, room_id: &RoomId, key: i64) -> Result<(), JsError> {
-        let name = format!("the writer writes {key} in {room_id}");
-        part(&name, self.write_now(room_id, key)).await
-    }
-
-    async fn write_now(&self, room_id: &RoomId, key: i64) -> Result<(), JsError> {
         if !self.rooms.borrow().contains(room_id) {
             let token = self.tokens.token(&self.client.client_id(), room_id).await;
             let token = token.map_err(|err| fail(err.to_string()))?;
@@ -342,11 +243,7 @@ impl Writer {
     }
 
     async fn shutdown(self) -> Result<(), JsError> {
-        let shutdown = self.client.shutdown();
-        part("shutting the writer down", async {
-            shutdown.await.map_err(client("shutdown"))
-        })
-        .await
+        self.client.shutdown().await.map_err(client("shutdown"))
     }
 }
 
@@ -360,31 +257,19 @@ async fn until<F>(what: &str, mut done: impl FnMut() -> F) -> Result<(), JsError
 where
     F: Future<Output = Result<bool, JsError>>,
 {
-    let started = now()?;
-    let deadline = started + WAIT_MS;
-    let waited = async {
-        while !bounded(what, done()).await? {
-            check(now()? < deadline, || format!("{what} within {WAIT_MS} ms"))?;
-            sleep(20).await?;
-        }
-        Ok(())
-    };
-    let waited = waited.await;
-    timing(&format!("until {what}"), started, waited.is_ok());
-    waited
+    let deadline = now()? + WAIT_MS;
+    while !done().await? {
+        check(now()? < deadline, || format!("{what} within {WAIT_MS} ms"))?;
+        sleep(20).await?;
+    }
+    Ok(())
 }
 
 /// How many rows the room has, and its head.
 async fn rows(room: &RoomHandle) -> Result<(usize, u64), JsError> {
     let users = room.table("users").map_err(client("table"))?;
-    let rows = bounded("scan", async {
-        users.scan(&Scan::new()).await.map_err(client("scan"))
-    });
-    let rows = rows.await?;
-    let status = bounded("status", async {
-        room.status().await.map_err(client("status"))
-    })
-    .await?;
+    let rows = users.scan(&Scan::new()).await.map_err(client("scan"))?;
+    let status = room.status().await.map_err(client("status"))?;
     Ok((rows.len(), status.head_seq.get()))
 }
 
@@ -396,10 +281,7 @@ async fn reaches(room: &RoomHandle, count: usize, head: u64) -> Result<(), JsErr
 
 /// Whether the event stream of the worker of the room is open.
 async fn stream_open(room: &RoomHandle) -> Result<bool, JsError> {
-    let status = bounded("status", async {
-        room.status().await.map_err(client("status"))
-    })
-    .await?;
+    let status = room.status().await.map_err(client("status"))?;
     Ok(status.worker.is_some_and(|worker| worker.stream_open))
 }
 
@@ -424,162 +306,116 @@ async fn exchange(
     message: &ClientMessage,
     token: &str,
 ) -> Result<(ServerMessage, usize), JsError> {
-    let reply = sending(transport, message, token).await?;
+    let reply = transport.send(message, token).await;
     let reply = reply.map_err(|err| fail(format!("{:?}: {err}", message.kind())))?;
     let decoded = decode_message(&reply).map_err(|err| fail(format!("{err}")))?;
     Ok((decoded, reply.len()))
 }
 
-/// The longest the diagnosis of the openings may take: an event stream that a browser gives only
-/// once its body brings something opens at its first keep-alive, 15 s after it opens.
-const OPEN_LIMIT_MS: i32 = 45_000;
-
-/// A diagnosis, which only notes what it measures: how long the browser takes to give the response
-/// of a `fetch` whose headers come at once and whose body comes 2 s later, and to open the event
-/// stream of the router, which brings nothing until its first keep-alive (15 s): through a via that
-/// sends a comment at once, and through one that does not, by the transport and by `fetch` by hand.
-/// A browser that gives a response once its headers come gives the first at once, and opens both
-/// streams at once; one that waits for the first bytes of the body gives the first after 2 s, and
-/// opens the second stream only at its first keep-alive. It fails only if something fails or hangs.
+/// The event stream of the router opens at once, by the transport and by `fetch` by hand, and its
+/// first block is the comment with which the server opens it, in a room where nothing is written:
+/// a browser that gives a response only once its body brings something (Firefox) gives it then,
+/// and not with the first event, or with the first keep-alive of the server, 15 s later.
 #[wasm_bindgen]
 pub async fn fetch_open(run: String) -> Result<(), JsError> {
-    step("fetch_open", OPEN_LIMIT_MS, open_diagnosis(&run)).await
+    within(LIMIT_MS, "fetch_open", open(&run)).await
 }
 
-/// The first block of `reader`, as text, or `the end`.
+/// The first block of `reader`, as text, within [`WAIT_MS`].
 async fn first_block(reader: &ReadableStreamDefaultReader) -> Result<String, JsError> {
-    let read = JsFuture::from(reader.read())
-        .await
-        .map_err(failed("read"))?;
-    let done = js_sys::Reflect::get(&read, &JsValue::from_str("done")).map_err(failed("done"))?;
-    if done.is_truthy() {
-        return Ok("the end".to_string());
-    }
-    let value =
-        js_sys::Reflect::get(&read, &JsValue::from_str("value")).map_err(failed("value"))?;
-    let bytes = js_sys::Uint8Array::new(&value).to_vec();
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(40)]).into_owned();
-    Ok(format!("{} bytes, {text:?}", bytes.len()))
+    within(WAIT_MS as i32, "the first block of the stream", async {
+        let read = JsFuture::from(reader.read())
+            .await
+            .map_err(failed("read"))?;
+        let done = js_sys::Reflect::get(&read, &JsValue::from_str("done"));
+        if done.map_err(failed("done"))?.is_truthy() {
+            return Err(fail("the stream ended without a block"));
+        }
+        let value = js_sys::Reflect::get(&read, &JsValue::from_str("value"));
+        let bytes = js_sys::Uint8Array::new(&value.map_err(failed("value"))?).to_vec();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
 }
 
-async fn open_diagnosis(run: &str) -> Result<(), JsError> {
+async fn open(run: &str) -> Result<(), JsError> {
     let room_id = create_room(run, "open", json!({})).await?;
-    let (client_id, token) = bare_token(&room_id).await?;
-    let bearer = format!("Bearer {token}");
+    let (_, token) = bare_token(&room_id).await?;
+    let id = format!("open-{run}");
+    let path = via(&id, json!([])).await?;
 
-    // A response whose headers come at once, and its body 2 s later.
-    let late_fault = json!([{ "endpoint": "heartbeat", "fault": { "late": { "ms": 2000 } } }]);
-    let late = via(&format!("late-{run}"), late_fault).await?;
-    let beat = heartbeat(&room_id, &client_id);
-    let frame = encode_message(&beat).map_err(|err| fail(err.to_string()))?;
-    let path = format!("{late}/rooms/{room_id}/heartbeat");
-    let headers = [
-        ("authorization", bearer.as_str()),
-        ("content-type", "application/octet-stream"),
-    ];
+    // By the transport, with an idle timeout short enough that a stream that does not open
+    // fails the step soon.
+    let transport = transport(&path, WAIT_MS, 2)?;
     let started = now()?;
-    let response = part(
-        "diagnosis: fetch by hand of a response whose body comes late",
-        async {
-            let response = fetch("POST", &path, &headers, Some(&frame)).await;
-            response.map_err(failed("fetch"))
-        },
-    )
+    let opened = transport.events(&room_id, &token).await;
+    let by_transport = now()? - started;
+    let Ok(EventStream::Open(mut blocks)) = opened else {
+        return Err(fail(format!("the stream gave {opened:?}")));
+    };
+    let first = within(WAIT_MS as i32, "the first block of the stream", async {
+        match blocks.next().await {
+            Some(Ok(block)) => Ok(block),
+            other => Err(fail(format!("the stream gave {other:?}"))),
+        }
+    })
     .await?;
-    let given = now()? - started;
+    let first = String::from_utf8_lossy(&first).into_owned();
+    drop(blocks);
+    check(by_transport < OPEN_MS && first == OPENING, || {
+        format!("by the transport, the stream opened after {by_transport} ms, with {first:?}")
+    })?;
+
+    // By hand.
+    let bearer = format!("Bearer {token}");
+    let headers = [("authorization", bearer.as_str())];
+    let url = format!("{path}/rooms/{room_id}/events");
+    let started = now()?;
+    let response = within(WAIT_MS as i32, "fetch of the stream", async {
+        let response = fetch("GET", &url, &headers, None).await;
+        response.map_err(failed("fetch of the stream"))
+    })
+    .await?;
+    let by_hand = now()? - started;
     let body = response
         .body()
-        .ok_or_else(|| fail("the response has no body"))?;
+        .ok_or_else(|| fail("the stream has no body"))?;
     let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
-    let first = part("diagnosis: its first block", first_block(&reader)).await?;
-    let first_at = now()? - started;
-    let started = now()?;
-    let sent = sending(&transport_of(&late)?, &beat, &token).await?;
-    let sent_at = now()? - started;
+    let read = first_block(&reader).await;
+    // Its connection goes with it.
+    let _ = JsFuture::from(reader.cancel()).await;
+    let first = read?;
+    check(
+        response.status() == 200 && by_hand < OPEN_MS && first == OPENING,
+        || {
+            format!(
+                "by hand, fetch gave the stream (HTTP {}) after {by_hand} ms, with {first:?}",
+                response.status()
+            )
+        },
+    )?;
+    let saw = seen(&id).await?;
+    let streams = of(&saw, "events");
+    check(
+        streams.len() == 2 && streams.iter().all(|stream| stream["status"] == 200),
+        || format!("the via saw the streams {streams:?}"),
+    )?;
     note(&format!(
-        "timing diagnosis: a response whose body comes 2 s after its headers: fetch by hand gave \
-         it after {given:.1} ms and its first block ({first}) after {first_at:.1} ms; the \
-         transport, after {sent_at:.1} ms ({})",
-        match sent {
-            Ok(reply) => format!("{} bytes", reply.len()),
-            Err(err) => err.0,
-        }
-    ));
-
-    // The event stream, with a comment at once.
-    let primed_fault = json!([{ "endpoint": "events", "fault": "prime" }]);
-    let primed = via(&format!("primed-{run}"), primed_fault).await?;
-    let started = now()?;
-    let opened = opening(&transport_of(&primed)?, &room_id, &token).await?;
-    let primed_at = now()? - started;
-    let primed_opened = matches!(opened, Ok(EventStream::Open(_)));
-    drop(opened);
-
-    // The event stream of the router as it is, by the transport and by hand, at once.
-    let plain = via(&format!("plain-{run}"), json!([])).await?;
-    let by_transport = transport_of(&plain)?;
-    let path = format!("{plain}/rooms/{room_id}/events");
-    let headers = [("authorization", bearer.as_str())];
-    let started = now()?;
-    let through_transport = part("diagnosis: the stream by the transport", async {
-        let opened = opening(&by_transport, &room_id, &token).await?;
-        Ok((matches!(opened, Ok(EventStream::Open(_))), now()? - started))
-    });
-    let by_hand = part("diagnosis: the stream by hand", async {
-        let response = fetch("GET", &path, &headers, None).await;
-        let response = response.map_err(failed("fetch of the stream"))?;
-        let given = now()? - started;
-        let body = response
-            .body()
-            .ok_or_else(|| fail("the stream has no body"))?;
-        let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
-        let first = within(
-            17_000,
-            "the first block of the stream",
-            first_block(&reader),
-        )
-        .await;
-        let first_at = now()? - started;
-        // Its connection goes with it.
-        let _ = JsFuture::from(reader.cancel()).await;
-        Ok((given, first, first_at))
-    });
-    let (through_transport, by_hand) = futures::future::join(through_transport, by_hand).await;
-    let (transport_opened, transport_at) = through_transport?;
-    let (hand_given, hand_first, hand_first_at) = by_hand?;
-    let hand_first = match hand_first {
-        Ok(first) => first,
-        Err(err) => describe(&JsValue::from(err)),
-    };
-    let server = |saw: &Json| -> String {
-        let requests = of(saw, "events");
-        let request = requests.first();
-        let at = request.and_then(|request| request["at"].as_f64());
-        let done = request.and_then(|request| request["done"].as_f64());
-        match (at, done) {
-            (Some(at), Some(done)) => format!("ready {:.1} ms after it came", done - at),
-            _ => format!("{requests:?}"),
-        }
-    };
-    let primed_server = server(&seen(&format!("primed-{run}")).await?);
-    let plain_server = server(&seen(&format!("plain-{run}")).await?);
-    note(&format!(
-        "timing diagnosis: the stream with a comment at once opened ({primed_opened}) after \
-         {primed_at:.1} ms, its response {primed_server}; the stream as it is, by the transport, \
-         opened ({transport_opened}) after {transport_at:.1} ms, and by hand fetch gave it after \
-         {hand_given:.1} ms and its first block ({hand_first}) after {hand_first_at:.1} ms; the \
-         response of the second, {plain_server}"
+        "the stream opened after {by_transport:.1} ms by the transport and {by_hand:.1} ms by \
+         hand, its first block the comment {OPENING:?}"
     ));
     Ok(())
 }
 
 /// Each message of the protocol reaches its endpoint, through a `POST` with its token, without
 /// cookies, with its frame as its body; its response comes back whole, also one of many blocks;
-/// the event stream is a `GET` with the token in its header and not in its URL; and a redirect is
-/// not followed, and the client takes it as a reply that is not a frame.
+/// the event stream is a `GET` with the token in its header and not in its URL; a redirect is not
+/// followed, the client takes it as a reply that is not a frame, and the transport a redirect of
+/// the stream as a refusal without one; and a refusal of the stream that a browser may keep in its
+/// cache does not come from it: each opening reaches the server.
 #[wasm_bindgen]
 pub async fn fetch_messages(run: String) -> Result<(), JsError> {
-    step("fetch_messages", LIMIT_MS, messages(&run)).await
+    within(LIMIT_MS, "fetch_messages", messages(&run)).await
 }
 
 async fn messages(run: &str) -> Result<(), JsError> {
@@ -682,7 +518,7 @@ async fn messages(run: &str) -> Result<(), JsError> {
         let (_, len) = exchange(&transport, &message, &token).await?;
         sent.push((message, len));
     }
-    let opened = opening(&transport, &room_id, &token).await?;
+    let opened = transport.events(&room_id, &token).await;
     let opened = opened.map_err(|err| fail(format!("events: {err}")))?;
     check(matches!(opened, EventStream::Open(_)), || {
         format!("the event stream gave {opened:?}")
@@ -736,27 +572,6 @@ async fn messages(run: &str) -> Result<(), JsError> {
     check(got == expected, || {
         format!("the stream reached the router as {got}")
     })?;
-    let first = requests
-        .first()
-        .and_then(|request| request["at"].as_f64())
-        .unwrap_or(0.0);
-    let server: Vec<String> = requests
-        .iter()
-        .map(|request| {
-            let at = request["at"].as_f64().unwrap_or(f64::NAN);
-            let done = request["done"].as_f64().unwrap_or(f64::NAN);
-            format!(
-                "{} at {:.1} ready {:.1}",
-                request["endpoint"],
-                at - first,
-                done - at
-            )
-        })
-        .collect();
-    note(&format!(
-        "timing the server saw, in ms from the first: {}",
-        server.join("; ")
-    ));
     let longest = sent.iter().map(|(_, len)| *len).max().unwrap_or(0);
     check(longest > 256 << 10, || {
         format!("the longest reply was of {longest} bytes, one block")
@@ -764,12 +579,22 @@ async fn messages(run: &str) -> Result<(), JsError> {
 
     // A redirect, which is not followed.
     let id = format!("redirect-{run}");
-    let faults = json!([{ "endpoint": "heartbeat", "fault": "redirect" }]);
+    let faults = json!([
+        { "endpoint": "heartbeat", "fault": "redirect" },
+        { "endpoint": "events", "fault": "redirect" },
+    ]);
     let redirecting = transport_of(&via(&id, faults).await?)?;
-    let reply = sending(&redirecting, &heartbeat(&room_id, &client_id), &token).await?;
+    let reply = redirecting
+        .send(&heartbeat(&room_id, &client_id), &token)
+        .await;
     check(reply.as_deref() == Ok(&[][..]), || {
         format!("a redirect gave {reply:?}, not an empty reply")
     })?;
+    let opened = redirecting.events(&room_id, &token).await;
+    check(
+        matches!(&opened, Ok(EventStream::Refused(frame)) if frame.is_empty()),
+        || format!("a redirect of the stream gave {opened:?}, not a refusal without a frame"),
+    )?;
     let core = Client::open(
         ClientConfig::new("harness"),
         MemoryStorageEngine::new(),
@@ -777,33 +602,48 @@ async fn messages(run: &str) -> Result<(), JsError> {
         redirecting.clone(),
         Tokens::default(),
     );
-    let core = part("opening the core", async {
-        core.await.map_err(client("Client::open"))
-    });
-    let core = core.await?;
-    let token = Tokens::default().token(&core.client_id(), &room_id).await;
-    let token = token.map_err(|err| fail(err.to_string()))?;
-    let opened = core.open_room(room_id.clone(), token);
-    part("opening the room of the core", async {
-        opened.await.map_err(client("open_room"))
-    })
-    .await?;
-    let beat = part("a heartbeat redirected", async {
-        Ok(core.heartbeat(room_id.clone()).await)
-    });
-    let beat = beat.await?;
+    let core = core.await.map_err(client("Client::open"))?;
+    let core_token = Tokens::default().token(&core.client_id(), &room_id).await;
+    let core_token = core_token.map_err(|err| fail(err.to_string()))?;
+    core.open_room(room_id.clone(), core_token)
+        .await
+        .map_err(client("open_room"))?;
+    let beat = core.heartbeat(room_id.clone()).await;
     check(
         matches!(&beat, Err(ClientError::Network(err)) if err.starts_with("Invalid reply")),
         || format!("a heartbeat redirected gave {beat:?}"),
     )?;
-    let shutdown = core.shutdown();
-    part("shutting the core down", async {
-        shutdown.await.map_err(client("shutdown"))
-    })
-    .await?;
+    core.shutdown().await.map_err(client("shutdown"))?;
     let saw = seen(&id).await?;
     check(of(&saw, "landing").is_empty(), || {
         format!("the redirect was followed: {saw}")
+    })?;
+    let (beats, streams) = (of(&saw, "heartbeat"), of(&saw, "events"));
+    let redirected = |requests: &[&Json]| {
+        !requests.is_empty() && requests.iter().all(|request| request["status"] == 302)
+    };
+    check(redirected(&beats) && redirected(&streams), || {
+        format!("the via did not redirect the heartbeats and the stream: {saw}")
+    })?;
+
+    // A refusal of the stream that a browser may keep in its cache, opened twice.
+    let cache_id = format!("cache-{run}");
+    let refusal = json!({ "refuse": { "code": "RoomNotFound", "max_age": 600 } });
+    let faults = json!([{ "endpoint": "events", "fault": refusal }]);
+    let caching = transport_of(&via(&cache_id, faults).await?)?;
+    for _ in 0..2 {
+        let opened = caching.events(&room_id, &token).await;
+        check(
+            matches!(&opened, Ok(EventStream::Refused(frame)) if !frame.is_empty()),
+            || format!("a refusal of the stream gave {opened:?}"),
+        )?;
+    }
+    let reached = of(&seen(&cache_id).await?, "events").len();
+    check(reached == 2, || {
+        format!(
+            "of two openings refused with a response a browser may keep, {reached} reached the \
+             server"
+        )
     })?;
     note(&format!(
         "{} messages reached their endpoints with their token and no cookie, and their replies \
@@ -825,7 +665,7 @@ fn transport_of(url: &str) -> Result<FetchTransport, JsError> {
 /// same way.
 #[wasm_bindgen]
 pub async fn fetch_limits(run: String) -> Result<(), JsError> {
-    step("fetch_limits", LIMIT_MS, limits(&run)).await
+    within(LIMIT_MS, "fetch_limits", limits(&run)).await
 }
 
 async fn limits(run: &str) -> Result<(), JsError> {
@@ -850,7 +690,7 @@ async fn limits(run: &str) -> Result<(), JsError> {
     let too_long = |reply: &Result<Vec<u8>, zemdb_client::TransportError>| matches!(reply, Err(zemdb_client::TransportError(err)) if err.contains("longer than a frame"));
 
     let started = now()?;
-    let announced = sending(&transport, &beat, &token).await?;
+    let announced = transport.send(&beat, &token).await;
     let took = now()? - started;
     check(too_long(&announced), || {
         format!(
@@ -866,7 +706,7 @@ async fn limits(run: &str) -> Result<(), JsError> {
         format!("of a response that announces {LONG} bytes, the server wrote {announced_written}")
     })?;
 
-    let brought = sending(&transport, &beat, &token).await?;
+    let brought = transport.send(&beat, &token).await;
     check(too_long(&brought), || {
         format!(
             "a response that brings {LONG} bytes gave {:?}",
@@ -880,13 +720,13 @@ async fn limits(run: &str) -> Result<(), JsError> {
     )?;
 
     for announce in [true, false] {
-        let whole = sending(&transport, &beat, &token).await?;
+        let whole = transport.send(&beat, &token).await;
         let len = whole.as_ref().map(Vec::len);
         check(len == Ok(MAX_FRAME_SIZE), || {
             format!("a response of a frame (with its length: {announce}) gave {len:?}")
         })?;
     }
-    let longer = sending(&transport, &beat, &token).await?;
+    let longer = transport.send(&beat, &token).await;
     check(too_long(&longer), || {
         format!(
             "a response of a frame and a byte gave {:?}",
@@ -894,7 +734,7 @@ async fn limits(run: &str) -> Result<(), JsError> {
         )
     })?;
 
-    let refused = opening(&transport, &room_id, &token).await?;
+    let refused = transport.events(&room_id, &token).await;
     check(refused.is_err(), || {
         format!("a refusal of the stream longer than a frame gave {refused:?}")
     })?;
@@ -928,13 +768,14 @@ async fn closed(id: &str, index: usize) -> Result<usize, JsError> {
 }
 
 /// A request is cut once it waits for its headers, or for the next block of its body, for the
-/// idle timeout ([`IDLE_MS`]): never before it, and soon after it. One whose headers come before
+/// idle timeout ([`IDLE_MS`]): never before it, and soon after it, each cut within the wide margin
+/// and their median within the narrow one. One whose headers come before
 /// it, or whose body comes slowly, each block before it and all of it after several, is not cut,
 /// and comes whole. Opening the event stream has the same timeout until its headers. A request
 /// cut by the network fails at once, with another error than a timeout.
 #[wasm_bindgen]
 pub async fn fetch_timeouts(run: String) -> Result<(), JsError> {
-    step("fetch_timeouts", LIMIT_MS, timeouts(&run)).await
+    within(LIMIT_MS, "fetch_timeouts", timeouts(&run)).await
 }
 
 async fn timeouts(run: &str) -> Result<(), JsError> {
@@ -958,7 +799,7 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
         "silent in the middle of its body",
     ] {
         let started = now()?;
-        let reply = sending(&transport, &beat, &token).await?;
+        let reply = transport.send(&beat, &token).await;
         let took = now()? - started;
         check(stalled(&reply), || {
             format!("a request {what} gave {reply:?}")
@@ -984,7 +825,7 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
     })?;
 
     let started = now()?;
-    let opened = opening(&transport, &room_id, &token).await?;
+    let opened = transport.events(&room_id, &token).await;
     let took = now()? - started;
     let opened_stalled = matches!(&opened, Err(err) if err.0.contains("did not advance"));
     check(opened_stalled, || {
@@ -993,10 +834,19 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
     check((IDLE_MS..IDLE_MS + LATE_MS).contains(&took), || {
         format!("a silent opening of the stream was cut after {took} ms")
     })?;
+    // A moment in which the machine stalls moves one cut, not their median.
+    let all = [cuts[0], cuts[1], took];
+    let usual = median(&all);
+    check(usual <= IDLE_MS + MEDIAN_LATE_MS, || {
+        format!(
+            "the cuts came after {all:?} ms, their median {usual} ms, with an idle timeout of \
+             {IDLE_MS}"
+        )
+    })?;
 
     set_network(false).await?;
     let started = now()?;
-    let offline = sending(&transport, &beat, &token).await?;
+    let offline = transport.send(&beat, &token).await;
     let offline_took = now()? - started;
     set_network(true).await?;
     let failed = matches!(&offline, Err(err) if err.0.contains(" failed: "));
@@ -1021,7 +871,7 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
 /// the next request goes at once.
 #[wasm_bindgen]
 pub async fn fetch_dropped(run: String) -> Result<(), JsError> {
-    step("fetch_dropped", LIMIT_MS, dropped(&run)).await
+    within(LIMIT_MS, "fetch_dropped", dropped(&run)).await
 }
 
 async fn dropped(run: &str) -> Result<(), JsError> {
@@ -1093,11 +943,12 @@ async fn dropped(run: &str) -> Result<(), JsError> {
 
 /// The event stream comes block by block, as the server writes it: the half of an event comes
 /// before its other half. Through the worker, the parser of the client takes an event split in
-/// several blocks, and several events in one block, and applies their operations, which no sync
-/// brings; and an event longer than 64 KiB closes the stream, and the worker opens another one.
+/// several blocks, and several events in one block (the via says it wrote them so), and applies
+/// their operations, which no sync brings; and an event longer than 64 KiB closes the stream, and
+/// the worker opens another one.
 #[wasm_bindgen]
 pub async fn fetch_stream(run: String) -> Result<(), JsError> {
-    step("fetch_stream", LIMIT_MS, stream(&run)).await
+    within(LIMIT_MS, "fetch_stream", stream(&run)).await
 }
 
 async fn stream(run: &str) -> Result<(), JsError> {
@@ -1110,7 +961,7 @@ async fn stream(run: &str) -> Result<(), JsError> {
         json!([{ "endpoint": "events", "fault": { "split": { "pieces": 2, "ms": 1000 } } }]);
     let transport = transport_of(&via(&id, faults).await?)?;
     let (_, token) = bare_token(&blocks_room).await?;
-    let opened = opening(&transport, &blocks_room, &token).await?;
+    let opened = transport.events(&blocks_room, &token).await;
     let Ok(EventStream::Open(mut blocks)) = opened else {
         return Err(fail(format!("the stream gave {opened:?}")));
     };
@@ -1153,7 +1004,8 @@ async fn stream(run: &str) -> Result<(), JsError> {
     let mut parsed = Vec::new();
     for (name, fault) in [
         ("split", json!({ "split": { "pieces": 3, "ms": 100 } })),
-        ("joined", json!({ "join": { "ms": 300 } })),
+        // A window that the three writes fit in, also with the machine loaded.
+        ("joined", json!({ "join": { "ms": 1000 } })),
         ("oversized", json!("oversized")),
     ] {
         let room_id = create_room(run, name, json!({})).await?;
@@ -1169,7 +1021,7 @@ async fn stream(run: &str) -> Result<(), JsError> {
         let tokens = Tokens::default();
         let dir = scenario(run, name);
         let zemdb = facade(&dir, &transport, config(Freshness::Live), &tokens).await?;
-        let room = open_room(&zemdb, room_id.clone()).await?;
+        let room = zemdb.room(room_id.clone()).await.map_err(client("room"))?;
         let opened = || async {
             let saw = seen(&id).await?;
             Ok(stream_open(&room).await? && !of(&saw, "sync").is_empty())
@@ -1190,6 +1042,21 @@ async fn stream(run: &str) -> Result<(), JsError> {
         check(opens == expected_opens, || {
             format!("the stream of {name} opened {opens} times, not {expected_opens}")
         })?;
+        // The ends of an event of each block that the via wrote of the first stream.
+        let first = of(&saw, "events").first().copied().cloned();
+        let written: Vec<u64> = first
+            .as_ref()
+            .and_then(|stream| stream["blocks"].as_array())
+            .map(|blocks| blocks.iter().filter_map(Json::as_u64).collect())
+            .unwrap_or_default();
+        let reshaped = match name {
+            "split" => written.contains(&0),
+            "joined" => written.iter().any(|&ends| ends >= 2),
+            _ => true,
+        };
+        check(reshaped, || {
+            format!("the via wrote the stream of {name} in blocks of {written:?} events")
+        })?;
         // The stream that the client closed is gone from the server once it sees its connection
         // close.
         until(
@@ -1197,8 +1064,11 @@ async fn stream(run: &str) -> Result<(), JsError> {
             || async { Ok(flight(&seen(&id).await?, "in_flight", "events") == 1) },
         )
         .await?;
-        parsed.push(format!("{name}: {opens} streams, {} syncs", syncs.len()));
-        shut_down(&zemdb).await?;
+        parsed.push(format!(
+            "{name}: {opens} streams, {} syncs, blocks of {written:?} events",
+            syncs.len()
+        ));
+        zemdb.shutdown().await.map_err(client("shutdown"))?;
     }
     writer.shutdown().await?;
     note(&format!(
@@ -1212,11 +1082,11 @@ async fn stream(run: &str) -> Result<(), JsError> {
 /// native: `EventsDisabled` leaves it as in `Periodic` (its status says so), and it opens the
 /// stream again after `events_retry`, never before, while its heartbeats catch the room up;
 /// `Unauthorized` renews the token and opens the stream again at once with the new one;
-/// `Forbidden` renews the token before the next request of the room, and the stream opens again
-/// after a retry; and `RateLimited` opens it again after the backoff of the worker.
+/// `Forbidden` renews the token before the next request of the room (one in flight may still
+/// carry the old one), and the stream opens again after a retry, with the new one; and `RateLimited` opens it again after the backoff of the worker.
 #[wasm_bindgen]
 pub async fn fetch_refusals(run: String) -> Result<(), JsError> {
-    step("fetch_refusals", LIMIT_MS, refusals(&run)).await
+    within(LIMIT_MS, "fetch_refusals", refusals(&run)).await
 }
 
 async fn refusals(run: &str) -> Result<(), JsError> {
@@ -1239,7 +1109,7 @@ async fn refusals(run: &str) -> Result<(), JsError> {
         config.events_retry = Duration::from_secs_f64(RETRY_MS / 1000.0);
         let dir = scenario(run, name);
         let zemdb = facade(&dir, &transport, config, &tokens).await?;
-        let room = open_room(&zemdb, room_id.clone()).await?;
+        let room = zemdb.room(room_id.clone()).await.map_err(client("room"))?;
         // The room asked for its first token.
         let first = 1;
         match code {
@@ -1248,10 +1118,7 @@ async fn refusals(run: &str) -> Result<(), JsError> {
                     Ok(of(&seen(&id).await?, "events").len() >= 2)
                 })
                 .await?;
-                let status = bounded("status", async {
-                    room.status().await.map_err(client("status"))
-                })
-                .await?;
+                let status = room.status().await.map_err(client("status"))?;
                 let worker = status
                     .worker
                     .ok_or_else(|| fail("the room has no worker"))?;
@@ -1306,15 +1173,31 @@ async fn refusals(run: &str) -> Result<(), JsError> {
                     .iter()
                     .filter(|request| request["at"].as_f64().unwrap_or(0.0) > at)
                     .collect();
-                let renewed = !after.is_empty()
-                    && after.iter().all(|request| authorization(request) != old)
+                // A request whose task took the token before the refusal reached the worker
+                // (a heartbeat) may come after it with the old one: at most one. From the first
+                // request with the new token, every request carries it, and so does every
+                // opening of the stream after the refusal.
+                let renewal = after
+                    .iter()
+                    .position(|request| authorization(request) != old);
+                let in_flight = renewal.unwrap_or(after.len());
+                let renewed = renewal.is_some_and(|renewal| {
+                    after[renewal..]
+                        .iter()
+                        .all(|request| authorization(request) != old)
+                }) && in_flight <= 1
+                    && after
+                        .iter()
+                        .filter(|request| request["endpoint"] == "events")
+                        .all(|request| authorization(request) != old)
                     && tokens.given() == first + 1;
                 check(renewed, || {
                     format!("after Forbidden, the requests were {after:?}")
                 })?;
                 reactions.push(format!(
-                    "forbidden: {} requests after it with a new token",
-                    after.len()
+                    "forbidden: {} requests after it with a new token, {in_flight} in flight \
+                     with the old one",
+                    after.len() - in_flight
                 ));
             }
             _ => {
@@ -1336,7 +1219,7 @@ async fn refusals(run: &str) -> Result<(), JsError> {
                 reactions.push(format!("rate limited: again after {gaps:.1?} ms"));
             }
         }
-        shut_down(&zemdb).await?;
+        zemdb.shutdown().await.map_err(client("shutdown"))?;
     }
     writer.shutdown().await?;
     note(&reactions.join("; "));
@@ -1349,7 +1232,7 @@ async fn refusals(run: &str) -> Result<(), JsError> {
 /// `Periodic`) lets another one in.
 #[wasm_bindgen]
 pub async fn fetch_streams(run: String) -> Result<(), JsError> {
-    step("fetch_streams", LIMIT_MS, streams(&run)).await
+    within(LIMIT_MS, "fetch_streams", streams(&run)).await
 }
 
 async fn streams(run: &str) -> Result<(), JsError> {
@@ -1364,7 +1247,7 @@ async fn streams(run: &str) -> Result<(), JsError> {
     let mut rooms = Vec::new();
     for index in 0..ROOMS {
         let room_id = create_room(run, &format!("streams-{index}"), json!({})).await?;
-        rooms.push(open_room(&zemdb, room_id).await?);
+        rooms.push(zemdb.room(room_id).await.map_err(client("room"))?);
     }
     let open = |rooms: Vec<RoomHandle>| async move {
         let mut open = Vec::new();
@@ -1388,10 +1271,7 @@ async fn streams(run: &str) -> Result<(), JsError> {
         format!("the streams open are {opened:?}")
     })?;
     for room in &rooms {
-        let status = bounded("status", async {
-            room.status().await.map_err(client("status"))
-        })
-        .await?;
+        let status = room.status().await.map_err(client("status"))?;
         let worker = status
             .worker
             .ok_or_else(|| fail("a room without a worker"))?;
@@ -1426,7 +1306,7 @@ async fn streams(run: &str) -> Result<(), JsError> {
     // A room that lets its stream go lets another one in.
     let streaming: Vec<usize> = (0..ROOMS).filter(|index| opened[*index]).collect();
     let (closing, periodic) = (streaming[0], streaming[1]);
-    close(&rooms[closing]).await?;
+    rooms[closing].close().await.map_err(client("close"))?;
     rooms[periodic].set_freshness(Freshness::Periodic);
     let left: Vec<RoomHandle> = (0..ROOMS)
         .filter(|index| *index != closing && *index != periodic)
@@ -1448,7 +1328,7 @@ async fn streams(run: &str) -> Result<(), JsError> {
     })
     .await?;
     let opens = of(&seen(&id).await?, "events").len();
-    shut_down(&zemdb).await?;
+    zemdb.shutdown().await.map_err(client("shutdown"))?;
     writer.shutdown().await?;
     note(&format!(
         "{ROOMS} rooms in Live over 2 streams: their writes went, and the stream of a room \
@@ -1462,7 +1342,7 @@ async fn streams(run: &str) -> Result<(), JsError> {
 /// for it is cut with its room.
 #[wasm_bindgen]
 pub async fn fetch_permits_syncs(run: String) -> Result<(), JsError> {
-    step("fetch_permits_syncs", LIMIT_MS, permits_syncs(&run)).await
+    within(LIMIT_MS, "fetch_permits_syncs", permits_syncs(&run)).await
 }
 
 async fn permits_syncs(run: &str) -> Result<(), JsError> {
@@ -1485,8 +1365,8 @@ async fn permits_syncs(run: &str) -> Result<(), JsError> {
     let tokens = Tokens::default();
     let dir = scenario(run, "syncs");
     let zemdb = facade(&dir, &transport, config(Freshness::Periodic), &tokens).await?;
-    let a = open_room(&zemdb, ids[0].clone()).await?;
-    let b = open_room(&zemdb, ids[1].clone()).await?;
+    let a = zemdb.room(ids[0].clone()).await.map_err(client("room"))?;
+    let b = zemdb.room(ids[1].clone()).await.map_err(client("room"))?;
     reaches(&a, 3, 3).await?;
     reaches(&b, 3, 3).await?;
     let seen1 = seen(&id).await?;
@@ -1498,7 +1378,7 @@ async fn permits_syncs(run: &str) -> Result<(), JsError> {
     // A sync held by the server, with the permit: the syncs of the others wait for it. Its own
     // request, which the server never answers: one more sync of the rooms before it may still be
     // in flight, and the permit would go to whichever sync asked first.
-    let held = open_room(&zemdb, ids[2].clone()).await?;
+    let held = zemdb.room(ids[2].clone()).await.map_err(client("room"))?;
     until("the sync of the room held reaches the server", || async {
         let saw = seen(&id).await?;
         Ok(of(&saw, "sync")
@@ -1506,8 +1386,8 @@ async fn permits_syncs(run: &str) -> Result<(), JsError> {
             .any(|sync| sync["room"] == ids[2].as_str()))
     })
     .await?;
-    let waiting = open_room(&zemdb, ids[3].clone()).await?;
-    let cut = open_room(&zemdb, ids[4].clone()).await?;
+    let waiting = zemdb.room(ids[3].clone()).await.map_err(client("room"))?;
+    let cut = zemdb.room(ids[4].clone()).await.map_err(client("room"))?;
     sleep(1000).await?;
     let syncs = of(&seen(&id).await?, "sync").len();
     check(
@@ -1516,17 +1396,17 @@ async fn permits_syncs(run: &str) -> Result<(), JsError> {
     )?;
     // The sync that waits for the permit is cut with its room.
     let started = now()?;
-    close(&cut).await?;
+    cut.close().await.map_err(client("close"))?;
     let closing = now()? - started;
     check(closing < LATE_MS, || {
         format!("closing a room whose sync waits took {closing} ms")
     })?;
     // Closing the room cuts the sync that holds it, which lets it go.
-    close(&held).await?;
+    held.close().await.map_err(client("close"))?;
     let released = now()?;
     reaches(&waiting, 3, 3).await?;
     let after = now()? - released;
-    shut_down(&zemdb).await?;
+    zemdb.shutdown().await.map_err(client("shutdown"))?;
     note(&format!(
         "the syncs of two rooms went one at a time ({together} at once); with one held, {syncs} \
          syncs had reached the server; closing a room whose sync waited took {closing:.1} ms, \
@@ -1539,10 +1419,11 @@ async fn permits_syncs(run: &str) -> Result<(), JsError> {
 /// the transfers: one of a room in `Live`, which its sync downloads once its stream opens, and one
 /// of a room in `Periodic`, which the task of its transfers downloads. Meanwhile a third room syncs
 /// soon, while a download is in flight: a long download, also one of a sync, does not hold back
-/// the sync of another room.
+/// the sync of another room. After its download, a sync takes the permit of the syncs again, and
+/// the download of a confirmation goes over the permit of the transfers too.
 #[wasm_bindgen]
 pub async fn fetch_permits_transfers(run: String) -> Result<(), JsError> {
-    step("fetch_permits_transfers", LIMIT_MS, permits_transfers(&run)).await
+    within(LIMIT_MS, "fetch_permits_transfers", permits_transfers(&run)).await
 }
 
 async fn permits_transfers(run: &str) -> Result<(), JsError> {
@@ -1569,15 +1450,21 @@ async fn permits_transfers(run: &str) -> Result<(), JsError> {
     let tokens = Tokens::default();
     let dir = scenario(run, "transfers");
     let zemdb = facade(&dir, &transport, config(Freshness::Periodic), &tokens).await?;
-    let x = open_room(&zemdb, behind[0].clone()).await?;
+    let x = zemdb
+        .room(behind[0].clone())
+        .await
+        .map_err(client("room"))?;
     x.set_freshness(Freshness::Live);
-    let y = open_room(&zemdb, behind[1].clone()).await?;
+    let y = zemdb
+        .room(behind[1].clone())
+        .await
+        .map_err(client("room"))?;
     until("a download reaches the server", || async {
         Ok(flight(&seen(&id).await?, "in_flight", "snapshot/chunk") == 1)
     })
     .await?;
     let started = now()?;
-    let z = open_room(&zemdb, ahead).await?;
+    let z = zemdb.room(ahead).await.map_err(client("room"))?;
     reaches(&z, 3, 3).await?;
     let synced = now()? - started;
     let seen1 = seen(&id).await?;
@@ -1597,14 +1484,98 @@ async fn permits_transfers(run: &str) -> Result<(), JsError> {
     check(together == 1 && chunks >= 2, || {
         format!("{together} chunks of downloads were in flight at once, of {chunks}")
     })?;
-    shut_down(&zemdb).await?;
-    let confirmed = part("the confirmation", confirmation(run, CHUNK_MS)).await?;
+    zemdb.shutdown().await.map_err(client("shutdown"))?;
+    let again = reacquired(run).await?;
+    let confirmed = confirmation(run, CHUNK_MS).await?;
     note(&format!(
         "{chunks} chunks of the downloads of two rooms behind the log (one in Live, one in \
          Periodic), {together} at a time, each held {CHUNK_MS} ms by the server; meanwhile a \
-         third room synced in {synced:.1} ms; {confirmed}"
+         third room synced in {synced:.1} ms; {again}; {confirmed}"
     ));
     Ok(())
+}
+
+/// After the download of its sync, the sync of a room takes the permit of the syncs again before
+/// it goes on: the sync of another room, which came while the download was in flight and which
+/// the server never answers, holds it, and the room that downloaded installs its snapshot and
+/// syncs nothing more until that sync is cut.
+async fn reacquired(run: &str) -> Result<String, JsError> {
+    // Long enough for the sync of the other room to come while it is in flight.
+    const CHUNK_MS: u64 = 1000;
+    let behind = create_room(run, "reacquired", json!({ "ram_max_ops": 5 })).await?;
+    let made = json!({ "room_id": behind.as_str(), "rows": 20, "more": 3 });
+    harness("/harness/behind", made, 200).await?;
+    let writer = Writer::new().await?;
+    let holding = create_room(run, "holding", json!({})).await?;
+    for key in 1..=3 {
+        writer.write(&holding, key).await?;
+    }
+    writer.shutdown().await?;
+    let id = format!("reacquired-{run}");
+    let faults = json!([
+        { "endpoint": "snapshot/chunk", "fault": { "delay": { "ms": CHUNK_MS } } },
+        { "endpoint": "sync", "room": holding.as_str(), "fault": "silent" },
+    ]);
+    let transport = transport_of(&via(&id, faults).await?)?;
+    let tokens = Tokens::default();
+    let dir = scenario(run, "reacquired");
+    let zemdb = facade(&dir, &transport, config(Freshness::Live), &tokens).await?;
+    let room = zemdb.room(behind.clone()).await.map_err(client("room"))?;
+    until("the download of the sync reaches the server", || async {
+        Ok(flight(&seen(&id).await?, "in_flight", "snapshot/chunk") == 1)
+    })
+    .await?;
+    let held = zemdb.room(holding.clone()).await.map_err(client("room"))?;
+    until("the sync of the room held reaches the server", || async {
+        let saw = seen(&id).await?;
+        Ok(of(&saw, "sync")
+            .iter()
+            .any(|sync| sync["room"] == holding.as_str()))
+    })
+    .await?;
+    // It took the permit of the syncs while the download was in flight.
+    check(
+        flight(&seen(&id).await?, "in_flight", "snapshot/chunk") == 1,
+        || "the sync held came once the download had ended".to_string(),
+    )?;
+    until("the download ends", || async {
+        Ok(flight(&seen(&id).await?, "in_flight", "snapshot/chunk") == 0)
+    })
+    .await?;
+    until("the room installs its snapshot", || async {
+        Ok(rows(&room).await?.0 >= 20)
+    })
+    .await?;
+    // Time for a sync that does not wait for the permit to go.
+    sleep(300).await?;
+    let saw = seen(&id).await?;
+    let ended = of(&saw, "snapshot/chunk")
+        .iter()
+        .filter_map(|chunk| chunk["done"].as_f64())
+        .fold(0.0, f64::max);
+    let after = of(&saw, "sync")
+        .iter()
+        .filter(|sync| sync["room"] == behind.as_str())
+        .filter(|sync| sync["at"].as_f64().is_some_and(|at| at > ended))
+        .count();
+    let reached = rows(&room).await?;
+    check(after == 0 && reached == (20, 20), || {
+        format!(
+            "while another sync held the permit, the room that downloaded sent {after} syncs \
+             after its download, and has {} rows at {}",
+            reached.0, reached.1
+        )
+    })?;
+    // Closing the room cuts the sync that holds the permit, which lets it go.
+    held.close().await.map_err(client("close"))?;
+    let released = now()?;
+    reaches(&room, 23, 23).await?;
+    let caught_up = now()? - released;
+    zemdb.shutdown().await.map_err(client("shutdown"))?;
+    Ok(format!(
+        "after its download, a room waited for the permit of the syncs, which another sync held, \
+         and caught up {caught_up:.1} ms after that sync was cut"
+    ))
 }
 
 /// The download of a confirmation (`Transfer::Beat`) goes over the permit of the transfers too:
@@ -1629,12 +1600,12 @@ async fn confirmation(run: &str, chunk_ms: u64) -> Result<String, JsError> {
     let mut config = config(Freshness::Live);
     config.heartbeat_interval = Duration::from_secs(59);
     let zemdb = facade(&dir, &transport, config, &tokens).await?;
-    let confirmed = open_room(&zemdb, rooms[0].clone()).await?;
+    let confirmed = zemdb.room(rooms[0].clone()).await.map_err(client("room"))?;
     until("the stream of the room that waits opens", || {
         stream_open(&confirmed)
     })
     .await?;
-    let downloading = open_room(&zemdb, rooms[1].clone()).await?;
+    let downloading = zemdb.room(rooms[1].clone()).await.map_err(client("room"))?;
     until("the download in a sync reaches the server", || async {
         Ok(flight(&seen(&id).await?, "in_flight", "snapshot/chunk") == 1)
     })
@@ -1651,17 +1622,106 @@ async fn confirmation(run: &str, chunk_ms: u64) -> Result<String, JsError> {
             "{together} chunks of a confirmation and a sync were in flight at once, of {chunks}"
         )
     })?;
-    shut_down(&zemdb).await?;
+    zemdb.shutdown().await.map_err(client("shutdown"))?;
     Ok(format!(
         "the download of a confirmation and that of a sync went {together} at a time"
     ))
+}
+
+/// The upload of a snapshot that the server asks of the client goes over the permit of the
+/// transfers too: while a room in `Periodic`, whose client the server designates to upload a
+/// snapshot (the ack of a heartbeat of its worker says so), uploads it, the download of another
+/// room, behind the log, waits, and goes once the upload ended. The via never sees a chunk of the
+/// one and a chunk of the other at once.
+#[wasm_bindgen]
+pub async fn fetch_permits_uploads(run: String) -> Result<(), JsError> {
+    within(LIMIT_MS, "fetch_permits_uploads", permits_uploads(&run)).await
+}
+
+async fn permits_uploads(run: &str) -> Result<(), JsError> {
+    const CHUNK_MS: u64 = 1000;
+    let uploads = create_room(run, "uploads", json!({ "ram_max_ops": 5 })).await?;
+    let behind = create_room(run, "downloads", json!({ "ram_max_ops": 5 })).await?;
+    let made = json!({ "room_id": behind.as_str(), "rows": 20, "more": 3 });
+    harness("/harness/behind", made, 200).await?;
+    let id = format!("uploads-{run}");
+    let faults = json!([
+        { "endpoint": "snapshot/upload-chunk", "fault": { "delay": { "ms": CHUNK_MS } } },
+    ]);
+    let transport = transport_of(&via(&id, faults).await?)?;
+    let tokens = Tokens::default();
+    let dir = scenario(run, "uploads");
+    let zemdb = facade(&dir, &transport, config(Freshness::Periodic), &tokens).await?;
+    let uploading = zemdb.room(uploads.clone()).await.map_err(client("room"))?;
+    until("the room that uploads registers", || async {
+        Ok(uploading
+            .status()
+            .await
+            .map_err(client("status"))?
+            .registered)
+    })
+    .await?;
+    // Another client writes the room and leaves; once this one acknowledged the head, which
+    // prunes the log, a third registers without a cursor and needs a snapshot, which the server
+    // asks of this one.
+    let needs = json!({ "room_id": uploads.as_str(), "rows": 20 });
+    let needed = harness("/harness/needs", needs, 200).await?;
+    let needed: Json = serde_json::from_str(&needed).map_err(|err| fail(err.to_string()))?;
+    check(needed["snapshot"].is_null(), || {
+        format!("the client that needs a snapshot found one: {needed}")
+    })?;
+    until("the upload reaches the server", || async {
+        Ok(flight(&seen(&id).await?, "in_flight", "snapshot/upload-chunk") == 1)
+    })
+    .await?;
+    let started = now()?;
+    let downloading = zemdb.room(behind.clone()).await.map_err(client("room"))?;
+    reaches(&downloading, 23, 23).await?;
+    let caught_up = now()? - started;
+    until("the upload ends", || async {
+        Ok(flight(&seen(&id).await?, "in_flight", "snapshot/upload-chunk") == 0)
+    })
+    .await?;
+    let saw = seen(&id).await?;
+    let (uploaded, downloaded) = (
+        of(&saw, "snapshot/upload-chunk"),
+        of(&saw, "snapshot/chunk"),
+    );
+    let staged = uploaded.iter().all(|chunk| chunk["status"] == 200);
+    check(
+        staged && !uploaded.is_empty() && !downloaded.is_empty(),
+        || format!("the via saw the uploads {uploaded:?} and the downloads {downloaded:?}"),
+    )?;
+    let span = |request: &Json| (request["at"].as_f64(), request["done"].as_f64());
+    let apart = uploaded.iter().all(|up| {
+        downloaded.iter().all(|down| match (span(up), span(down)) {
+            ((Some(up_at), Some(up_done)), (Some(down_at), Some(down_done))) => {
+                up_done <= down_at || down_done <= up_at
+            }
+            _ => false,
+        })
+    });
+    check(apart, || {
+        format!("a chunk of an upload and one of a download were in flight at once: {saw}")
+    })?;
+    zemdb.shutdown().await.map_err(client("shutdown"))?;
+    note(&format!(
+        "the upload of a snapshot that the server asked for ({} chunks, each held {CHUNK_MS} ms \
+         by the server, with the tail of the log at {}) and the download of another room ({} \
+         chunks) went one at a time; the room behind the log caught up {caught_up:.1} ms after \
+         it opened",
+        uploaded.len(),
+        needed["tail"],
+        downloaded.len()
+    ));
+    Ok(())
 }
 
 /// The acceptance with the real server: a client in `Live` writes, and what another client
 /// writes comes through its event stream; the client stays open across the reload.
 #[wasm_bindgen]
 pub async fn fetch_accept(run: String) -> Result<(), JsError> {
-    step("fetch_accept", LIMIT_MS, accept(&run)).await
+    within(LIMIT_MS, "fetch_accept", accept(&run)).await
 }
 
 async fn accept(run: &str) -> Result<(), JsError> {
@@ -1670,18 +1730,14 @@ async fn accept(run: &str) -> Result<(), JsError> {
     let tokens = Tokens::default();
     let dir = scenario(run, "accept");
     let zemdb = facade(&dir, &transport, config(Freshness::Live), &tokens).await?;
-    let room = open_room(&zemdb, room_id.clone()).await?;
+    let room = zemdb.room(room_id.clone()).await.map_err(client("room"))?;
     until("the stream opens", || stream_open(&room)).await?;
     let users = room.table("users").map_err(client("table"))?;
     for key in 1..=3 {
         let row = zemdb_client::Row::new()
             .with("id", Value::Int(key))
             .with("name", Value::from(name(key).as_str()));
-        let inserted = users.insert(&row);
-        part("an insert", async {
-            inserted.await.map_err(client("insert"))
-        })
-        .await?;
+        users.insert(&row).await.map_err(client("insert"))?;
     }
     let writer = Writer::new().await?;
     for key in 4..=5 {
@@ -1698,9 +1754,9 @@ async fn accept(run: &str) -> Result<(), JsError> {
 /// catches the room up, and in `Live` what another client writes comes through its stream.
 #[wasm_bindgen]
 pub async fn fetch_accept_after_reload(run: String) -> Result<(), JsError> {
-    step(
-        "fetch_accept_after_reload",
+    within(
         LIMIT_MS,
+        "fetch_accept_after_reload",
         accept_after_reload(&run),
     )
     .await
@@ -1719,15 +1775,11 @@ async fn accept_after_reload(run: &str) -> Result<(), JsError> {
         let dir = scenario(run, "accept");
         let zemdb = facade(&dir, &transport, config(Freshness::Live), &tokens).await?;
         let opening = &zemdb;
-        let room = released("room", || opening.room(room_id.clone()));
-        let room = part("opening the room offline", room).await?;
+        let room = released("room", || opening.room(room_id.clone())).await?;
         check(rows(&room).await? == (5, 5), || {
             "offline, the room reads other rows".to_string()
         })?;
-        let status = bounded("status", async {
-            room.status().await.map_err(client("status"))
-        })
-        .await?;
+        let status = room.status().await.map_err(client("status"))?;
         check(!status.registered, || {
             "offline, the room is registered".to_string()
         })?;
@@ -1735,7 +1787,7 @@ async fn accept_after_reload(run: &str) -> Result<(), JsError> {
         let row = zemdb_client::Row::new()
             .with("id", Value::Int(9))
             .with("name", Value::from(name(9).as_str()));
-        let written = part("an insert offline", async { Ok(users.insert(&row).await) }).await?;
+        let written = users.insert(&row).await;
         check(matches!(written, Err(ClientError::Offline(_))), || {
             format!("offline, a write gave {written:?}")
         })?;
@@ -1749,5 +1801,5 @@ async fn accept_after_reload(run: &str) -> Result<(), JsError> {
     writer.write(&room_id, 8).await?;
     reaches(&room, 8, 8).await?;
     writer.shutdown().await?;
-    shut_down(&zemdb).await
+    zemdb.shutdown().await.map_err(client("shutdown"))
 }

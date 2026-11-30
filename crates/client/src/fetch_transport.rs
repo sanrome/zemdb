@@ -135,13 +135,15 @@ impl FetchTransport {
     }
 
     /// `fetch` of `method` to `url`, with `token` as its bearer token and `body` as its body: its
-    /// response once its headers come within the idle timeout, and what aborts it once dropped.
+    /// response once its headers come within the idle timeout, and what aborts it once dropped. The
+    /// `Request` takes a copy of the body, so `body`, which only the `RequestInit` holds once it
+    /// names it, goes with it as soon as the `Request` exists.
     async fn request(
         &self,
         method: &str,
         url: &str,
         token: &str,
-        body: Option<&Uint8Array>,
+        body: Option<Uint8Array>,
     ) -> Result<(Response, Aborting), TransportError> {
         let failed =
             |err| TransportError(format!("The request to {url} failed: {}", describe(&err)));
@@ -161,12 +163,13 @@ impl FetchTransport {
                 headers
                     .set("content-type", "application/octet-stream")
                     .map_err(failed)?;
-                init.set_body(body);
+                init.set_body(&body);
             }
             None => headers.set("accept", "text/event-stream").map_err(failed)?,
         }
         init.set_headers(&headers);
         let request = Request::new_with_str_and_init(url, &init).map_err(failed)?;
+        drop(init);
         let response = JsFuture::from(fetch(&request).map_err(failed)?);
         let response = rt::timeout(self.idle_timeout, response).await;
         let response = response.map_err(|_| self.stalled(url))?.map_err(failed)?;
@@ -231,7 +234,7 @@ impl TransportClient for FetchTransport {
         // The browser keeps its own copy of the body while it sends it.
         let body = Uint8Array::from(&frame[..]);
         drop(frame);
-        let (response, _aborting) = self.request("POST", &url, token, Some(&body)).await?;
+        let (response, _aborting) = self.request("POST", &url, token, Some(body)).await?;
         self.read_frame(&response, &url).await
     }
 

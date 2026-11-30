@@ -1,10 +1,10 @@
 //! The unit tests of the transport of the browser, in a dedicated Worker of a browser with
 //! `wasm-bindgen-test`: what the steps of the browser harness do not reach. Its configuration,
 //! checked before it is used, with its URL resolved against the location of the Worker; a stream
-//! over the limit, refused in place; the place of a stream, freed once its opening fails or is
-//! refused, once it ends and once its blocks are dropped, which aborts its request; a chunk of the
-//! browser given in blocks of at most 64 KiB; and a response read up to the largest frame, and cut
-//! once it is silent for the idle timeout.
+//! over the limit, refused in place; the place of a stream, freed once its opening fails, is
+//! refused or is dropped, once it ends and once its blocks are dropped, which aborts its request; a
+//! chunk of the browser given in blocks of at most 64 KiB; and a response read up to the largest
+//! frame, and cut once it is silent for the idle timeout, and not twice that.
 
 use super::*;
 use futures::StreamExt;
@@ -111,6 +111,18 @@ async fn the_place_of_a_stream_is_freed_once_its_opening_fails_or_is_refused() {
     let opened = refused.events(&room_id, "token").await;
     assert!(matches!(opened, Ok(EventStream::Refused(_))), "{opened:?}");
     assert_eq!(refused.streams.get(), 0);
+}
+
+#[wasm_bindgen_test]
+async fn the_place_of_a_stream_is_freed_once_its_opening_is_dropped() {
+    let transport = transport("/");
+    let room_id = room_id();
+    {
+        let mut opening = pin!(transport.events(&room_id, "token"));
+        assert!(futures::poll!(&mut opening).is_pending());
+        assert_eq!(transport.streams.get(), 1);
+    }
+    assert_eq!(transport.streams.get(), 0);
 }
 
 /// The blocks of an open stream of `transport` over `body`, a response made in the Worker, and the
@@ -227,13 +239,15 @@ async fn a_response_that_announces_more_than_a_frame_fails_without_being_read() 
 
 #[wasm_bindgen_test]
 async fn a_response_silent_for_the_idle_timeout_is_cut() {
+    let idle = Duration::from_millis(300);
     let mut config = FetchTransportConfig::new("/");
-    config.idle_timeout = Duration::from_millis(100);
+    config.idle_timeout = idle;
     let transport = FetchTransport::new(config).unwrap();
     let started = rt::now();
     let response = silent_response(&ResponseInit::new());
     let read = transport.read_frame(&response, "silent").await;
     let took = rt::now().saturating_duration_since(started);
     assert!(read.is_err_and(|err| err.0.contains("did not advance")));
-    assert!(took >= Duration::from_millis(100), "{took:?}");
+    // Not before the timeout, and not as late as twice it.
+    assert!(took >= idle && took < 2 * idle, "{took:?}");
 }

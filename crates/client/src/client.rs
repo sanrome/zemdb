@@ -1969,13 +1969,13 @@ impl Client {
                 }
                 EventStream::Refused(refusal) => refusal,
             };
-            let code = match decode_message(&refusal) {
+            let (code, message) = match decode_message(&refusal) {
                 Ok(ServerMessage::Error {
                     correlation_id: None,
                     room_id,
                     code,
-                    ..
-                }) if room_id.as_ref().is_none_or(|room_id| *room_id == room.id) => code,
+                    message,
+                }) if room_id.as_ref().is_none_or(|room_id| *room_id == room.id) => (code, message),
                 _ => {
                     return Err(ClientError::Network(
                         "Invalid refusal of the event stream".to_string(),
@@ -1994,8 +1994,10 @@ impl Client {
                 ErrorCode::Forbidden => room.forbid(&token),
                 _ => {}
             }
+            // Refused by the server, or by the transport, with its limit of streams: the message
+            // says which.
             return Err(ClientError::Network(format!(
-                "The server refused the event stream: {code:?}"
+                "The event stream was refused: {code:?}: {message}"
             )));
         }
     }

@@ -103,15 +103,7 @@ jobs:
       - run: npx playwright install --with-deps chromium firefox
       - run: node run.mjs
       - run: node run.mjs --self-check
-      # A diagnosis of the transport of the browser in Firefox: the suite fetch alone, as it is and
-      # with every event stream starting with a comment, and then the default suites (with
-      # server_offline), each one whatever the ones before it gave.
-      - if: ${{ !cancelled() }}
-        run: node run.mjs --browser firefox --suites fetch
-      - if: ${{ !cancelled() }}
-        run: ZEMDB_HARNESS_PRIME_STREAMS=1 node run.mjs --browser firefox --suites fetch
-      - if: ${{ !cancelled() }}
-        run: node run.mjs --browser firefox
+      - run: node run.mjs --browser firefox
       - run: node run.mjs --browser firefox --self-check
       # The unit tests in wasm32, in a dedicated Worker of the Chrome of the runner: those of the
       # harness, and from the root those of the storage (its layer over the OPFS) and of the client
