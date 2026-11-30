@@ -94,11 +94,12 @@ export const suites = {
     { run: 'client_metadata_after_reload' },
   ],
   // The transport of the browser over `fetch`, against the real router through the vias of the
-  // test server, which record each request and inject the faults of a step: each message at its
-  // endpoint with its token; the limit of a response; the timeouts; dropped requests, aborted;
-  // the event stream block by block, its refusals and the limit of the streams; the permits of
-  // the syncs and of the downloads of the workers; and the acceptance with the real server, across
-  // a reload: offline, and caught up once the network is back, in `Live`.
+  // test server, which record each request and inject the faults of a step: the event stream that
+  // opens at once, with the comment of the server; each message at its endpoint with its token;
+  // the limit of a response; the timeouts; dropped requests, aborted; the event stream block by
+  // block, its refusals and the limit of the streams; the permits of the syncs and of the
+  // transfers of the workers, downloads and uploads; and the acceptance with the real server,
+  // across a reload: offline, and caught up once the network is back, in `Live`.
   fetch: [
     { run: 'fetch_open' },
     { run: 'fetch_messages' },

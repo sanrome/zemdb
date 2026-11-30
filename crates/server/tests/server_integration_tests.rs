@@ -707,16 +707,16 @@ async fn the_event_stream_opens_with_a_comment_at_once() {
     let events = server.events(&room_id, &token).await;
     assert_eq!(events.status(), StatusCode::OK);
     let mut stream = events.bytes_stream();
-    // Well before the first keep-alive, with nothing written in the room.
+    // At once: well before the first keep-alive, with nothing written in the room.
     let mut opened = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(1), async {
         while !opened.windows(2).any(|pair| pair == b"\n\n") {
             let chunk = stream.next().await.expect("SSE stream closed").unwrap();
             opened.extend_from_slice(&chunk);
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("the stream did not open in 2 s: {opened:?}"));
+    .unwrap_or_else(|_| panic!("the stream did not open in 1 s: {opened:?}"));
     assert_eq!(String::from_utf8_lossy(&opened), ": open\n\n");
 
     let writer = client("writer");

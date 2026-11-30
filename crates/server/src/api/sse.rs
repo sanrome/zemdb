@@ -30,13 +30,12 @@ use crate::error::ServerError;
 /// (`: open`), sent at once, before any event: a client that gives the response only once its
 /// body brings something (the `fetch` of Firefox, or a proxy that holds a response until it has
 /// data) would otherwise open the stream only with its first event, or with the first keep-alive,
-/// 15 s later. The replies to heartbeats, syncs
-/// and commits remain the source of truth; these events only let foreground clients learn
-/// sooner, and a client that misses one sees a gap after its cursor and syncs. The stream ends
-/// when the room actor stops, the server begins shutting down, its token expires, or the same
-/// client opens a newer stream for the room that leaves it over `STREAMS_PER_CLIENT`. With
-/// `config.sse_stream_limit()` at 0 every stream is refused with `EventsDisabled`; over it, a
-/// new one is refused with `RateLimited`.
+/// 15 s later. The replies to heartbeats, syncs and commits remain the source of truth; these
+/// events only let foreground clients learn sooner, and a client that misses one sees a gap after
+/// its cursor and syncs. The stream ends when the room actor stops, the server begins shutting
+/// down, its token expires, or the same client opens a newer stream for the room that leaves it
+/// over `STREAMS_PER_CLIENT`. With `config.sse_stream_limit()` at 0 every stream is refused with
+/// `EventsDisabled`; over it, a new one is refused with `RateLimited`.
 pub async fn room_events(
     State(state): State<AppState>,
     EventStreamAuth {
