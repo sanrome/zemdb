@@ -95,6 +95,14 @@ pub enum ClientError {
     /// fails closed, whose writes are `FailedClosed`.
     #[error("Room '{0}' is offline")]
     Offline(RoomId),
+
+    /// The directory of the client is in use: another client holds its metadata, which the open
+    /// did not touch (another tab of the browser, or natively another client of this process or of
+    /// another); or, in the browser, `client.lock` stayed taken for a few seconds after the open
+    /// took the lock of the directory, as by a handle that something else holds without that
+    /// lock. Its message says which.
+    #[error("The directory of the client is in use: {0}")]
+    InUse(String),
 }
 
 /// Why the replica would reject a write, as it rejects one on a sequence: the reason of a

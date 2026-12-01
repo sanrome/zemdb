@@ -26,7 +26,8 @@ pub struct DispatchConfig {
     /// The most event streams the transport keeps open at once, in the browser (2).
     pub max_streams: u32,
     /// Whether the open, in the browser, waits for the tab that holds the directory to let it go,
-    /// instead of failing at once (off).
+    /// instead of failing at once with `InUse` (off): that of the store of the metadata
+    /// (`FileMetadata::wait`).
     pub wait: bool,
 }
 

@@ -7,7 +7,8 @@ use common::*;
 use std::path::Path;
 use tempfile::tempdir;
 use zemdb_client::{
-    Client, ClientConfig, ClientError, FileMetadata, MemoryMetadata, MetadataStore, TransportClient,
+    Client, ClientConfig, ClientError, FileMetadata, MemoryMetadata, MetadataStore,
+    TransportClient, ZemdbClient,
 };
 use zemdb_core::*;
 use zemdb_storage::MemoryStorageEngine;
@@ -52,15 +53,33 @@ async fn the_client_id_is_the_person_and_the_device_id_of_the_directory() {
 async fn a_second_client_over_the_same_directory_fails_until_the_first_shuts_down() {
     let dir = tempdir().unwrap();
     let first = open(dir.path()).await.unwrap();
-    assert!(matches!(
-        open(dir.path()).await,
-        Err(ClientError::Storage(_))
-    ));
+    assert!(matches!(open(dir.path()).await, Err(ClientError::InUse(_))));
+    // And so does the facade, which opens the client.
+    let facade = ZemdbClient::open(
+        ClientConfig::new("ana"),
+        MemoryStorageEngine::default(),
+        FileMetadata::new(dir.path()),
+        TestServer::new().transport(),
+        TestTokens::new(),
+        None,
+    );
+    assert!(matches!(facade.await, Err(ClientError::InUse(_))));
     first.shutdown().await.unwrap();
     assert_eq!(
         open(dir.path()).await.unwrap().client_id(),
         first.client_id()
     );
+}
+
+/// Only a store that another client holds is `InUse`: another error taking `client.lock` is
+/// `Storage`.
+#[tokio::test]
+async fn an_error_taking_the_lock_of_the_directory_is_a_storage_error() {
+    let dir = tempdir().unwrap();
+    let flaky = TestFiles::failing("open_locked", "client.lock");
+    let opened = open_with("ana", FileMetadata::with_files(dir.path(), flaky)).await;
+    assert!(matches!(opened, Err(ClientError::Storage(_))), "{opened:?}");
+    open(dir.path()).await.unwrap();
 }
 
 #[tokio::test]

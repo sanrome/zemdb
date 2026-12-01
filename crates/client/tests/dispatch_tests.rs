@@ -860,6 +860,22 @@ async fn a_shutdown_that_comes_while_the_client_opens_shuts_down_the_client_it_o
     other.await.unwrap().shutdown().await.unwrap();
 }
 
+/// An open over a directory that another client holds replies `InUse`, and the client may be
+/// opened again, once the other lets the directory go.
+#[tokio::test]
+async fn an_open_over_a_directory_that_another_client_holds_is_in_use_and_may_come_again() {
+    let (server, _) = notes().await;
+    let dir = tempdir().unwrap();
+    let (mut first, _, _) = opened(&server, dir.path()).await;
+    let platform = TestPlatform::new(&server.transport());
+    let mut page = Page::new(&platform);
+    let in_use = page.call(TAB, open(dir.path())).await;
+    assert!(matches!(in_use, Err(ClientError::InUse(_))), "{in_use:?}");
+    assert_eq!(first.call(TAB, Request::Shutdown).await, Ok(Answer::Done));
+    let opened = page.call(TAB, open(dir.path())).await;
+    assert_eq!(opened, Ok(Answer::ClientId(platform.opened().client_id())));
+}
+
 // ---------------------------------------------------------------------------------------------
 // The tabs
 
@@ -2463,6 +2479,7 @@ fn errors(rng: &mut Rng) -> Vec<ClientError> {
         ClientError::Decryption(text(rng)),
         ClientError::PrecheckFailed(Rejection::RowMissing),
         ClientError::Offline(room_id(rng)),
+        ClientError::InUse(text(rng)),
     ];
     for violation in violations {
         errors.push(ClientError::ConstraintViolation(violation.clone()));

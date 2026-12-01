@@ -52,13 +52,14 @@ pub trait RoomFiles: Debug + EngineConcurrencyBounds + 'static {
     type File: RoomFile;
 
     /// Opens `path` for reading and writing, creating it if it does not exist, and takes its
-    /// exclusive lock. `None` if the lock cannot be taken (because another handle, in this
-    /// process or another, holds it).
+    /// exclusive lock. `None` if another handle, in this process or another, holds the lock; any
+    /// other error taking it is an error.
     async fn open_locked(&self, path: &Path) -> io::Result<Option<Self::File>>;
 
     /// Creates `path` for reading and writing and takes its exclusive lock. Fails with
     /// [`io::ErrorKind::AlreadyExists`] if the file exists, which it never truncates or adopts.
-    /// `None` if the lock cannot be taken; the file is then left created.
+    /// `None` if another handle holds the lock, and the file is then left created; so it may be
+    /// by an error once it created it, taking the lock or opening it.
     async fn create_locked(&self, path: &Path) -> io::Result<Option<Self::File>>;
 
     /// Creates `path` for writing, emptying it if it exists, without a lock. Where the layer

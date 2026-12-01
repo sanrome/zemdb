@@ -176,6 +176,21 @@ pub(crate) fn check(name: &'static str, path: &Path) -> Result<(), StorageError>
     Ok(())
 }
 
+/// Whether the fail point `name` is armed for `path`, which it disarms, as [`check`] does; but
+/// crash plans do not count it: it fails the taking of the lock of a file of the native file
+/// layer, whose opening the points of the engine around it already place.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub(crate) fn armed(name: &'static str, path: &Path) -> bool {
+    #[cfg(test)]
+    return take(&ARMED, |(n, p)| *n == name && p == path).is_some();
+    #[cfg(not(test))]
+    {
+        let _ = (name, path);
+        false
+    }
+}
+
 /// Panics if the fail point `name` is armed for `path`, to reproduce a panic at that spot.
 #[inline(always)]
 pub(crate) fn panic_point(name: &'static str, path: &Path) {

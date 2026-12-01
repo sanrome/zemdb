@@ -371,8 +371,9 @@ async fn replace_with_absorbed_copy(
 }
 
 /// Writes `header` followed by `payload` to a unique temporary file next to `snap_path`, created
-/// with its lock, and syncs it. On failure the temporary file is removed; one left behind by a
-/// crash is removed when the room is next opened.
+/// with its lock, and syncs it. On failure the temporary file is removed, also if creating it
+/// failed once it created it (its lock taken, or failing); one left behind by a crash is removed
+/// when the room is next opened.
 async fn stage_file(
     files: &impl RoomFiles,
     snap_path: &Path,
@@ -383,10 +384,14 @@ async fn stage_file(
     let tmp_path = staged_snapshot_path(snap_path)?;
     let compressed_len = payload.len() as u64;
 
-    let tmp = files.create_locked(&tmp_path).await?;
+    let tmp = match files.create_locked(&tmp_path).await {
+        // A file that was there is not this one's to remove.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(err.into()),
+        tmp => tmp,
+    };
     // The handle is closed when the block ends, before the removal.
     let written = async {
-        let tmp = tmp.ok_or_else(|| StorageError::RoomLocked(room_id.clone()))?;
+        let tmp = tmp?.ok_or_else(|| StorageError::RoomLocked(room_id.clone()))?;
         fail_point::check("snapshot.stage_write", snap_path)?;
         tmp.write_at(0, header.encode().to_vec()).await?;
         tmp.write_at(HEADER_SIZE as u64, payload).await?;
@@ -395,8 +400,12 @@ async fn stage_file(
     }
     .await;
     if let Err(err) = written {
-        if let Err(remove_err) = files.remove(&tmp_path).await {
-            tracing::warn!(path = ?tmp_path, error = %remove_err, "Could not remove a staged snapshot");
+        match files.remove(&tmp_path).await {
+            // A creation that failed before it created the file left none.
+            Err(remove_err) if remove_err.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = ?tmp_path, error = %remove_err, "Could not remove a staged snapshot");
+            }
+            _ => {}
         }
         return Err(err);
     }

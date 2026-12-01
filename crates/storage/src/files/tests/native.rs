@@ -385,3 +385,30 @@ async fn create_dir_all_syncs_the_parent_of_every_new_directory() {
         std::fs::remove_dir_all(&a).unwrap();
     }
 }
+
+/// An error taking the lock other than another handle holding it is an error, never `None`: here
+/// an injected one, of the kind of the error of a lock taken but without its code, by which the
+/// layer tells a lock taken on every platform. The file is closed, and one that `create_locked`
+/// created is left created.
+#[tokio::test]
+async fn an_error_taking_the_lock_is_an_error_and_not_a_lock_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    fail_point::arm("lock", &path);
+    let opened = NativeFiles.open_locked(&path).await;
+    assert!(
+        matches!(&opened, Err(err) if err.raw_os_error().is_none()),
+        "{opened:?}"
+    );
+    let held = NativeFiles.open_locked(&path).await.unwrap().unwrap();
+    // Another handle holding the lock is still `None`.
+    assert!(NativeFiles.open_locked(&path).await.unwrap().is_none());
+    drop(held);
+
+    let created = dir.path().join("snap.tmp");
+    fail_point::arm("lock", &created);
+    let opened = NativeFiles.create_locked(&created).await;
+    assert!(opened.is_err(), "{opened:?}");
+    assert!(created.exists(), "the file is left created");
+    assert!(NativeFiles.open_locked(&created).await.unwrap().is_some());
+}

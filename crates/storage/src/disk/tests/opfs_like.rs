@@ -47,6 +47,10 @@ struct OpfsLikeFiles {
     handles: Arc<Mutex<Handles>>,
     /// Makes the next reopening after a move fail, as a reopening on the OPFS can.
     fail_reopen: Arc<AtomicBool>,
+    /// Makes the next `create_locked` of a staged snapshot fail once it created the file, through
+    /// the native layer, which fails one whose lock it cannot take for another reason than
+    /// another handle.
+    fail_staged_lock: Arc<AtomicBool>,
 }
 
 impl OpfsLikeFiles {
@@ -60,6 +64,7 @@ impl OpfsLikeFiles {
             real_root,
             handles: Arc::default(),
             fail_reopen: Arc::default(),
+            fail_staged_lock: Arc::default(),
         }
     }
 
@@ -148,7 +153,12 @@ impl RoomFiles for OpfsLikeFiles {
         self.handles()
             .opened
             .push((path.to_path_buf(), "create_locked"));
-        let native = self.native.create_locked(&self.real(path)).await?;
+        let real = self.real(path);
+        let staged = real.to_string_lossy().contains(".snap.tmp.");
+        if staged && self.fail_staged_lock.swap(false, Ordering::SeqCst) {
+            fail_point::arm("lock", &real);
+        }
+        let native = self.native.create_locked(&real).await?;
         if self.taken(path) {
             return Ok(None);
         }
@@ -673,6 +683,33 @@ async fn recovery_of_interrupted_compactions_runs_on_a_layer_that_fails_like_the
     assert!(engine.compact_room(&room).await.is_err());
     let engine = reopen_on(engine, &layer, &room).await;
     assert_rows(&engine, &room, 12).await;
+    assert_clean(engine, &layer, &room).await;
+}
+
+/// A staged snapshot whose `create_locked` fails once it created the file (taking its lock, for
+/// another reason than another handle) is removed, as one whose lock another handle holds: the
+/// compaction fails, and the next one goes on.
+#[tokio::test]
+async fn a_staged_snapshot_whose_lock_fails_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = OpfsLikeFiles::new(dir.path());
+    let room = RoomId::new("opfs-staged-lock").unwrap();
+    let engine = open_on(&layer, &room).await;
+    apply_range(&engine, &room, 1..=5).await;
+
+    layer.fail_staged_lock.store(true, Ordering::SeqCst);
+    let compacted = engine.compact_room(&room).await;
+    assert!(
+        matches!(compacted, Err(StorageError::Io(_))),
+        "{compacted:?}"
+    );
+    assert!(!layer.fail_staged_lock.load(Ordering::SeqCst));
+    let data_dir = layer.real(&layer.virtual_root.join("data"));
+    assert_eq!(staged_snapshot_files(&data_dir), Vec::<String>::new());
+
+    engine.compact_room(&room).await.unwrap();
+    let engine = reopen_on(engine, &layer, &room).await;
+    assert_rows(&engine, &room, 5).await;
     assert_clean(engine, &layer, &room).await;
 }
 
