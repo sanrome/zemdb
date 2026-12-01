@@ -5,7 +5,8 @@
 //! has released once it returns; and the wait for the handles of a Worker that ended, which counts
 //! from the lock, in which the device id, a save and a removal wait for a taken file, an error
 //! that is not of a taken file is not tried again, and the close waits for the operations that try
-//! again, and for an open that waits for `client.lock`.
+//! again, and for an open that waits for `client.lock`, and not for one that waits in the queue
+//! of the lock.
 
 use super::*;
 use crate::directory_lock::lock;
@@ -217,6 +218,36 @@ async fn a_close_waits_for_several_operations_that_try_again_and_does_not_hang()
         task.await.unwrap().unwrap();
     }
     // A request that does not wait gets the lock once the close returned.
+    let (probe, _) = lock(Path::new(&dir), false).await.unwrap();
+    probe.release().await;
+}
+
+/// A second open of a store that waits, which waits in the queue of the lock that the first
+/// open holds, does not hold off its close: the close returns, and the second open opens the
+/// store once it gets the lock.
+#[wasm_bindgen_test]
+async fn a_close_does_not_wait_for_an_open_that_waits_in_the_queue() {
+    let dir = dir();
+    let store = Rc::new(FileMetadata::new(&dir).wait(true));
+    let device_id = store.open().await.unwrap();
+    let again = Rc::clone(&store);
+    let second = rt::spawn(async move { again.open().await });
+    rt::sleep(Duration::from_millis(100)).await;
+    let closed = rt::timeout(Duration::from_secs(3), store.close()).await;
+    assert!(
+        closed.is_ok(),
+        "the close waited for an open in the queue of the lock"
+    );
+    let opened = rt::timeout(Duration::from_secs(3), second).await;
+    assert_eq!(
+        opened
+            .expect("the second open did not come")
+            .unwrap()
+            .unwrap(),
+        device_id
+    );
+    assert!(store.taken_wait() > Duration::ZERO);
+    store.close().await;
     let (probe, _) = lock(Path::new(&dir), false).await.unwrap();
     probe.release().await;
 }
