@@ -826,7 +826,7 @@ async fn a_client_dropped_during_a_heartbeat_of_its_worker_lets_its_directory_go
     drop(client);
     let reopened = open().await;
     assert!(
-        matches!(reopened, Err(ClientError::Storage(_))),
+        matches!(reopened, Err(ClientError::InUse(_))),
         "{reopened:?}"
     );
     held.release();

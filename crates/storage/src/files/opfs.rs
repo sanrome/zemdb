@@ -72,6 +72,15 @@ static TURN: Mutex<()> = Mutex::const_new(());
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpfsFiles;
 
+impl OpfsFiles {
+    /// The names of the directories of the directory `path`, from the root, as the layer resolves
+    /// them: the same for every way of writing a directory (`a/b`, `./a//b/`), and the error of
+    /// the layer ([`io::ErrorKind::InvalidInput`]) for a path that it refuses.
+    pub fn directory_names(path: &Path) -> io::Result<Vec<String>> {
+        opfs_names::dir_names(path)
+    }
+}
+
 /// Runs `operation` in a task of its own once the operations before it ended, and gives its
 /// result. The task holds the turn until the operation ends, even if its caller stops waiting;
 /// an operation whose caller stopped waiting before its turn never runs. A result that nobody

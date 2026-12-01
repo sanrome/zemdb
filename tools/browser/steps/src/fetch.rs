@@ -16,7 +16,7 @@
 //! has margins of its own, which say why. Each step fails if it does not end within [`LIMIT_MS`].
 
 use crate::client::{
-    client, engine, gaps, insert, median, note, released, room_id, schema, LATE_MS, MEDIAN_LATE_MS,
+    client, engine, gaps, insert, median, note, room_id, schema, LATE_MS, MEDIAN_LATE_MS,
 };
 use crate::files::check;
 use crate::js::{describe, failed, now, sleep, within};
@@ -182,28 +182,18 @@ fn config(freshness: Freshness) -> ClientConfig {
     config
 }
 
-/// The facade over the engine and the metadata of the OPFS in `dir`, over `transport`: while a
-/// file of a Worker that ended is taken, it retries.
+/// The facade over the engine and the metadata of the OPFS in `dir`, over `transport`: its store
+/// waits for the lock of the directory, and then for the handles of a Worker that ended.
 async fn facade(
     dir: &Path,
     transport: &FetchTransport,
     config: ClientConfig,
     tokens: &Tokens,
 ) -> Result<ZemdbClient, JsError> {
-    released("ZemdbClient::open", || {
-        let (transport, config, tokens) = (transport.clone(), config.clone(), tokens.clone());
-        let opened = engine(dir).map(|engine| {
-            let metadata = FileMetadata::new(dir);
-            ZemdbClient::open(config, engine, metadata, transport, tokens, None)
-        });
-        async move {
-            match opened {
-                Ok(opening) => opening.await,
-                Err(err) => Err(ClientError::Config(format!("{err:?}"))),
-            }
-        }
-    })
-    .await
+    let (transport, tokens) = (transport.clone(), tokens.clone());
+    let metadata = FileMetadata::new(dir).wait(true);
+    let opened = ZemdbClient::open(config, engine(dir)?, metadata, transport, tokens, None);
+    opened.await.map_err(client("ZemdbClient::open"))
 }
 
 /// Another client of the rooms, in memory, which writes as another device would, straight to the
@@ -1860,8 +1850,7 @@ async fn accept_after_reload(run: &str) -> Result<(), JsError> {
         let tokens = Tokens::default();
         let dir = scenario(run, "accept");
         let zemdb = facade(&dir, &transport, config(Freshness::Live), &tokens).await?;
-        let opening = &zemdb;
-        let room = released("room", || opening.room(room_id.clone())).await?;
+        let room = zemdb.room(room_id.clone()).await.map_err(client("room"))?;
         check(rows(&room).await? == (5, 5), || {
             "offline, the room reads other rows".to_string()
         })?;

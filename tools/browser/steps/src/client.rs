@@ -15,6 +15,11 @@
 //! - in the suite `quota`, with the quota of the origin full, what the application sees: the room
 //!   does not open, and `discard_room` goes on and frees room.
 //!
+//! The steps that open a client or its store after the page reloads wait for the files of the
+//! Worker that ended as the client does: its store waits in the queue of the lock of its
+//! directory, and then for the handles of that Worker (`FileMetadata::wait`), with no retries of
+//! their own.
+//!
 //! The intervals and the deadlines are short, which the configuration of the client allows, and
 //! each step checks that none comes before its time: a timer never fires early. After it, each
 //! interval, and each retry, has a wide margin, for a moment in which a slow machine stalls
@@ -33,7 +38,6 @@ use futures::StreamExt;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -56,10 +60,6 @@ use zemdb_storage::{DiskStorageEngine, DiskStorageOptions};
 
 /// The longest a step of the suite may take.
 const LIMIT_MS: i32 = 20_000;
-
-/// How long a step waits for the files of a Worker that ended (a reload), which the browser
-/// releases on its own time, in milliseconds.
-const RELEASE_WAIT_MS: f64 = 5000.0;
 
 /// How late after its time a single timer of the browser may fire in these steps, in
 /// milliseconds: a wide margin, for a moment in which a slow machine stalls, which moves one timer.
@@ -105,7 +105,7 @@ pub(crate) fn insert(key: i64, name: &str) -> Operation {
 }
 
 /// The name of the row of `key` that the suite writes first.
-fn name(key: i64) -> String {
+pub(crate) fn name(key: i64) -> String {
     format!("user {key}")
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn client(what: &str) -> impl FnOnce(ClientError) -> JsError + '_ {
 }
 
 /// Makes an error of the store the failure of `what`.
-fn store(what: &str) -> impl FnOnce(std::io::Error) -> JsError + '_ {
+pub(crate) fn store(what: &str) -> impl FnOnce(std::io::Error) -> JsError + '_ {
     move |err| JsError::new(&format!("{what}: {err}"))
 }
 
@@ -303,7 +303,7 @@ struct Wire {
 /// client would answer, made with `zemdb-core`. A request of a room it does not serve is a
 /// `BadRequest`; without a room, no request gets a response, as without network.
 #[derive(Clone, Default)]
-struct Frames(Rc<RefCell<Wire>>);
+pub(crate) struct Frames(Rc<RefCell<Wire>>);
 
 impl fmt::Debug for Frames {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -325,7 +325,7 @@ impl Drop for Waiting {
 impl Frames {
     /// A transport that serves `room_id` with the rows `1..=rows` in its log, each the insert of
     /// another client.
-    fn serving(room_id: &RoomId, rows: i64) -> Result<Self, JsError> {
+    pub(crate) fn serving(room_id: &RoomId, rows: i64) -> Result<Self, JsError> {
         let schema_id = SchemaId::new("users").map_err(|err| JsError::new(&err.to_string()))?;
         let log =
             (1..=rows).map(|key| SequencedOperation::new(key as u64, insert(key, &name(key))));
@@ -345,7 +345,7 @@ impl Frames {
     }
 
     /// A transport without network: no request gets a response.
-    fn offline() -> Self {
+    pub(crate) fn offline() -> Self {
         Self::default()
     }
 
@@ -358,7 +358,7 @@ impl Frames {
         }
     }
 
-    fn fail(&self, kind: ClientMessageKind, failing: bool) {
+    pub(crate) fn fail(&self, kind: ClientMessageKind, failing: bool) {
         let mut wire = self.0.borrow_mut();
         match failing {
             true => wire.failing.insert(kind),
@@ -439,7 +439,7 @@ impl TransportClient for Frames {
 /// The tokens of the suite: one in the format in which the server issues them, of the client id
 /// and the room it is asked for, which only a server would check.
 #[derive(Debug)]
-struct Tokens;
+pub(crate) struct Tokens;
 
 #[async_trait(?Send)]
 impl TokenProvider for Tokens {
@@ -452,7 +452,7 @@ impl TokenProvider for Tokens {
 
 /// The configuration of the clients of the suite: in `Manual`, so that their workers sync only
 /// when a step asks, with the longest heartbeat interval, unless a step sets them.
-fn config() -> ClientConfig {
+pub(crate) fn config() -> ClientConfig {
     let mut config = ClientConfig::new("harness");
     config.freshness = Freshness::Manual;
     config.heartbeat_interval = Duration::from_secs(59);
@@ -465,37 +465,16 @@ pub(crate) fn engine(dir: &Path) -> Result<DiskStorageEngine, JsError> {
         .map_err(|err| JsError::new(&format!("DiskStorageEngine::new: {err}")))
 }
 
-/// Retries `open` while it fails because a file of a Worker that ended is still taken, which the
-/// browser releases on its own time ([`taken`]); any other error fails at once.
-pub(crate) async fn released<T, F>(what: &str, mut open: impl FnMut() -> F) -> Result<T, JsError>
-where
-    F: Future<Output = Result<T, ClientError>>,
-{
-    let deadline = now()? + RELEASE_WAIT_MS;
-    loop {
-        match open().await {
-            Ok(opened) => return Ok(opened),
-            Err(ClientError::Storage(err)) if taken(&err) && now()? < deadline => sleep(20).await?,
-            Err(err) => return Err(client(what)(err)),
-        }
-    }
-}
-
-/// Opens the facade over the engine and the metadata of the OPFS in `dir`, with `frames`.
-async fn facade(dir: &Path, frames: &Frames, config: ClientConfig) -> Result<ZemdbClient, JsError> {
-    released("ZemdbClient::open", || {
-        let (config, frames) = (config.clone(), frames.clone());
-        let opened = engine(dir).map(|engine| {
-            ZemdbClient::open(config, engine, FileMetadata::new(dir), frames, Tokens, None)
-        });
-        async move {
-            match opened {
-                Ok(opening) => opening.await,
-                Err(err) => Err(ClientError::Config(format!("{err:?}"))),
-            }
-        }
-    })
-    .await
+/// Opens the facade over the engine and the metadata of the OPFS in `dir`, with `frames`: its
+/// store waits for the lock of the directory, and then for the handles of a Worker that ended.
+pub(crate) async fn facade(
+    dir: &Path,
+    frames: &Frames,
+    config: ClientConfig,
+) -> Result<ZemdbClient, JsError> {
+    let metadata = FileMetadata::new(dir).wait(true);
+    let opened = ZemdbClient::open(config, engine(dir)?, metadata, frames.clone(), Tokens, None);
+    opened.await.map_err(client("ZemdbClient::open"))
 }
 
 /// Opens the core over the engine and the metadata of the OPFS in `dir`, with `frames`, in the
@@ -521,7 +500,10 @@ async fn token(client: &Client, room_id: &RoomId) -> Result<String, JsError> {
 }
 
 /// Fails unless the table `users` of `room` has exactly the rows of `expected`, by key.
-async fn expect_rows(room: &RoomHandle, expected: &[(i64, String)]) -> Result<(), JsError> {
+pub(crate) async fn expect_rows(
+    room: &RoomHandle,
+    expected: &[(i64, String)],
+) -> Result<(), JsError> {
     let users = room.table("users").map_err(client("table"))?;
     let rows = users.scan(&Scan::new()).await.map_err(client("scan"))?;
     let found: Vec<(i64, String)> = rows
@@ -546,7 +528,7 @@ async fn expect_rows(room: &RoomHandle, expected: &[(i64, String)]) -> Result<()
 }
 
 /// The rows `1..=rows` of the suite, as they are first written.
-fn first_rows(rows: i64) -> Vec<(i64, String)> {
+pub(crate) fn first_rows(rows: i64) -> Vec<(i64, String)> {
     (1..=rows).map(|key| (key, name(key))).collect()
 }
 
@@ -697,8 +679,7 @@ pub async fn client_after_reload(run: String) -> Result<(), JsError> {
 async fn after_reload(run: &str) -> Result<(), JsError> {
     let frames = Frames::offline();
     let zemdb = facade(&scenario(run, FACADE), &frames, config()).await?;
-    let (opening, room_id) = (&zemdb, room_id(FACADE)?);
-    let room = released("room", move || opening.room(room_id.clone())).await?;
+    let room = zemdb.room(room_id(FACADE)?).await.map_err(client("room"))?;
     // The cursor that it presents is the head of its replica, with the incarnation of its
     // metadata.
     let registrations = frames.registrations();
@@ -976,7 +957,7 @@ async fn stop(run: &str) -> Result<(), JsError> {
 }
 
 /// The metadata of the room of the suite, of `schema_id`.
-fn metadata(schema_id: &str) -> Result<RoomMetadata, JsError> {
+pub(crate) fn metadata(schema_id: &str) -> Result<RoomMetadata, JsError> {
     Ok(RoomMetadata {
         room_incarnation: 7,
         schema_id: SchemaId::new(schema_id).map_err(|err| JsError::new(&err.to_string()))?,
@@ -1046,9 +1027,10 @@ async fn metadata_save(run: &str) -> Result<(), JsError> {
 }
 
 /// After the reload, another store over the same directory: its first read of the room saves it
-/// again before it serves it (a generation more), and its second does not; after a save that
-/// failed (its temporary file taken by a handle of the browser), the read saves again what it
-/// reads first, and the next one does not; and a save that succeeds leaves what it saved.
+/// again before it serves it (a generation more), and its second does not; once the wait of the
+/// store for the files of the Worker that ended is over, a save whose temporary file a handle of
+/// the browser holds fails at once, without trying it again; after it, the read saves again what
+/// it reads first, and the next one does not; and a save that succeeds leaves what it saved.
 #[wasm_bindgen]
 pub async fn client_metadata_after_reload(run: String) -> Result<(), JsError> {
     within(
@@ -1061,16 +1043,8 @@ pub async fn client_metadata_after_reload(run: String) -> Result<(), JsError> {
 
 async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
     let dir = scenario(run, "metadata");
-    let metadata_store = FileMetadata::new(&dir);
-    let deadline = now()? + RELEASE_WAIT_MS;
-    loop {
-        match metadata_store.open().await {
-            Ok(_) => break,
-            // `client.lock` of the Worker that ended, which the browser releases on its own time.
-            Err(err) if taken(&err.to_string()) && now()? < deadline => sleep(20).await?,
-            Err(err) => return Err(store("open")(err)),
-        }
-    }
+    let metadata_store = FileMetadata::new(&dir).wait(true);
+    metadata_store.open().await.map_err(store("open"))?;
     let room_id = room_id(META)?;
     let first = metadata("first")?;
     let read = |what: &'static str| {
@@ -1089,6 +1063,11 @@ async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
     read("the second read").await?;
     expect_entries(&dir, &[&again], "the second read, which does not").await?;
 
+    // Within the wait, a taken file is tried again: the steps of the suite `lock` and the unit
+    // tests of the metadata see it.
+    while !metadata_store.taken_wait().is_zero() {
+        sleep(50).await?;
+    }
     let tmp = format!("{META_FILE}.tmp");
     let browser = browser_dir(&dir).await?;
     let file = file_handle(&browser, &tmp, true)
@@ -1097,12 +1076,17 @@ async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
     let taken = open(&file)
         .await
         .map_err(failed("createSyncAccessHandle"))?;
+    let started = now()?;
     let failed_save = metadata_store
         .save_room(&room_id, &metadata("second")?)
         .await;
+    let took = now()? - started;
     taken.close();
     check(failed_save.is_err(), || {
         "a save with its temporary file taken succeeded".to_string()
+    })?;
+    check(took <= LATE_MS, || {
+        format!("the save that failed took {took:.1} ms: it was tried again")
     })?;
     expect_entries(&dir, &[&again, &tmp], "the save that failed").await?;
     read("the read after the save that failed").await?;
@@ -1125,7 +1109,7 @@ async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
     })?;
     expect_entries(&dir, &[&format!("{META_FILE}~3")], "a save that succeeds").await?;
     note(&format!(
-        "the save that failed failed with {:?}",
+        "the save that failed failed after {took:.1} ms with {:?}",
         failed_save.map_err(|err| err.to_string())
     ));
     metadata_store.close().await;
@@ -1215,21 +1199,10 @@ async fn quota_full(run: &str) -> Result<(), JsError> {
     let frames = Frames::serving(&room_id, 20)?;
     let dir = scenario(run, QUOTA);
     let zemdb = facade(&dir, &frames, config()).await?;
-    let (opening, opened) = (&zemdb, room_id.clone());
-    let refused = released("room", move || {
-        let room_id = opened.clone();
-        async move {
-            match opening.room(room_id).await {
-                // A file of the Worker that ended, still taken, which `released` retries.
-                Err(ClientError::Storage(err)) if taken(&err) => Err(ClientError::Storage(err)),
-                Err(err) => Ok(err),
-                Ok(_) => Err(ClientError::Config(
-                    "the room opened with the quota full".to_string(),
-                )),
-            }
-        }
-    })
-    .await?;
+    let refused = match zemdb.room(room_id.clone()).await {
+        Err(err) => err,
+        Ok(_) => return Err(JsError::new("the room opened with the quota full")),
+    };
     let full = |err: &str| err.contains("QuotaExceededError") || err.contains("more than asked");
     check(
         matches!(&refused, ClientError::Storage(err) if full(err)),
@@ -1269,17 +1242,4 @@ async fn quota_full(run: &str) -> Result<(), JsError> {
         }
     }
     Ok(())
-}
-
-/// Whether `err`, of an open, comes from a file of a Worker that ended, which the browser has not
-/// released yet.
-fn taken(err: &str) -> bool {
-    [
-        "locked by another process",
-        "held by another client",
-        "NoModificationAllowedError",
-        "InvalidStateError",
-    ]
-    .iter()
-    .any(|taken| err.contains(taken))
 }

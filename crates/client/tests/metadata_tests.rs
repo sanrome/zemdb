@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::time::timeout;
-use zemdb_client::{FileMetadata, MemoryMetadata, MetadataStore, RoomMetadata};
+use zemdb_client::{FileMetadata, MemoryMetadata, MetadataStore, RoomMetadata, StoreTaken};
 use zemdb_core::{RoomId, SchemaId, SequencedOperation};
 use zemdb_storage::{DiskStorageEngine, DiskStorageOptions, StorageEngine};
 
@@ -374,6 +374,24 @@ async fn a_second_store_over_the_same_directory_fails_until_the_first_closes() {
     assert_eq!(
         FileMetadata::new(dir.path()).open().await.unwrap(),
         device_id
+    );
+}
+
+/// A store that another holds fails with the error of a taken store, which the client tells apart
+/// from any other error of the open, also one taking `client.lock`.
+#[tokio::test]
+async fn a_store_that_another_holds_is_the_error_of_a_taken_store() {
+    let dir = tempdir().unwrap();
+    let first = FileMetadata::new(dir.path());
+    first.open().await.unwrap();
+    let taken = FileMetadata::new(dir.path()).open().await.unwrap_err();
+    assert!(StoreTaken::is(&taken), "{taken:?}");
+    first.close().await;
+    let flaky = TestFiles::failing("open_locked", "client.lock");
+    let failed = FileMetadata::with_files(dir.path(), flaky).open().await;
+    assert!(
+        matches!(&failed, Err(err) if !StoreTaken::is(err)),
+        "{failed:?}"
     );
 }
 

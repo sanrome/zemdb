@@ -411,3 +411,27 @@ async fn failed_compacting_wal_cleanup_loses_no_batch() {
     failed_phase3_step_loses_no_batch("compaction.cleanup", true).await;
     failed_phase3_step_loses_no_batch("compaction.cleanup", false).await;
 }
+
+/// A fresh WAL that the rotation created, but whose lock it could not take for another reason
+/// than another handle (an error, not `None`), fails the compaction: the rotated WAL is renamed
+/// back over it, nothing is lost, and the room goes on, with another compaction too.
+#[tokio::test]
+async fn a_fresh_wal_whose_lock_fails_rolls_the_rotation_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = RoomId::new("fresh-wal-lock").unwrap();
+    let engine = open_engine(dir.path(), &room).await;
+    let wal_path = engine.wal_file_path(&room);
+    apply_range(&engine, &room, 1..=5).await;
+
+    fail_point::arm("lock", &wal_path);
+    let compacted = engine.compact_room(&room).await;
+    assert!(
+        matches!(compacted, Err(StorageError::Io(_))),
+        "{compacted:?}"
+    );
+    assert!(!compacting_wal_path(&wal_path).exists());
+    apply_range(&engine, &room, 6..=8).await;
+    engine.compact_room(&room).await.unwrap();
+    let engine = reopen(engine, dir.path(), &room).await;
+    assert_rows(&engine, &room, 8).await;
+}

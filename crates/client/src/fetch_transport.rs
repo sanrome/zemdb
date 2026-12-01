@@ -365,7 +365,7 @@ async fn block(reader: &ReadableStreamDefaultReader) -> Result<Option<Uint8Array
 }
 
 /// The name and the message of a JavaScript error, or the value that is not one.
-fn describe(err: &JsValue) -> String {
+pub(crate) fn describe(err: &JsValue) -> String {
     match err.dyn_ref::<js_sys::Error>() {
         Some(err) => format!(
             "{}: {}",

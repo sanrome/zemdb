@@ -2,16 +2,26 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use zemdb_core::{RoomId, Schema, SchemaId};
-use zemdb_storage::files::{PlatformFiles, RoomFile, RoomFiles};
+use zemdb_storage::files::{FileTaken, PlatformFiles, RoomFile, RoomFiles};
 
+use crate::directory_lock::{self, DirectoryLock};
 use crate::rt::{self, MaybeSend};
 use crate::ClientConcurrencyBounds;
+
+/// How long, since a store took the lock of its directory, the handles of a Worker that ended
+/// may still hold the files of the directory, which the store and the client wait for: the
+/// browsers released them some 10 to 200 ms after the lock, where they were measured.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a file that the handles of a Worker that ended still hold is tried again.
+const RETRY_EVERY: Duration = Duration::from_millis(10);
 
 /// The metadata of the replica of a room, which describe all of its data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,9 +40,20 @@ pub struct RoomMetadata {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait MetadataStore: Debug + ClientConcurrencyBounds {
     /// Takes the store for a client until [`close`](Self::close), and returns the device id,
-    /// generating and saving one the first time. Fails if another client holds the store. An
-    /// error reading the device id is an error, never a missing id.
+    /// generating and saving one the first time. If another client holds the store, it fails with
+    /// the error of a taken store ([`StoreTaken`]), which nothing else gives: the client makes it
+    /// `ClientError::InUse`. An error reading the device id is an error, never a missing id.
     async fn open(&self) -> io::Result<u128>;
+
+    /// How much longer a file of the directory of the store that is taken may be one that the
+    /// handles of a client that ended have not released yet: the client tries the opening of a
+    /// storage room again while it lasts, if a file of the room is taken (`RoomLocked`, or the
+    /// error of a taken file of the file layer). Zero by default, and natively; in WebAssembly a
+    /// [`FileMetadata`] waits for a few seconds since it took the lock of its directory. A store
+    /// that wraps a `FileMetadata` gives what it gives, or the client does not try its rooms again.
+    fn taken_wait(&self) -> Duration {
+        Duration::ZERO
+    }
 
     /// Releases the store, so that another client can open it, once its operations in progress
     /// ended.
@@ -60,6 +81,18 @@ pub trait MetadataStore: Debug + ClientConcurrencyBounds {
 /// - `client.meta`, the device id;
 /// - `room_{id}.meta`, the metadata of a room.
 ///
+/// In WebAssembly the store holds, while it is open, a Web Lock of the global scope (of its
+/// Worker, or of its page), named after the directory, which it takes before it touches any file
+/// of it, also before it creates it: a store whose directory another holds fails at once with the
+/// error of a taken store, touching no file, or, with `FileMetadata::wait`, waits in the queue of
+/// the lock until the other releases it. Once it has the lock, the files may still be held for a
+/// moment by the handles of the Worker that held it before and ended, which the browser releases
+/// after the lock: for a few seconds since it took the lock ([`MetadataStore::taken_wait`]), it
+/// asks for `client.lock` every few milliseconds, touching no other file until it has it, and
+/// tries each operation again while it fails with the error of a taken file. If `client.lock`
+/// stays taken, the open fails with the error of a taken store. The lock is released once the
+/// open fails, once the store closes, once it is dropped, and once its Worker ends.
+///
 /// A `.meta` file is JSON followed by a line with its CRC32, and is replaced atomically through
 /// a temporary file (`.meta.tmp`), synced before it is renamed over the file. A file that does
 /// not verify counts as missing. A temporary file is never read: the next save replaces it, and
@@ -76,20 +109,32 @@ pub trait MetadataStore: Debug + ClientConcurrencyBounds {
 ///
 /// Each operation runs in a task of its own, which runs to its end even if its caller stops
 /// waiting, after the operations before it: none lands after a later one, and the lock of
-/// `client.lock` is released only once the last one ended.
+/// `client.lock` is released only once the last one ended. One that tries a taken file again
+/// holds off `close` through all its attempts, so that none runs after it.
 #[derive(Debug)]
 pub struct FileMetadata<F: RoomFiles = PlatformFiles> {
     files: Arc<F>,
     dir: PathBuf,
     state: Arc<tokio::sync::Mutex<State<F>>>,
+    /// While the store is open, until when the handles of a Worker that ended may still hold the
+    /// files of its directory: in WebAssembly, for a while since it took the lock of its
+    /// directory; natively, never.
+    released_by: Mutex<Option<rt::Instant>>,
+    /// Whether an open waits for the lock of the directory, in WebAssembly.
+    wait: bool,
+    /// Held for reading by each operation through all its attempts, and by an open from the lock
+    /// of the directory until the store keeps it, and for writing by `close`, which so waits for
+    /// them, also for one between two attempts.
+    in_flight: tokio::sync::RwLock<()>,
 }
 
 /// What the operations of a [`FileMetadata`] share, under the lock each one holds while it runs
 /// in its task.
 #[derive(Debug)]
 struct State<F: RoomFiles> {
-    /// The handle of `client.lock` while the store is open.
-    lock: Option<F::File>,
+    /// The handle of `client.lock` and the lock of the directory while the store is open, the
+    /// handle closed first.
+    lock: Option<(F::File, DirectoryLock)>,
     /// What the store knows of the metadata of each room since it opened, by the name of their
     /// file, which holds while it is open. Those of a room it knows nothing of are durable where
     /// a sync of the directory makes durable what already happened, since the open synced it;
@@ -123,7 +168,10 @@ impl FileMetadata {
 }
 
 impl<F: RoomFiles> FileMetadata<F> {
-    /// The metadata in `dir`, through `files`.
+    /// The metadata in `dir`, through `files`. In WebAssembly the lock of the directory is named
+    /// after `dir` as the layer over the Origin Private File System resolves it, whatever
+    /// `files`: a path that that layer refuses (an absolute one, say) fails the open, before
+    /// anything is touched.
     pub fn with_files(dir: impl Into<PathBuf>, files: F) -> Self {
         let state = State {
             lock: None,
@@ -133,7 +181,26 @@ impl<F: RoomFiles> FileMetadata<F> {
             files: Arc::new(files),
             dir: dir.into(),
             state: Arc::new(tokio::sync::Mutex::new(state)),
+            released_by: Mutex::default(),
+            wait: false,
+            in_flight: tokio::sync::RwLock::default(),
         }
+    }
+
+    /// The store, whose open, if `wait`, waits in the queue of the lock of its directory for the
+    /// tab that holds it to release it, instead of failing at once (off by default). Dropping the
+    /// open while it waits takes it out of the queue.
+    #[cfg(target_arch = "wasm32")]
+    pub fn wait(mut self, wait: bool) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// Until when the handles of a Worker that ended may still hold the files of the directory.
+    fn released_by(&self) -> std::sync::MutexGuard<'_, Option<rt::Instant>> {
+        self.released_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs `op` on the files, the directory and the state of the store in a task of its own,
@@ -148,7 +215,72 @@ impl<F: RoomFiles> FileMetadata<F> {
         task.await
             .map_err(|err| io::Error::other(format!("Metadata task failed: {err}")))?
     }
+
+    /// Runs `op` as [`run`](Self::run) does, and again while it fails with the error of a taken
+    /// file that the handles of a Worker that ended may still hold: each time in a task of its
+    /// own, so that the operations of other rooms run in between.
+    async fn run_released<T, Fut>(
+        &self,
+        op: impl Fn(Arc<F>, PathBuf, Held<F>) -> Fut,
+    ) -> io::Result<T>
+    where
+        T: MaybeSend + 'static,
+        Fut: Future<Output = io::Result<T>> + MaybeSend + 'static,
+    {
+        let _in_flight = self.in_flight.read().await;
+        released(|| *self.released_by(), FileTaken::is, || self.run(&op)).await
+    }
 }
+
+/// What `attempt` gives, tried again every few milliseconds while it fails with an error that
+/// `taken` says is of a file taken, until the instant that `until` gives (never, with `None`).
+pub(crate) async fn released<T, E, Fut>(
+    until: impl Fn() -> Option<rt::Instant>,
+    taken: impl Fn(&E) -> bool,
+    mut attempt: impl FnMut() -> Fut,
+) -> Result<T, E>
+where
+    Fut: Future<Output = Result<T, E>>,
+{
+    loop {
+        match attempt().await {
+            Err(err) if taken(&err) && until().is_some_and(|until| rt::now() < until) => {
+                rt::sleep(RETRY_EVERY).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// The error of a store that another client holds, which [`MetadataStore::open`] gives: an
+/// [`io::Error`] of kind [`io::ErrorKind::ResourceBusy`] that wraps this type, and
+/// [`StoreTaken::is`] recognizes it, as `Client::open` does, which makes it `ClientError::InUse`.
+/// Another error of that kind is not this one.
+#[derive(Debug)]
+pub struct StoreTaken {
+    message: String,
+}
+
+impl StoreTaken {
+    /// The error of a taken store, with `message`, which says what holds it.
+    pub fn error(message: impl Into<String>) -> io::Error {
+        let message = message.into();
+        io::Error::new(io::ErrorKind::ResourceBusy, Self { message })
+    }
+
+    /// Whether `err` is the error of a taken store.
+    pub fn is(err: &io::Error) -> bool {
+        err.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl fmt::Display for StoreTaken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StoreTaken {}
 
 /// The name of the metadata file of `room_id`.
 fn room_file(room_id: &RoomId) -> String {
@@ -202,97 +334,166 @@ async fn remove(files: &impl RoomFiles, dir: &Path, name: &str) -> io::Result<()
     files.sync_dir(dir).await
 }
 
+/// The error of a taken store for `err`, if it is the error of a taken file that `client.lock` of
+/// `dir` gave: at once, natively, or still once `until` came, in WebAssembly.
+fn taken_store(err: io::Error, dir: &Path, until: Option<rt::Instant>) -> io::Error {
+    let dir = dir.display();
+    match (FileTaken::is(&err), until) {
+        (false, _) => err,
+        (true, None) => StoreTaken::error(format!("{dir} is held by another client")),
+        (true, Some(_)) => StoreTaken::error(format!(
+            "{dir}: client.lock is still taken {} s after the lock of the directory",
+            RELEASE_WAIT.as_secs()
+        )),
+    }
+}
+
 /// The content of `client.meta`.
 #[derive(Serialize, Deserialize)]
 struct Device {
     device_id: u128,
 }
 
+/// The device id that `client.meta` of `dir` keeps, generated and saved if there is none.
+async fn device(files: &impl RoomFiles, dir: &Path) -> io::Result<u128> {
+    if let Some(device) = read::<Device>(files, dir, "client.meta").await? {
+        return Ok(device.device_id);
+    }
+    let device_id = rt::random_uuid();
+    write(files, dir, "client.meta", &Device { device_id }).await?;
+    Ok(device_id)
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl<F: RoomFiles> MetadataStore for FileMetadata<F> {
     async fn open(&self) -> io::Result<u128> {
-        let (lock, device_id) = self
-            .run(|files, dir, mut state| async move {
-                files.create_dir_all(&dir).await?;
-                let lock = files.open_locked(&dir.join("client.lock")).await?;
-                let lock = lock.ok_or_else(|| {
-                    let message = format!("{} is held by another client", dir.display());
-                    io::Error::new(io::ErrorKind::WouldBlock, message)
-                })?;
-                // Where it does, this sync makes durable what the operations before this open
-                // left, those that failed included, before anything is served, and so does the
-                // sync of the parent for the entry of the directory, whose creation may not have
-                // been synced; elsewhere, each room is saved again the first time it is served.
-                // So the store forgets its failures, which another store over the same directory
-                // never knew.
-                for synced in [Some(dir.as_path()), dir.parent()].into_iter().flatten() {
-                    files.sync_dir(synced).await?;
-                }
-                state.rooms.clear();
-                let device_id = match read::<Device>(&*files, &dir, "client.meta").await? {
-                    Some(device) => device.device_id,
-                    None => {
-                        let device_id = rt::random_uuid();
-                        write(&*files, &dir, "client.meta", &Device { device_id }).await?;
-                        device_id
+        let (directory, taken_at) = directory_lock::lock(&self.dir, self.wait).await?;
+        // Once it has the lock, a close waits until the store keeps it, or released it.
+        let _opening = self.in_flight.read().await;
+        let until = taken_at.and_then(|taken_at| taken_at.checked_add(RELEASE_WAIT));
+        // The task holds the lock of the directory until it ends, after its last operation, also
+        // if its caller stopped waiting, and gives it back with what the open gave.
+        let (directory, opened) = self
+            .run(move |files, dir, mut state| async move {
+                let opened = async {
+                    files.create_dir_all(&dir).await?;
+                    let path = dir.join("client.lock");
+                    let lock = released(
+                        || until,
+                        FileTaken::is,
+                        || async {
+                            let lock = files.open_locked(&path).await?;
+                            lock.ok_or_else(|| FileTaken::error("client.lock is taken"))
+                        },
+                    );
+                    let lock = lock.await.map_err(|err| taken_store(err, &dir, until))?;
+                    // Where it does, this sync makes durable what the operations before this
+                    // open left, those that failed included, before anything is served, and so
+                    // does the sync of the parent for the entry of the directory, whose creation
+                    // may not have been synced; elsewhere, each room is saved again the first
+                    // time it is served. So the store forgets its failures, which another store
+                    // over the same directory never knew.
+                    for synced in [Some(dir.as_path()), dir.parent()].into_iter().flatten() {
+                        files.sync_dir(synced).await?;
                     }
+                    state.rooms.clear();
+                    let device_id = released(|| until, FileTaken::is, || device(&*files, &dir));
+                    Ok((lock, device_id.await?))
                 };
-                Ok((lock, device_id))
+                Ok((directory, opened.await))
             })
             .await?;
-        self.state.lock().await.lock = Some(lock);
-        Ok(device_id)
+        match opened {
+            Ok((lock, device_id)) => {
+                self.state.lock().await.lock = Some((lock, directory));
+                *self.released_by() = until;
+                Ok(device_id)
+            }
+            Err(err) => {
+                directory.release().await;
+                Err(err)
+            }
+        }
     }
 
+    /// Waits for the operations in progress, also for one that tries a taken file again, which
+    /// holds `close` off through all its attempts (at most until the wait for the handles of a
+    /// Worker that ended is over): none of its attempts runs after `close`, once another client
+    /// may hold the directory. Waits too for an open that has the lock of the directory, until it
+    /// opened the store or released the lock, but not for one that waits for the lock in its
+    /// queue, which opens the store once it gets it. Then closes `client.lock`, releases the lock
+    /// of the directory and, in WebAssembly, waits until the browser released it.
     async fn close(&self) {
-        self.state.lock().await.lock = None;
+        let _closing = self.in_flight.write().await;
+        let mut state = self.state.lock().await;
+        *self.released_by() = None;
+        if let Some((lock, directory)) = state.lock.take() {
+            drop(lock);
+            directory.release().await;
+        }
+    }
+
+    fn taken_wait(&self) -> Duration {
+        let until = *self.released_by();
+        until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(rt::now())
+        })
     }
 
     async fn room(&self, room_id: &RoomId) -> io::Result<Option<RoomMetadata>> {
         let name = room_file(room_id);
-        self.run(|files, dir, mut state| async move {
-            let known = state.rooms.get(&name).copied();
-            let metadata = if files.sync_dir_covers_earlier_changes() {
-                if known.is_some_and(|known| known != Known::Durable) {
-                    files.sync_dir(&dir).await?;
-                }
-                read(&*files, &dir, &name).await?
-            } else if known == Some(Known::RemovalFailed) {
-                remove(&*files, &dir, &name).await?;
-                None
-            } else {
-                let metadata = read::<RoomMetadata>(&*files, &dir, &name).await?;
-                let unknown = known != Some(Known::Durable);
-                if let Some(metadata) = metadata.as_ref().filter(|_| unknown) {
-                    write(&*files, &dir, &name, metadata).await?;
-                }
-                metadata
-            };
-            state.rooms.insert(name, Known::Durable);
-            Ok(metadata)
+        self.run_released(|files, dir, mut state| {
+            let name = name.clone();
+            async move {
+                let known = state.rooms.get(&name).copied();
+                let metadata = if files.sync_dir_covers_earlier_changes() {
+                    if known.is_some_and(|known| known != Known::Durable) {
+                        files.sync_dir(&dir).await?;
+                    }
+                    read(&*files, &dir, &name).await?
+                } else if known == Some(Known::RemovalFailed) {
+                    remove(&*files, &dir, &name).await?;
+                    None
+                } else {
+                    let metadata = read::<RoomMetadata>(&*files, &dir, &name).await?;
+                    let unknown = known != Some(Known::Durable);
+                    if let Some(metadata) = metadata.as_ref().filter(|_| unknown) {
+                        write(&*files, &dir, &name, metadata).await?;
+                    }
+                    metadata
+                };
+                state.rooms.insert(name, Known::Durable);
+                Ok(metadata)
+            }
         })
         .await
     }
 
     async fn save_room(&self, room_id: &RoomId, metadata: &RoomMetadata) -> io::Result<()> {
-        let (name, metadata) = (room_file(room_id), metadata.clone());
-        self.run(|files, dir, mut state| async move {
-            state.rooms.insert(name.clone(), Known::SaveFailed);
-            write(&*files, &dir, &name, &metadata).await?;
-            state.rooms.insert(name, Known::Durable);
-            Ok(())
+        let name = room_file(room_id);
+        self.run_released(|files, dir, mut state| {
+            let (name, metadata) = (name.clone(), metadata.clone());
+            async move {
+                state.rooms.insert(name.clone(), Known::SaveFailed);
+                write(&*files, &dir, &name, &metadata).await?;
+                state.rooms.insert(name, Known::Durable);
+                Ok(())
+            }
         })
         .await
     }
 
     async fn remove_room(&self, room_id: &RoomId) -> io::Result<()> {
         let name = room_file(room_id);
-        self.run(|files, dir, mut state| async move {
-            state.rooms.insert(name.clone(), Known::RemovalFailed);
-            remove(&*files, &dir, &name).await?;
-            state.rooms.insert(name, Known::Durable);
-            Ok(())
+        self.run_released(|files, dir, mut state| {
+            let name = name.clone();
+            async move {
+                state.rooms.insert(name.clone(), Known::RemovalFailed);
+                remove(&*files, &dir, &name).await?;
+                state.rooms.insert(name, Known::Durable);
+                Ok(())
+            }
         })
         .await
     }
@@ -339,3 +540,7 @@ impl MetadataStore for MemoryMetadata {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_arch = "wasm32"))]
+#[path = "tests/metadata.rs"]
+mod tests;

@@ -59,7 +59,7 @@ const ROOMS_LIMIT_MS: i32 = 55_000;
 const RELEASE_WAIT_MS: f64 = 5000.0;
 
 /// How many steps a loop in flight runs before the step that started it returns.
-const STARTED: u64 = 3;
+pub(crate) const STARTED: u64 = 3;
 
 thread_local! {
     /// The engines that a step keeps open, with their rooms, until the Worker ends or a later
@@ -270,7 +270,7 @@ async fn snapshot_header(dir: &Path, room: &str) -> Result<FileHeader, JsError> 
 /// How far a loop in flight got: 8 bytes at the start of the file `progress-{name}` of the run,
 /// outside the data directories. Dropped, which happens only when its loop ends (a Worker that is
 /// terminated drops nothing), it records [`ENDED`].
-struct Progress(FileSystemSyncAccessHandle);
+pub(crate) struct Progress(FileSystemSyncAccessHandle);
 
 /// What a loop in flight records when it ends, which it does only if a step of it failed or it
 /// returned: the step that reads it then fails.
@@ -299,7 +299,7 @@ impl Progress {
     }
 
     /// The record of the loop `name`, which starts at `value`.
-    async fn start(run: &str, name: &str, value: u64) -> Result<Self, JsError> {
+    pub(crate) async fn start(run: &str, name: &str, value: u64) -> Result<Self, JsError> {
         let entry = format!("progress-{name}");
         let file = file_handle(&Self::dir(run).await?, &entry, true)
             .await
@@ -326,7 +326,7 @@ impl Progress {
     }
 
     /// What the loop `name` recorded last, once the Worker that ran it released the file.
-    async fn read(run: &str, name: &str) -> Result<u64, JsError> {
+    pub(crate) async fn read(run: &str, name: &str) -> Result<u64, JsError> {
         let entry = format!("progress-{name}");
         let file = file_handle(&Self::dir(run).await?, &entry, false)
             .await
@@ -369,7 +369,11 @@ struct Flight {
 /// so that the cut that follows falls at a random point of a later one, gives back, or gives the
 /// error of one that failed, also during that time. A step that fails ends the loop, which
 /// records [`ENDED`] as it drops `progress`.
-async fn in_flight<S, F>(progress: Progress, burst: u64, mut step: S) -> Result<(), JsError>
+pub(crate) async fn in_flight<S, F>(
+    progress: Progress,
+    burst: u64,
+    mut step: S,
+) -> Result<(), JsError>
 where
     S: FnMut() -> F + 'static,
     F: Future<Output = Result<u64, JsError>> + 'static,

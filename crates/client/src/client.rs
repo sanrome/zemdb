@@ -13,17 +13,19 @@ use zemdb_core::{
     decode_message, ClientId, ClientMessage, CorrelationId, ErrorCode, MutationId, Operation,
     RoomId, Schema, SchemaId, SequenceNumber, SequencedOperation, ServerMessage,
 };
+use zemdb_storage::files::FileTaken;
 use zemdb_storage::{StorageEngine, StorageError};
 
 use crate::config::NEVER;
 use crate::events::{EventReader, OpsEvent};
+use crate::metadata::released;
 use crate::rt::{self, Instant, MaybeSend};
 use crate::token::issued_to;
 use crate::watch::{Change, Watched, Watches};
 use crate::worker::{Ended, Permits, Worker};
 use crate::{
-    ClientConfig, ClientError, EventStream, Freshness, MetadataStore, RoomMetadata, TokenProvider,
-    TransportClient, WorkerStatus,
+    ClientConfig, ClientError, EventStream, Freshness, MetadataStore, RoomMetadata, StoreTaken,
+    TokenProvider, TransportClient, WorkerStatus,
 };
 
 /// The size of the chunks of a download, the largest that the relay serves, and the largest of an
@@ -850,7 +852,8 @@ impl Client {
     /// device id that `metadata` keeps.
     ///
     /// An invalid person, backoff or configuration of the worker is `Config`, before `metadata`
-    /// is touched; an error of `metadata`, `Storage`.
+    /// is touched; `metadata` that another client holds, `InUse` (the error of a taken store,
+    /// [`StoreTaken`], and only that); any other error of `metadata`, `Storage`.
     pub async fn open(
         config: ClientConfig,
         storage: impl StorageEngine + 'static,
@@ -884,7 +887,13 @@ impl Client {
         if let Some((_, invalid)) = invalid.into_iter().find(|(invalid, _)| *invalid) {
             return Err(ClientError::Config(invalid.to_string()));
         }
-        let device_id = metadata.open().await?;
+        let device_id = metadata
+            .open()
+            .await
+            .map_err(|err| match StoreTaken::is(&err) {
+                true => ClientError::InUse(err.to_string()),
+                false => ClientError::from(err),
+            })?;
         Ok(Self {
             client_id: client_id(&config.person, device_id)?,
             config,
@@ -2780,6 +2789,23 @@ impl fmt::Debug for Client {
 
 /// The changes of a replica, which run under its applier, in a task of their own.
 impl Local {
+    /// `step` on the files of a storage room, tried again while one of them is taken
+    /// (`RoomLocked`, or the error of a taken file of the file layer) and may be held by the
+    /// handles of a client that ended, for as long as the metadata say
+    /// ([`MetadataStore::taken_wait`]).
+    async fn released<T, Fut>(&self, step: impl FnMut() -> Fut) -> Result<T, StorageError>
+    where
+        Fut: Future<Output = Result<T, StorageError>>,
+    {
+        let until = rt::now().checked_add(self.metadata.taken_wait());
+        let taken = |err: &StorageError| match err {
+            StorageError::RoomLocked(_) => true,
+            StorageError::Io(err) => FileTaken::is(err),
+            _ => false,
+        };
+        released(|| until, taken, step).await
+    }
+
     /// The request that the replica presents; `RoomClosed` if it is closed.
     async fn request(self, room: Arc<Room>) -> Result<Request, ClientError> {
         let (mut request, incarnation) = {
@@ -2819,11 +2845,8 @@ impl Local {
         let Some(metadata) = self.metadata.room(&room.id).await? else {
             return self.discard(room).await;
         };
-        match self
-            .storage
-            .open_room(&room.id, metadata.schema.clone())
-            .await
-        {
+        let opening = || self.storage.open_room(&room.id, metadata.schema.clone());
+        match self.released(opening).await {
             Ok(()) => {
                 room.state().replica = Replica::Open(OpenReplica::new(metadata, false));
                 room.notify(&Change::All);
@@ -2880,9 +2903,8 @@ impl Local {
         };
         let Some(local) = local else {
             self.metadata.save_room(&room.id, &metadata).await?;
-            self.storage
-                .open_room(&room.id, metadata.schema.clone())
-                .await?;
+            let opening = || self.storage.open_room(&room.id, metadata.schema.clone());
+            self.released(opening).await?;
             let mut open = OpenReplica::new(metadata, true);
             open.awaits_snapshot = waits(SequenceNumber::new(0));
             room.state().replica = Replica::Open(open);
@@ -3172,7 +3194,7 @@ impl Local {
             self.storage.close_room(&room.id).await?;
         }
         removed?;
-        self.storage.delete_room(&room.id).await?;
+        self.released(|| self.storage.delete_room(&room.id)).await?;
         room.state().epoch += 1;
         Ok(())
     }

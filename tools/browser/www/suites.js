@@ -116,6 +116,51 @@ export const suites = {
     { reload: true },
     { run: 'fetch_accept_after_reload' },
   ],
+  // One tab at a time opens a directory of the client, with the lock of its directory, over the
+  // engine and the metadata of the OPFS: a second page that does not wait gets `InUse` and
+  // touches no file, and another directory opens meanwhile; one that waits opens once the first
+  // page shuts down, and once its Worker is terminated with many handles open, in the middle of a
+  // compaction and of a save of the metadata; files held without the lock longer than the wait
+  // give `InUse`, counted from the lock, which the store then releases, and a room its own
+  // error, and held for a moment after the lock, each wait ends; the deletion and the openings of
+  // a room try a file held for a moment again; and the page that reloads opens it again. A
+  // step `_start` of the second page starts an opening that waits in its Worker, and a step
+  // `_end` waits for it, after what the first page does in between.
+  lock: [
+    { run: 'lock_hold' },
+    { peer: 'lock_in_use' },
+    { peer: 'lock_wait_start' },
+    { run: 'lock_shutdown' },
+    { peer: 'lock_wait_end' },
+    { run: 'lock_many' },
+    { peer: 'lock_many_start' },
+    { terminate: true },
+    { peer: 'lock_many_end' },
+    { run: 'lock_compaction' },
+    { peer: 'lock_compaction_start' },
+    { terminate: true },
+    { peer: 'lock_compaction_end' },
+    { run: 'lock_save' },
+    { peer: 'lock_save_start' },
+    { terminate: true },
+    { peer: 'lock_save_end' },
+    { run: 'lock_raw_hold' },
+    { peer: 'lock_deadline_start' },
+    { run: 'lock_raw_release_lock' },
+    { peer: 'lock_deadline_end' },
+    { run: 'lock_raw_swap' },
+    { peer: 'lock_room_deadline' },
+    { run: 'lock_raw_free' },
+    { run: 'lock_room_retries' },
+    { run: 'lock_slow_hold' },
+    { peer: 'lock_slow_start' },
+    { run: 'lock_slow_release' },
+    { peer: 'lock_slow_end' },
+    { closePeer: true },
+    { run: 'lock_reload_hold' },
+    { reload: true },
+    { run: 'lock_after_reload' },
+  ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
   // that its steps have the time of a page of their own; `quota` in Chromium, in another context
@@ -137,4 +182,6 @@ export const suites = {
 };
 
 // The suites of a page whose URL names none.
-export const defaults = ['reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch'];
+export const defaults = [
+  'reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch', 'lock',
+];

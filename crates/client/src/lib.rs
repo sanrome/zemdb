@@ -25,6 +25,7 @@
 mod api;
 mod client;
 mod config;
+mod directory_lock;
 pub mod dispatch;
 mod error;
 mod events;
@@ -47,7 +48,7 @@ pub use error::{ClientError, Rejection, Violation};
 pub use fetch_transport::{FetchTransport, FetchTransportConfig};
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use http_transport::{HttpTransport, HttpTransportConfig};
-pub use metadata::{FileMetadata, MemoryMetadata, MetadataStore, RoomMetadata};
+pub use metadata::{FileMetadata, MemoryMetadata, MetadataStore, RoomMetadata, StoreTaken};
 pub use rt::ClientConcurrencyBounds;
 pub use token::{TokenError, TokenProvider};
 pub use transport::{endpoint, EventBlocks, EventStream, TransportClient, TransportError};

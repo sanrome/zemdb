@@ -14,6 +14,7 @@ mod fetch;
 mod files;
 mod handles;
 mod js;
+mod lock;
 mod opfs;
 mod reload;
 mod server;

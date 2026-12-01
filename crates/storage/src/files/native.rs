@@ -27,11 +27,23 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| io::Error::other(format!("Join error: {e}")))?
 }
 
-/// `file` with its exclusive lock taken, or `None` if the lock cannot be taken.
-fn locked(file: File, path: PathBuf) -> Option<NativeFile> {
-    file.try_lock_exclusive()
-        .ok()
-        .map(|()| NativeFile::new(file, path))
+/// `file` with its exclusive lock taken, or `None` if another handle holds the lock. That is told
+/// by the code of the error, the one of a lock taken (`EWOULDBLOCK` on Unix,
+/// `ERROR_LOCK_VIOLATION` on Windows), and not by its kind, which other failures share: any other
+/// error taking the lock is an error, and closes the file.
+fn locked(file: File, path: PathBuf) -> io::Result<Option<NativeFile>> {
+    let contended = fs2::lock_contended_error();
+    let taken = if fail_point::armed("lock", &path) {
+        // Of the kind of a lock taken, without its code.
+        Err(io::Error::new(contended.kind(), "injected failure at lock"))
+    } else {
+        file.try_lock_exclusive()
+    };
+    match taken {
+        Ok(()) => Ok(Some(NativeFile::new(file, path))),
+        Err(err) if err.raw_os_error() == contended.raw_os_error() => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 #[async_trait]
@@ -47,7 +59,7 @@ impl RoomFiles for NativeFiles {
                 .write(true)
                 .truncate(false)
                 .open(&path)?;
-            Ok(locked(file, path))
+            locked(file, path)
         })
         .await
     }
@@ -60,7 +72,7 @@ impl RoomFiles for NativeFiles {
                 .read(true)
                 .write(true)
                 .open(&path)?;
-            Ok(locked(file, path))
+            locked(file, path)
         })
         .await
     }
