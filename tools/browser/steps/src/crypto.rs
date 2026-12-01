@@ -55,10 +55,11 @@ const CLEAR: &str = "PLAIN-CONTROL-MARK";
 const TABLE: &str = "secrets";
 const SECRETS: u16 = 1;
 const TEXT: u16 = 3;
-const BLOB: u16 = 6;
+const NOTE: u16 = 9;
 
-/// The encrypted columns of [`TABLE`], one of each type, in their order after `id` and `label`.
-const SEALED_COLUMNS: [(&str, DataType); 7] = [
+/// The encrypted columns of [`TABLE`], in their order after `id` and `label`: one of each type, and
+/// then another string, `note`, so that a ciphertext moves to another column of its type.
+const SEALED_COLUMNS: [(&str, DataType); 8] = [
     ("int", DataType::Int),
     ("text", DataType::String),
     ("float", DataType::Float),
@@ -66,6 +67,7 @@ const SEALED_COLUMNS: [(&str, DataType); 7] = [
     ("blob", DataType::Bytes),
     ("at", DataType::Timestamp),
     ("uuid", DataType::Uuid),
+    ("note", DataType::String),
 ];
 
 /// The room of the fixed ciphertext, whose id is in its additional data.
@@ -651,7 +653,10 @@ async fn foreign(run: &str) -> Result<(), JsError> {
     let ciphertext = raw.ciphertext(&room_id, 1, TEXT).await?;
     let copied = || Value::from(ciphertext.clone());
     raw.put(&room_id, 2, TEXT, copied()).await?;
-    raw.put(&room_id, 3, BLOB, copied()).await?;
+    // The ciphertext of a cell, in another column of its row, of its type: only the column keeps
+    // it from decrypting.
+    let column = raw.ciphertext(&room_id, 3, TEXT).await?;
+    raw.put(&room_id, 3, NOTE, Value::from(column)).await?;
     raw.put(&elsewhere, 1, TEXT, copied()).await?;
     // The ciphertext of the cell itself, with another version: only the version keeps it from
     // decrypting.
@@ -664,7 +669,7 @@ async fn foreign(run: &str) -> Result<(), JsError> {
     other_room.sync().await.map_err(client("sync"))?;
     reads(&secrets, 1, &written[0]).await?;
     undecrypted(&secrets, 2, "with the ciphertext of another row").await?;
-    undecrypted(&secrets, 3, "with that of another column").await?;
+    undecrypted(&secrets, 3, "with that of another column of its row").await?;
     undecrypted(
         &other_secrets,
         1,
@@ -752,7 +757,8 @@ async fn nonce(run: &str) -> Result<(), JsError> {
 
 /// A room without a key: a write of an encrypted column is `Crypto` and a read of one is
 /// `Decryption`, with nothing sent (the via sees no request of the room but the heartbeats of its
-/// worker, if any, while they are tried); a key that is not of AES-GCM of 256 bits, or that does
+/// worker and their acknowledgements, if any, while they are tried, and it saw the client before);
+/// a key that is not of AES-GCM of 256 bits, or that does
 /// not allow encrypting and decrypting, is `Config` and changes nothing; and a room that gets its
 /// key with the client open reads and writes, and one whose key is removed does not.
 #[wasm_bindgen]
@@ -770,8 +776,8 @@ async fn no_key(run: &str) -> Result<(), JsError> {
     insert(&secrets, std::slice::from_ref(&first)).await?;
 
     // Another client, without a key for the room but with one for another room, in `Manual` and
-    // with a heartbeat a minute apart: its worker sends nothing but the heartbeats, and one falls
-    // in the moment of the step at a chance of a thousandth or so.
+    // with a heartbeat a minute apart: its worker sends nothing but the heartbeats and their
+    // acknowledgements, and one falls in the moment of the step at a chance of a thousandth or so.
     let id = format!("crypto-nokey-{run}");
     let path = marked_via(&id).await?;
     let elsewhere = crate::client::room_id(&format!("c-{run}-elsewhere"))?;
@@ -790,7 +796,11 @@ async fn no_key(run: &str) -> Result<(), JsError> {
     check(head == 1, || {
         format!("the other client is at {head}, not at 1")
     })?;
+    // The via saw the client (its registration and its sync): it goes through it.
     let before = seen(&id).await?["requests"].as_array().map_or(0, Vec::len);
+    check(before > 0, || {
+        "the via saw nothing of the client".to_string()
+    })?;
     let second = row(2, "", &[("text", Value::from(sealed("two").as_str()))]);
     is_crypto(
         other_secrets.insert(&second).await,
@@ -844,6 +854,13 @@ async fn no_key(run: &str) -> Result<(), JsError> {
     given.map_err(client("set_key"))?;
     reads(&other_secrets, 1, &first).await?;
     insert(&other_secrets, std::slice::from_ref(&second)).await?;
+    let saw = seen(&id).await?;
+    let commits = of(&saw, "commit");
+    let taken =
+        commits.len() == 1 && commits[0]["status"] == 200 && commits[0]["room"] == room_id.as_str();
+    check(taken, || {
+        format!("with its key, the client sent the commits {commits:?}")
+    })?;
     // And removed.
     check(writer.remove_key(&room_id), || {
         "the key was not there".to_string()
@@ -859,8 +876,8 @@ async fn no_key(run: &str) -> Result<(), JsError> {
     other.shutdown().await.map_err(client("shutdown"))?;
     zemdb.shutdown().await.map_err(client("shutdown"))?;
     note(&format!(
-        "without a key, the client sent {} requests of the room, heartbeats of its worker, while \
-         it wrote and read",
+        "without a key, the client sent {} requests of the room, heartbeats of its worker or their \
+         acknowledgements, while it wrote and read",
         after.len()
     ));
     Ok(())
@@ -956,7 +973,7 @@ async fn fixed(run: &str) -> Result<(), JsError> {
 
     let raw = Raw::new().await?;
     raw.open(&room_id).await?;
-    let mut values = vec![Value::Null; 8];
+    let mut values = vec![Value::Null; SEALED_COLUMNS.len() + 1];
     values[usize::from(TEXT) - 1] = Value::from(ciphertext.clone());
     raw.insert(&room_id, 7, &values).await?;
     let zemdb = facade(run, "fixed", "/", config(Freshness::Periodic), &crypto).await?;

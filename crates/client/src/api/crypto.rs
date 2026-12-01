@@ -4,6 +4,9 @@
 
 use bincode::Options;
 use serde::{Deserialize, Deserializer};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 use zemdb_core::{
     ColumnDef, ColumnUpdate, CompactRow, CryptoEngine, CryptoError, DataType, Operation,
     OperationKind, PrimaryKey, RoomId, TableSchema, Value,
@@ -95,6 +98,10 @@ impl Draft {
     /// The operation that is sent, with the value of each encrypted column it carries encrypted
     /// with `crypto` for its cell in `room_id`. `Crypto` if it carries one and the application has
     /// no `CryptoEngine`, or if `crypto` fails to encrypt one.
+    ///
+    /// The values are encrypted at once ([`at_once`]): each encryption starts in the same turn, so
+    /// an engine that takes the key of the room as an encryption starts, before it first waits,
+    /// encrypts the whole write with one key, also if the application changes it meanwhile.
     pub(super) async fn seal(
         self,
         crypto: Option<&dyn CryptoEngine>,
@@ -114,40 +121,86 @@ impl Draft {
             pk: &pk,
             column_idx,
         };
+        let table = self.table.as_str();
+        let name = |index: u16| {
+            let sealed = self.sealed.iter().find(|(sealed, _)| *sealed == index);
+            sealed.map(|(_, name)| name.as_str())
+        };
         let kind = match kind {
             OperationKind::Insert { row } => {
                 let mut values = row.into_values();
-                for (index, name) in &self.sealed {
-                    if let Some(value) = values.get_mut(usize::from(*index)) {
-                        let column = (self.table.as_str(), name.as_str());
-                        *value = encrypt(crypto, cell(*index), value, column).await?;
+                // The place of each encrypted value in the row, with its column.
+                let sealed: Vec<(usize, u16, &str)> = (self.sealed.iter())
+                    .map(|(index, name)| (usize::from(*index), *index, name.as_str()))
+                    .filter(|(place, _, _)| *place < values.len())
+                    .collect();
+                let encryptions = sealed.iter().filter_map(|(place, index, name)| {
+                    let value = values.get(*place)?;
+                    Some(encrypt(crypto, cell(*index), value, (table, name)))
+                });
+                let ciphertexts = at_once(encryptions.collect()).await?;
+                for ((place, _, _), ciphertext) in sealed.iter().zip(ciphertexts) {
+                    if let Some(value) = values.get_mut(*place) {
+                        *value = ciphertext;
                     }
                 }
                 OperationKind::Insert {
                     row: CompactRow::new(values),
                 }
             }
-            OperationKind::Update { updates } => {
-                let mut sealed = Vec::with_capacity(updates.len());
-                for update in updates {
-                    let index = update.column_idx();
-                    let name = self.sealed.iter().find(|(sealed, _)| *sealed == index);
-                    let update = match name {
-                        Some((_, name)) => {
-                            let column = (self.table.as_str(), name.as_str());
-                            let value = encrypt(crypto, cell(index), update.value(), column);
-                            ColumnUpdate::new(index, value.await?)
-                        }
-                        None => update,
-                    };
-                    sealed.push(update);
+            OperationKind::Update { mut updates } => {
+                // The place of each encrypted change in the update, with its column.
+                let sealed: Vec<(usize, u16, &str)> = (updates.iter().enumerate())
+                    .filter_map(|(place, update)| {
+                        let index = update.column_idx();
+                        Some((place, index, name(index)?))
+                    })
+                    .collect();
+                let encryptions = sealed.iter().filter_map(|(place, index, name)| {
+                    let value = updates.get(*place)?.value();
+                    Some(encrypt(crypto, cell(*index), value, (table, name)))
+                });
+                let ciphertexts = at_once(encryptions.collect()).await?;
+                for ((place, index, _), ciphertext) in sealed.iter().zip(ciphertexts) {
+                    if let Some(update) = updates.get_mut(*place) {
+                        *update = ColumnUpdate::new(*index, ciphertext);
+                    }
                 }
-                OperationKind::Update { updates: sealed }
+                OperationKind::Update { updates }
             }
             delete => delete,
         };
         Ok(Operation::new(table_id, pk, timestamp, kind))
     }
+}
+
+/// What `futures` give, in their order, or the first error that one of them gives: each is polled
+/// until it ends, and each time this is polled every one still pending is, in their order, so the
+/// first polls of all of them run in the same turn, before any of them waits. Once one fails, the
+/// others are dropped.
+pub(super) async fn at_once<T, F>(futures: Vec<F>) -> Result<Vec<T>, ClientError>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
+    let mut pending: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut done: Vec<Option<T>> = pending.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut waiting = false;
+        for (future, done) in pending.iter_mut().zip(done.iter_mut()) {
+            if done.is_some() {
+                continue;
+            }
+            match future.as_mut().poll(cx) {
+                Poll::Ready(given) => *done = Some(given?),
+                Poll::Pending => waiting = true,
+            }
+        }
+        match waiting {
+            true => Poll::Pending,
+            false => Poll::Ready(Ok(done.iter_mut().filter_map(Option::take).collect())),
+        }
+    })
+    .await
 }
 
 /// `value`, of the encrypted `column` of `table`, encrypted with `crypto` for `cell`: the value

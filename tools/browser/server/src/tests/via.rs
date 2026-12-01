@@ -132,14 +132,23 @@ fn a_snapshot_uploaded_in_chunks_is_decoded_once_they_are_all_there() {
         serde_json::json!([]),
         serde_json::json!(["SEALED", "CLEAR"]),
     );
-    let payload = [
-        b"rows: ".repeat(500),
-        b"CLEAR".to_vec(),
-        b" more".repeat(500),
-    ]
-    .concat();
+    // Letters of a small alphabet, in an order of their own, with the mark among them: Zstd codes
+    // the literals of the block with Huffman, so the mark is not in the bytes of the snapshot as
+    // it comes, only once it is decoded.
+    let mut state: u32 = 0x2026_1201;
+    let mut letter = || {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        b'a' + u8::try_from((state >> 16) % 16).expect("a letter")
+    };
+    let letters: Vec<u8> = (0..4096).map(|_| letter()).collect();
+    let payload = [&letters[..2048], b"CLEAR", &letters[2048..]].concat();
     let snapshot = zemdb_storage::snapshot::encode_snapshot_envelope(&payload, true, 3)
         .expect("a snapshot compressed with zstd");
+    assert!(
+        !holds(&snapshot, b"CLEAR"),
+        "the compressed snapshot shows the mark"
+    );
+    assert!(holds(&payload, b"CLEAR"));
     let thirds: Vec<&[u8]> = snapshot.chunks(snapshot.len().div_ceil(3)).collect();
     assert_eq!(thirds.len(), 3);
     // In any order, and next to the chunks of another snapshot.

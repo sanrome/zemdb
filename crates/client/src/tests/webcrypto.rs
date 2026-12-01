@@ -7,7 +7,7 @@
 //! encryption or a decryption is in flight, which goes on whole with the key it took.
 
 use super::*;
-use js_sys::{Object, Promise};
+use js_sys::{Array, Object, Promise};
 use std::cell::Cell;
 use std::rc::Rc;
 use tokio::sync::oneshot;
@@ -508,11 +508,16 @@ async fn no_error_holds_the_plaintext_or_the_additional_data() {
     let engine = engine(&room_id, &key);
     let (aad, plaintext) = (b"AAD-MARK", b"PLAINTEXT-MARK");
     let sealed = engine.encrypt(&room_id, aad, plaintext).await.unwrap();
+    // What WebCrypto refuses, with other additional data that hold the mark too, and with a
+    // byte of the value changed.
+    let mut changed = sealed.clone();
+    changed[20] ^= 1;
     let mut errors = vec![
         engine
-            .decrypt(&room_id, b"other", &sealed)
+            .decrypt(&room_id, b"OTHER-AAD-MARK", &sealed)
             .await
             .unwrap_err(),
+        engine.decrypt(&room_id, aad, &changed).await.unwrap_err(),
         engine
             .decrypt(&room_id, aad, &sealed[..20])
             .await
@@ -531,4 +536,89 @@ async fn no_error_holds_the_plaintext_or_the_additional_data() {
     }
     let debug = format!("{engine:?}");
     assert!(debug.contains("room-a"), "{debug}");
+}
+
+/// Runs `code`, the body of a JavaScript function, and gives what it returns.
+fn js(code: &str) -> JsValue {
+    js_sys::Function::new_no_args(code)
+        .call0(&JsValue::NULL)
+        .unwrap()
+}
+
+#[wasm_bindgen_test]
+async fn a_value_that_is_not_a_crypto_key_is_config_and_nothing_throws() {
+    let room_id = room("room-a");
+    let key = aes_gcm(256).await;
+    let engine = engine(&room_id, &key);
+    let sealed = engine.encrypt(&room_id, b"cell", b"value").await.unwrap();
+    let shape = "algorithm: {name: 'AES-GCM', length: 256}, usages: ['encrypt', 'decrypt']";
+    let values = [
+        // The shape of a key of the engine, without being one.
+        format!("return {{{shape}, type: 'secret', extractable: false}}"),
+        // Its usages, a revoked Proxy, or one whose traps throw.
+        "const r = Proxy.revocable([], {}); r.revoke(); \
+         return {algorithm: {name: 'AES-GCM', length: 256}, usages: r.proxy}"
+            .to_string(),
+        "return {algorithm: {name: 'AES-GCM', length: 256}, \
+         usages: new Proxy(['encrypt', 'decrypt'], {get() { throw new Error('trap'); }})}"
+            .to_string(),
+        // The key itself, a revoked Proxy.
+        "const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy".to_string(),
+        // The prototype of a CryptoKey, with the shape of a key of the engine, and with usages
+        // that throw.
+        format!("return Object.setPrototypeOf({{{shape}}}, CryptoKey.prototype)"),
+        "const r = Proxy.revocable([], {}); r.revoke(); return Object.setPrototypeOf(\
+         {algorithm: {name: 'AES-GCM', length: 256}, usages: r.proxy}, CryptoKey.prototype)"
+            .to_string(),
+        "return null".to_string(),
+        "return 'a key'".to_string(),
+    ];
+    for code in values {
+        let value: CryptoKey = js(&code).unchecked_into();
+        match engine.set_key(room_id.clone(), value) {
+            Err(ClientError::Config(message)) => {
+                assert!(message.contains("is not a CryptoKey"), "{code}: {message}");
+            }
+            other => panic!("{code}: not Config: {other:?}"),
+        }
+        // The room keeps its key.
+        let opened = engine.decrypt(&room_id, b"cell", &sealed).await.unwrap();
+        assert_eq!(opened, b"value");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn a_global_scope_without_webcrypto_is_an_error_of_the_engine() {
+    let (room_id, key) = (room("room-a"), aes_gcm(256).await);
+    let engine = engine(&room_id, &key);
+    let sealed = engine.encrypt(&room_id, b"cell", b"value").await.unwrap();
+    // As in a context that is not secure, where the browser gives no `crypto.subtle`.
+    let crypto: Object = crypto().unchecked_into();
+    let descriptor = object(&[("value", JsValue::UNDEFINED), ("configurable", true.into())]);
+    let hidden = Reflect::define_property(&crypto, &"subtle".into(), &descriptor);
+    assert!(hidden.unwrap(), "crypto.subtle could not be hidden");
+    let encrypted = engine.encrypt(&room_id, b"cell", b"value").await;
+    let decrypted = engine.decrypt(&room_id, b"cell", &sealed).await;
+    drop(Reflect::delete_property(&crypto, &"subtle".into()));
+    let message = is_encryption(encrypted);
+    assert!(message.contains("no WebCrypto"), "{message}");
+    let message = is_decryption(decrypted);
+    assert!(message.contains("no WebCrypto"), "{message}");
+    // And with it back, the engine goes on.
+    let opened = engine.decrypt(&room_id, b"cell", &sealed).await.unwrap();
+    assert_eq!(opened, b"value");
+}
+
+#[wasm_bindgen_test]
+async fn engines_with_one_key_have_nonces_of_their_own() {
+    // As two tabs, or a page before and after a reload, with the key of a room.
+    let (room_id, key) = (room("room-a"), aes_gcm(256).await);
+    let (one, two) = (engine(&room_id, &key), engine(&room_id, &key));
+    let mut nonces = std::collections::HashSet::new();
+    for _ in 0..16 {
+        for engine in [&one, &two] {
+            let sealed = engine.encrypt(&room_id, b"cell", b"same").await.unwrap();
+            assert!(nonces.insert(sealed[1..13].to_vec()), "a nonce came twice");
+        }
+    }
 }

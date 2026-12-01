@@ -99,7 +99,7 @@ async fn create_room(run: &str, name: &str, lifecycle: Json) -> Result<RoomId, J
 }
 
 /// A via of the test server with `faults`: the path under which the router is.
-pub(crate) async fn via(id: &str, faults: Json) -> Result<String, JsError> {
+async fn via(id: &str, faults: Json) -> Result<String, JsError> {
     harness("/harness/fault", json!({ "id": id, "faults": faults }), 204).await?;
     Ok(format!("/harness/via/{id}"))
 }

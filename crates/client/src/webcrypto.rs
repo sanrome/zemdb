@@ -9,7 +9,7 @@
 //! it (`additionalData`).
 
 use async_trait::async_trait;
-use js_sys::{Array, Reflect, Uint8Array};
+use js_sys::{Function, Object, Reflect, Uint8Array};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -151,12 +151,29 @@ impl CryptoEngine for WebCryptoEngine {
     }
 }
 
-/// Why `key` is not a key of the engine: not of AES-GCM, not of 256 bits, or without encrypting
-/// and decrypting among its usages. What it reads of the key (its algorithm and its usages) never
-/// throws, whatever the value.
+/// The most usages that a key is looked at for: WebCrypto has eight.
+const MAX_USAGES: u32 = 16;
+
+/// Why `key` is not a key of the engine: not a `CryptoKey`, not of AES-GCM, not of 256 bits, or
+/// without encrypting and decrypting among its usages. Nothing that it calls throws, whatever the
+/// value: `instanceof`, the getters of `CryptoKey.prototype`, which refuse what is not a
+/// `CryptoKey` also if its prototype says it is one, and reads with `Reflect`, which all give
+/// their error.
 fn checked(key: &CryptoKey) -> Result<(), String> {
     let field = |of: &JsValue, name: &str| Reflect::get(of, &JsValue::from_str(name)).ok();
-    let algorithm = field(key, "algorithm").unwrap_or(JsValue::UNDEFINED);
+    let class = field(&js_sys::global(), "CryptoKey");
+    let prototype = class.and_then(|class| field(&class, "prototype"));
+    // The attribute `name` of the key, as the getter of `CryptoKey.prototype` reads it.
+    let attribute = |name: &str| {
+        let prototype = prototype.as_ref()?.dyn_ref::<Object>()?;
+        let descriptor = Reflect::get_own_property_descriptor(prototype, &name.into()).ok()?;
+        let getter = field(&descriptor, "get")?.dyn_into::<Function>().ok()?;
+        getter.call0(key).ok()
+    };
+    let algorithm = match attribute("algorithm") {
+        Some(algorithm) if key.is_instance_of::<CryptoKey>() => algorithm,
+        _ => return Err("is not a CryptoKey".to_string()),
+    };
     match field(&algorithm, "name").and_then(|name| name.as_string()) {
         Some(name) if name == ALGORITHM => {}
         Some(name) => return Err(format!("is a key of {name}, not of {ALGORITHM}")),
@@ -167,12 +184,15 @@ fn checked(key: &CryptoKey) -> Result<(), String> {
         Some(bits) => return Err(format!("is a key of {ALGORITHM} of {bits} bits, not 256")),
         None => return Err(format!("is a key of {ALGORITHM} without a length")),
     }
-    let usages = field(key, "usages").and_then(|usages| usages.dyn_into::<Array>().ok());
+    let usages = attribute("usages").unwrap_or(JsValue::UNDEFINED);
+    let count = field(&usages, "length").and_then(|count| count.as_f64());
+    // Up to the most usages looked at; a count that is not a number counts as none.
+    let count = count.map_or(0, |count| count.clamp(0.0, f64::from(MAX_USAGES)) as u32);
     let allows = |usage: &str| {
-        let usage = JsValue::from_str(usage);
-        usages
-            .as_ref()
-            .is_some_and(|usages| usages.includes(&usage, 0))
+        (0..count).any(|at| {
+            let named = Reflect::get_u32(&usages, at).ok();
+            named.and_then(|named| named.as_string()).as_deref() == Some(usage)
+        })
     };
     if !(allows("encrypt") && allows("decrypt")) {
         return Err("does not allow both encrypting and decrypting".to_string());
