@@ -11,7 +11,8 @@
 //! another ([`CLEAR`]), the control: the via of a step records which marks the body of each
 //! request holds, and those of a snapshot that the client uploads once decoded
 //! (`server/src/via.rs`). Each step fails if it does not end within [`LIMIT_MS`].
-// The client takes an `Arc` of its `CryptoEngine`, which in WebAssembly holds objects of JavaScript.
+// The client takes an `Arc` of its `CryptoEngine`, which in WebAssembly holds objects of
+// JavaScript.
 #![allow(clippy::arc_with_non_send_sync)]
 
 use crate::client::{client, engine, note, room_id};
@@ -758,9 +759,9 @@ async fn nonce(run: &str) -> Result<(), JsError> {
 /// A room without a key: a write of an encrypted column is `Crypto` and a read of one is
 /// `Decryption`, with nothing sent (the via sees no request of the room but the heartbeats of its
 /// worker and their acknowledgements, if any, while they are tried, and it saw the client before);
-/// a key that is not of AES-GCM of 256 bits, or that does
-/// not allow encrypting and decrypting, is `Config` and changes nothing; and a room that gets its
-/// key with the client open reads and writes, and one whose key is removed does not.
+/// a key that is not of AES-GCM of 256 bits, or that does not allow encrypting and decrypting, is
+/// `Config` and changes nothing; and a room that gets its key with the client open reads and
+/// writes, and one whose key is removed does not.
 #[wasm_bindgen]
 pub async fn crypto_no_key(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "crypto_no_key", no_key(&run)).await

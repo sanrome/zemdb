@@ -37,9 +37,11 @@ impl ZemdbClient {
     ///
     /// The encrypted values of a write are encrypted at once, and those of each row that a read
     /// gives are decrypted at once: every operation of the write, or of the row, starts in the
-    /// same turn. So a `CryptoEngine` that takes the key of a room as an operation starts, before
-    /// it first waits, encrypts each write and decrypts each row with one key, also when the
-    /// application changes the key meanwhile. The rows of a read are decrypted one after another.
+    /// same poll, one after another. So a `CryptoEngine` that takes the key of a room as an
+    /// operation starts, before it first waits, encrypts each write and decrypts each row with one
+    /// key, also when the application changes the key meanwhile on the thread that polls the
+    /// write or the read, as in WebAssembly, where there is one; a change from another thread may
+    /// fall between two of those operations. The rows of a read are decrypted one after another.
     pub async fn open(
         config: ClientConfig,
         storage: impl StorageEngine + 'static,

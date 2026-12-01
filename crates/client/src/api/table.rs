@@ -399,8 +399,9 @@ impl Read {
     /// columns, with the value of each encrypted column decrypted with `crypto` for its cell.
     ///
     /// The values of a row are decrypted at once ([`at_once`]), and the rows one after another: an
-    /// engine that takes the key of the room as a decryption starts decrypts each row with one key,
-    /// and no more decryptions are in flight than the encrypted columns of a row.
+    /// engine that takes the key of the room as a decryption starts decrypts each row with one key
+    /// (unless the key changes on another thread between two of its decryptions), and no more
+    /// decryptions are in flight than the encrypted columns of a row.
     async fn rows(
         &self,
         fetched: Vec<(PrimaryKey, CompactRow)>,

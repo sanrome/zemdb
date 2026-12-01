@@ -99,9 +99,10 @@ impl Draft {
     /// with `crypto` for its cell in `room_id`. `Crypto` if it carries one and the application has
     /// no `CryptoEngine`, or if `crypto` fails to encrypt one.
     ///
-    /// The values are encrypted at once ([`at_once`]): each encryption starts in the same turn, so
+    /// The values are encrypted at once ([`at_once`]): each encryption starts in the same poll, so
     /// an engine that takes the key of the room as an encryption starts, before it first waits,
-    /// encrypts the whole write with one key, also if the application changes it meanwhile.
+    /// encrypts the whole write with one key, also if the application changes it meanwhile on the
+    /// thread that polls the write; from another thread, a change may fall between two of them.
     pub(super) async fn seal(
         self,
         crypto: Option<&dyn CryptoEngine>,
