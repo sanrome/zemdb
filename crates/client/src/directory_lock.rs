@@ -21,6 +21,7 @@ impl DirectoryLock {
 pub(crate) async fn lock(
     _dir: &std::path::Path,
     _wait: bool,
+    _cut: Option<crate::dispatch::Cut>,
 ) -> std::io::Result<(DirectoryLock, Option<crate::rt::Instant>)> {
     Ok((DirectoryLock, None))
 }
@@ -34,6 +35,7 @@ mod browser {
     use std::cell::RefCell;
     use std::io;
     use std::path::Path;
+    use std::pin::pin;
     use std::rc::Rc;
     use tokio::sync::oneshot;
     use wasm_bindgen::prelude::*;
@@ -42,9 +44,11 @@ mod browser {
     use web_sys::AbortController;
     use zemdb_storage::files::OpfsFiles;
 
+    use crate::dispatch::Cut;
     use crate::fetch_transport::describe;
     use crate::rt;
     use crate::StoreTaken;
+    use futures::future::{self, Either};
 
     #[wasm_bindgen]
     extern "C" {
@@ -125,7 +129,10 @@ mod browser {
 
     /// Takes the lock of `dir`, exclusive, and gives it with the instant it was granted. If
     /// another holds it, the error of a taken store, at once, or, if `wait`, once the other
-    /// releases it, in the order of the queue of the lock.
+    /// releases it, in the order of the queue of the lock. Once `cut` ends before the lock came,
+    /// the request leaves the queue (or releases the lock it got meanwhile), and once it settled,
+    /// the error of a taken store: a lock that came first, also in the poll in which `cut` ends,
+    /// is taken.
     ///
     /// The browser may call the callback of the request until the request settles, also once
     /// this future is dropped: a task keeps the callback until then, and the request settles once
@@ -134,6 +141,7 @@ mod browser {
     pub(crate) async fn lock(
         dir: &Path,
         wait: bool,
+        cut: Option<Cut>,
     ) -> io::Result<(DirectoryLock, Option<rt::Instant>)> {
         let name = name(dir)?;
         let mut release = None;
@@ -181,7 +189,18 @@ mod browser {
             }
             drop((callback, ended.send(())));
         });
-        match answer.await {
+        let answer = match cut {
+            Some(cut) => match future::select(answer, pin!(cut.ended())).await {
+                Either::Left((answer, _)) => answer,
+                Either::Right(((), _)) => {
+                    lock.release().await;
+                    let stopped = format!("{}: the open stopped waiting", dir.display());
+                    return Err(StoreTaken::error(stopped));
+                }
+            },
+            None => answer.await,
+        };
+        match answer {
             Ok(Ok(true)) => Ok((lock, Some(rt::now()))),
             Ok(Ok(false)) => {
                 let message = format!("{} is held by another client", dir.display());

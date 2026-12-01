@@ -12,6 +12,7 @@ use zemdb_core::{RoomId, Schema, SchemaId};
 use zemdb_storage::files::{FileTaken, PlatformFiles, RoomFile, RoomFiles};
 
 use crate::directory_lock::{self, DirectoryLock};
+use crate::dispatch::Cut;
 use crate::rt::{self, MaybeSend};
 use crate::ClientConcurrencyBounds;
 
@@ -122,6 +123,8 @@ pub struct FileMetadata<F: RoomFiles = PlatformFiles> {
     released_by: Mutex<Option<rt::Instant>>,
     /// Whether an open waits for the lock of the directory, in WebAssembly.
     wait: bool,
+    /// What makes the next open stop waiting for the lock of the directory, in WebAssembly.
+    cut: Mutex<Option<Cut>>,
     /// Held for reading by each operation through all its attempts, and by an open from the lock
     /// of the directory until the store keeps it, and for writing by `close`, which so waits for
     /// them, also for one between two attempts.
@@ -183,6 +186,7 @@ impl<F: RoomFiles> FileMetadata<F> {
             state: Arc::new(tokio::sync::Mutex::new(state)),
             released_by: Mutex::default(),
             wait: false,
+            cut: Mutex::default(),
             in_flight: tokio::sync::RwLock::default(),
         }
     }
@@ -193,6 +197,16 @@ impl<F: RoomFiles> FileMetadata<F> {
     #[cfg(target_arch = "wasm32")]
     pub fn wait(mut self, wait: bool) -> Self {
         self.wait = wait;
+        self
+    }
+
+    /// The store, whose next open stops waiting for the lock of its directory once `cut` ends:
+    /// it leaves the queue of the lock, and fails with the error of a taken store once the browser
+    /// took its request out of the queue, or released the lock that it gave it meanwhile. An open
+    /// that got the lock goes on. So a dispatcher cuts the open of its client with a `Shutdown`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn stop_waiting(mut self, cut: Cut) -> Self {
+        self.cut = Mutex::new(Some(cut));
         self
     }
 
@@ -368,7 +382,8 @@ async fn device(files: &impl RoomFiles, dir: &Path) -> io::Result<u128> {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl<F: RoomFiles> MetadataStore for FileMetadata<F> {
     async fn open(&self) -> io::Result<u128> {
-        let (directory, taken_at) = directory_lock::lock(&self.dir, self.wait).await?;
+        let cut = self.cut.lock().ok().and_then(|mut cut| cut.take());
+        let (directory, taken_at) = directory_lock::lock(&self.dir, self.wait, cut).await?;
         // Once it has the lock, a close waits until the store keeps it, or released it.
         let _opening = self.in_flight.read().await;
         let until = taken_at.and_then(|taken_at| taken_at.checked_add(RELEASE_WAIT));

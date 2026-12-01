@@ -1,11 +1,13 @@
 //! The unit tests of the lock of a directory in WebAssembly, the Web Lock of the global scope, in a
 //! dedicated Worker of a browser with `wasm-bindgen-test`: what the steps of the browser harness do
 //! not reach. Its name, one for every way of writing a directory and another for each directory;
-//! a lock that another holds, refused at once, or waited for until the other is dropped; and a
-//! request that waits, dropped, which leaves the queue and never takes the lock.
+//! a lock that another holds, refused at once, or waited for until the other is dropped; a
+//! request that waits, dropped, which leaves the queue and never takes the lock; and one that
+//! waits, cut, which leaves the queue too, unless the lock came first.
 
 use super::browser::name;
 use super::*;
+use crate::dispatch::Cut;
 use crate::{rt, StoreTaken};
 use std::io;
 use std::path::Path;
@@ -26,7 +28,7 @@ fn dir() -> String {
 /// The lock of `dir`, waiting for it at most [`LATE`]: once another was released, the browser
 /// gives it in a few milliseconds.
 async fn lock_soon(dir: &str) -> DirectoryLock {
-    let waiting = rt::timeout(LATE, lock(Path::new(dir), true)).await;
+    let waiting = rt::timeout(LATE, lock(Path::new(dir), true, None)).await;
     let (lock, taken_at) = waiting.expect("the lock was not released").unwrap();
     assert!(taken_at.is_some());
     lock
@@ -52,16 +54,16 @@ fn every_way_of_writing_a_directory_gives_its_lock_one_name() {
 #[wasm_bindgen_test]
 async fn a_lock_that_another_holds_is_a_taken_store_at_once() {
     let dir = dir();
-    let (held, taken_at) = lock(Path::new(&dir), false).await.unwrap();
+    let (held, taken_at) = lock(Path::new(&dir), false, None).await.unwrap();
     assert!(taken_at.is_some());
     for same in [dir.clone(), format!("./{dir}//")] {
         let started = rt::now();
-        let taken = lock(Path::new(&same), false).await.unwrap_err();
+        let taken = lock(Path::new(&same), false, None).await.unwrap_err();
         assert!(StoreTaken::is(&taken), "{taken:?}");
         assert!(rt::now().saturating_duration_since(started) < LATE);
     }
     // Another directory, inside this one too, has a lock of its own.
-    lock(Path::new(&format!("{dir}/inner")), false)
+    lock(Path::new(&format!("{dir}/inner")), false, None)
         .await
         .unwrap();
     drop(held);
@@ -71,8 +73,8 @@ async fn a_lock_that_another_holds_is_a_taken_store_at_once() {
 #[wasm_bindgen_test]
 async fn a_lock_that_waits_comes_once_the_other_is_released() {
     let dir = dir();
-    let (held, _) = lock(Path::new(&dir), false).await.unwrap();
-    let mut waiting = pin!(lock(Path::new(&dir), true));
+    let (held, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let mut waiting = pin!(lock(Path::new(&dir), true, None));
     let waited = rt::timeout(Duration::from_millis(300), waiting.as_mut()).await;
     assert!(waited.is_err(), "it did not wait");
     drop(held);
@@ -86,8 +88,12 @@ async fn a_lock_that_waits_comes_once_the_other_is_released() {
 #[wasm_bindgen_test]
 async fn a_request_that_waits_once_dropped_never_takes_the_lock() {
     let dir = dir();
-    let (held, _) = lock(Path::new(&dir), false).await.unwrap();
-    let waiting = rt::timeout(Duration::from_millis(100), lock(Path::new(&dir), true)).await;
+    let (held, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let waiting = rt::timeout(
+        Duration::from_millis(100),
+        lock(Path::new(&dir), true, None),
+    )
+    .await;
     assert!(waiting.is_err(), "it did not wait");
     drop(held);
     // The dropped request does not take the lock, nor holds it once it is released.
@@ -122,10 +128,62 @@ async fn pending(name: &str) -> usize {
 #[wasm_bindgen_test]
 async fn a_request_that_waits_once_dropped_leaves_the_queue() {
     let dir = dir();
-    let (held, _) = lock(Path::new(&dir), false).await.unwrap();
-    let waiting = rt::timeout(Duration::from_millis(100), lock(Path::new(&dir), true)).await;
+    let (held, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let waiting = rt::timeout(
+        Duration::from_millis(100),
+        lock(Path::new(&dir), true, None),
+    )
+    .await;
     assert!(waiting.is_err(), "it did not wait");
     rt::sleep(Duration::from_millis(50)).await;
     assert_eq!(pending(&name(Path::new(&dir)).unwrap()).await, 0);
     drop(held);
+}
+
+/// A cut for a request, as the shutdown of a dispatcher makes it: dropping what it gives ends it.
+fn cut() -> (tokio::sync::oneshot::Sender<()>, Cut) {
+    let (end, cut) = tokio::sync::oneshot::channel();
+    (end, Cut(cut))
+}
+
+#[wasm_bindgen_test]
+async fn a_request_that_waits_once_cut_leaves_the_queue_and_is_a_taken_store() {
+    let dir = dir();
+    let name = name(Path::new(&dir)).unwrap();
+    let (held, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (end, cut) = cut();
+    let mut waiting = pin!(lock(Path::new(&dir), true, Some(cut)));
+    let waited = rt::timeout(Duration::from_millis(100), waiting.as_mut()).await;
+    assert!(waited.is_err(), "it did not wait");
+    assert_eq!(pending(&name).await, 1);
+    let started = rt::now();
+    drop(end);
+    let came = rt::timeout(LATE, waiting)
+        .await
+        .expect("the cut did not end it");
+    let taken = came.unwrap_err();
+    assert!(StoreTaken::is(&taken), "{taken:?}");
+    assert!(rt::now().saturating_duration_since(started) < LATE);
+    // Out of the queue once it ends, so nothing of it takes the lock once the other releases it.
+    assert_eq!(pending(&name).await, 0);
+    drop(held);
+    lock_soon(&dir).await;
+}
+
+#[wasm_bindgen_test]
+async fn a_lock_that_came_before_the_cut_is_taken() {
+    let dir = dir();
+    let (held, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (end, cut) = cut();
+    let mut waiting = Box::pin(lock(Path::new(&dir), true, Some(cut)));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    drop(held);
+    // The browser gives the lock to the request while its future is not polled, and then the
+    // cut ends: the lock that came first is taken.
+    rt::sleep(Duration::from_millis(200)).await;
+    drop(end);
+    let (got, taken_at) = waiting.await.unwrap();
+    assert!(taken_at.is_some());
+    drop(got);
+    lock_soon(&dir).await;
 }

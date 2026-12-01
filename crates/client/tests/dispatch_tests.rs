@@ -25,8 +25,9 @@ use tempfile::tempdir;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use zemdb_client::dispatch::{
-    Answer, Command, DispatchConfig, Dispatcher, Message, Notice, PageTokens, Platform, Reply,
-    Request, RoomCall, Table, TableCall, Watch,
+    decode_command, decode_message, encode_command, encode_message, Answer, Command, Cut,
+    DispatchConfig, Dispatcher, Message, Notice, PageTokens, Platform, Reply, Request, RoomCall,
+    Table, TableCall, Undecodable, Watch, MAX_COMMAND_BYTES,
 };
 use zemdb_client::{
     ClientConfig, ClientError, Direction, FileMetadata, Freshness, Key, Rejection, RoomHandle,
@@ -60,6 +61,9 @@ struct TestPlatform {
     engine: Arc<Mutex<Option<TestEngine<DiskStorageEngine>>>>,
     /// Held by the test while an open must wait.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Whether an open that waits stops waiting once its cut ends, as a store that waits for
+    /// its directory in the queue of its lock: it then fails with `InUse`, and opens nothing.
+    stops: bool,
 }
 
 impl TestPlatform {
@@ -70,6 +74,7 @@ impl TestPlatform {
             opened: Arc::default(),
             engine: Arc::default(),
             gate: Arc::default(),
+            stops: false,
         }
     }
 
@@ -98,8 +103,16 @@ impl Platform for TestPlatform {
         &self,
         config: DispatchConfig,
         tokens: PageTokens,
+        cut: Cut,
     ) -> Result<ZemdbClient, ClientError> {
-        drop(self.gate.lock().await);
+        // The directory, if it came, before the cut, as the store takes its lock.
+        tokio::select! {
+            biased;
+            gate = self.gate.lock() => drop(gate),
+            () = cut.ended(), if self.stops => {
+                return Err(ClientError::InUse("the open stopped waiting".to_string()));
+            }
+        }
         let dir = Path::new(&config.directory);
         let storage = TestEngine::new(DiskStorageEngine::new(options(dir))?);
         *self.engine.lock().unwrap() = Some(storage.clone());
@@ -860,6 +873,62 @@ async fn a_shutdown_that_comes_while_the_client_opens_shuts_down_the_client_it_o
     other.await.unwrap().shutdown().await.unwrap();
 }
 
+/// A shutdown that comes while the open waits for its directory in the queue of its lock cuts the
+/// open: the shutdown replies without waiting for the tab that holds the directory, the open
+/// fails with `InUse`, and nothing of it is left: no client opens, also once the other tab lets
+/// the directory go, and every command is as after a shutdown.
+#[tokio::test]
+async fn a_shutdown_while_the_open_waits_in_the_queue_of_its_lock_replies_without_waiting() {
+    let (server, room_id) = notes().await;
+    let dir = tempdir().unwrap();
+    let mut platform = TestPlatform::new(&server.transport());
+    platform.stops = true;
+    let mut page = Page::new(&platform);
+    let gate = platform.gate.lock().await;
+    let opening = page.send(TAB, open(dir.path()));
+    assert!(page.quiet().await);
+    let shutdown = page.send(TAB, Request::Shutdown);
+    assert_eq!(page.reply(shutdown).await.result, Ok(Answer::Done));
+    let opened = page.reply(opening).await.result;
+    assert!(matches!(opened, Err(ClientError::InUse(_))), "{opened:?}");
+    for request in on_room_commands(&room_id) {
+        let closed = Err(ClientError::RoomClosed(room_id.clone()));
+        assert_eq!(page.call(TAB, request.clone()).await, closed, "{request:?}");
+    }
+    let refused = ClientError::Config("the client opens once".to_string());
+    assert_eq!(page.call(TAB, open(dir.path())).await, Err(refused));
+    assert_eq!(page.call(TAB, Request::Shutdown).await, Ok(Answer::Done));
+    drop(gate);
+    assert!(page.quiet().await);
+    assert!(platform.opened.lock().unwrap().is_none());
+}
+
+/// The dispatcher has no keys: the command of a key, which the entry point of the Worker
+/// answers with the key next to its message, is `Config` here, before the open and after it.
+#[tokio::test]
+async fn the_dispatcher_refuses_the_commands_of_a_key() {
+    let (server, room_id) = notes().await;
+    let dir = tempdir().unwrap();
+    let platform = TestPlatform::new(&server.transport());
+    let mut page = Page::new(&platform);
+    for open_first in [false, true] {
+        if open_first {
+            let opened = page.call(TAB, open(dir.path())).await;
+            assert!(opened.is_ok(), "{opened:?}");
+        }
+        for request in [
+            Request::Key(room_id.clone()),
+            Request::RemoveKey(room_id.clone()),
+        ] {
+            let refused = page.call(TAB, request).await;
+            assert!(
+                matches!(refused, Err(ClientError::Config(_))),
+                "{refused:?}"
+            );
+        }
+    }
+}
+
 /// An open over a directory that another client holds replies `InUse`, and the client may be
 /// opened again, once the other lets the directory go.
 #[tokio::test]
@@ -1347,6 +1416,7 @@ impl Platform for PanicsOnce {
         &self,
         config: DispatchConfig,
         tokens: PageTokens,
+        cut: Cut,
     ) -> Result<ZemdbClient, ClientError> {
         if !self
             .panicked
@@ -1354,7 +1424,7 @@ impl Platform for PanicsOnce {
         {
             panic!("The platform panics");
         }
-        self.inner.open(config, tokens).await
+        self.inner.open(config, tokens, cut).await
     }
 }
 
@@ -2446,6 +2516,8 @@ fn requests(rng: &mut Rng) -> Vec<Request> {
         Request::Unwatch(rng.next_u64()),
         Request::Confirm(rng.next_u64()),
         Request::Token(rng.next_u64(), rng.chance(50).then(|| text(rng))),
+        Request::Key(room_id(rng)),
+        Request::RemoveKey(room_id(rng)),
     ]);
     requests
 }
@@ -2591,6 +2663,233 @@ fn every_command_reply_and_notice_goes_through_bincode_unchanged() {
             let notice = Message::Notice(notice);
             round_trip(&notice, fixint);
             round_trip(&notice, varint);
+        }
+    }
+}
+
+/// Each message of the dispatcher, with values at random: a reply with each answer and each
+/// error, and each notice.
+fn messages(rng: &mut Rng) -> Vec<Message> {
+    let results = (answers(rng).into_iter().map(Ok)).chain(errors(rng).into_iter().map(Err));
+    let mut messages = Vec::from_iter(results.map(|result| {
+        Message::Reply(Reply {
+            tab: rng.next_u64(),
+            id: rng.next_u64(),
+            result,
+        })
+    }));
+    messages.extend(notices(rng).into_iter().map(Message::Notice));
+    messages
+}
+
+/// The tab and the id that the codec gives a command whose request does not decode.
+fn undecodable(bytes: &[u8], length: usize) -> Option<(u64, u64)> {
+    let decoded = decode_command(bytes, length);
+    let undecodable = decoded.expect_err("it decodes");
+    assert!(!undecodable.why.is_empty());
+    undecodable.to
+}
+
+#[test]
+fn every_command_and_message_goes_through_the_codec_of_the_entry_point_unchanged() {
+    let mut rng = Rng::new(0xc0de_c0de);
+    for _ in 0..200 {
+        for request in requests(&mut rng) {
+            let command = Command {
+                tab: rng.next_u64(),
+                id: rng.next_u64(),
+                request,
+            };
+            let bytes = encode_command(&command);
+            // Its tab and its id first, each in 8 bytes, little-endian.
+            assert_eq!(bytes[..8], command.tab.to_le_bytes());
+            assert_eq!(bytes[8..16], command.id.to_le_bytes());
+            let decoded = decode_command(&bytes, bytes.len()).unwrap();
+            assert_eq!(decoded, command);
+            assert_eq!(encode_command(&decoded), bytes, "{command:?}");
+        }
+        for message in messages(&mut rng) {
+            let bytes = encode_message(&message);
+            let decoded = decode_message(&bytes).unwrap();
+            assert_eq!(decoded, message);
+            assert_eq!(encode_message(&decoded), bytes, "{message:?}");
+        }
+    }
+}
+
+/// A command cut anywhere, or with bytes left over, does not decode: its error goes to its tab
+/// and its id once it has them, and one shorter than them has none. A message too.
+#[test]
+fn a_command_cut_short_or_with_bytes_left_over_does_not_decode_and_keeps_its_tab_and_its_id() {
+    let mut rng = Rng::new(0x5eed_c0de);
+    for request in requests(&mut rng) {
+        let command = Command {
+            tab: 7,
+            id: 42,
+            request,
+        };
+        let bytes = encode_command(&command);
+        for cut in 0..bytes.len() {
+            let to = undecodable(&bytes[..cut], cut);
+            assert_eq!(
+                to,
+                (cut >= 16).then_some((7, 42)),
+                "{command:?} cut at {cut}"
+            );
+        }
+        for extra in [&[0][..], &[1, 2, 3], &bytes[16..]] {
+            let longer = [&bytes[..], extra].concat();
+            assert_eq!(undecodable(&longer, longer.len()), Some((7, 42)));
+        }
+    }
+    for message in messages(&mut rng) {
+        let bytes = encode_message(&message);
+        for cut in 0..bytes.len() {
+            assert!(
+                decode_message(&bytes[..cut]).is_err(),
+                "{message:?} cut at {cut}"
+            );
+        }
+        assert!(decode_message(&[&bytes[..], &[0]].concat()).is_err());
+    }
+}
+
+/// A command longer than its limit does not decode, from its first 16 bytes; one of the limit
+/// decodes as any other.
+#[test]
+fn a_command_longer_than_its_limit_does_not_decode_and_keeps_its_tab_and_its_id() {
+    let command = Command {
+        tab: 3,
+        id: 9,
+        request: Request::ClientId,
+    };
+    let bytes = encode_command(&command);
+    let too_long = MAX_COMMAND_BYTES + 1;
+    let refused = decode_command(&bytes[..16], too_long).unwrap_err();
+    assert_eq!(refused.to, Some((3, 9)));
+    assert!(refused.why.contains(&too_long.to_string()), "{refused:?}");
+    assert_eq!(decode_command(&bytes, MAX_COMMAND_BYTES), Ok(command));
+}
+
+/// `bytes` with the first `[len, ..marked]` in them, the length of a string, of bytes or of a
+/// sequence followed by its elements, declaring `declared` instead, as a varint of `bincode`.
+fn declaring(bytes: &[u8], len: u8, marked: &[u8], declared: u64) -> Vec<u8> {
+    let window = [&[len][..], marked].concat();
+    let at = (0..bytes.len())
+        .find(|at| bytes[*at..].starts_with(&window))
+        .expect("the length is not there");
+    let varint = [&[253][..], &declared.to_le_bytes()].concat();
+    [&bytes[..at], &varint[..], &bytes[at + 1..]].concat()
+}
+
+/// A length that a command or a message declares beyond what it holds (that of a string, of the
+/// bytes of a value, of the columns of a scan, of a row, of the rows of a reply) does not decode,
+/// without a panic: the codec never reserves what it declares, which the largest of them could
+/// not get.
+#[test]
+fn a_length_beyond_what_a_command_holds_does_not_decode_and_reserves_nothing_of_it() {
+    let table = Table {
+        room_id: RoomId::new("room-a").unwrap(),
+        name: "notes".to_string(),
+    };
+    let row = Row::new().with("blob", Value::Bytes(vec![0xab; 3].into()));
+    let text = Row::new().with("text", Value::from("\u{1f980}xyz"));
+    let columns = Scan {
+        columns: Some(vec!["qqq".to_string()]),
+        ..Scan::new()
+    };
+    let crab = "\u{1f980}xyz".as_bytes();
+    let cases: [(Request, u8, &[u8]); 4] = [
+        (
+            Request::Table(table.clone(), TableCall::Insert(row.clone())),
+            3,
+            &[0xab; 3],
+        ),
+        (
+            Request::Table(table.clone(), TableCall::Insert(text)),
+            7,
+            crab,
+        ),
+        (
+            Request::Table(table.clone(), TableCall::Scan(columns)),
+            1,
+            &[3, b'q'],
+        ),
+        (Request::Table(table, TableCall::Insert(row)), 1, &[4, b'b']),
+    ];
+    for (request, len, marked) in cases {
+        let command = Command {
+            tab: 5,
+            id: 6,
+            request,
+        };
+        let bytes = encode_command(&command);
+        for declared in [
+            u64::MAX,
+            1 << 62,
+            1 << 40,
+            u64::from(u32::MAX),
+            1 << 20,
+            251,
+        ] {
+            let huge = declaring(&bytes, len, marked, declared);
+            assert_eq!(undecodable(&huge, huge.len()), Some((5, 6)), "{command:?}");
+        }
+    }
+    let rows = Answer::Rows(vec![
+        Row::new().with("blob", Value::Bytes(vec![0xcd; 2].into()))
+    ]);
+    let message = Message::Reply(Reply {
+        tab: 1,
+        id: 2,
+        result: Ok(rows),
+    });
+    let bytes = encode_message(&message);
+    for (len, marked) in [(2, &[0xcd, 0xcd][..]), (1, &[1, 4, b'b'][..])] {
+        for declared in [u64::MAX, 1 << 62, 1 << 40, 1 << 20] {
+            assert!(decode_message(&declaring(&bytes, len, marked, declared)).is_err());
+        }
+    }
+}
+
+/// Bytes at random, and commands and messages with bytes changed at random, decode or not, never
+/// with a panic, and a command of 16 bytes or more keeps its tab and its id.
+#[test]
+fn bytes_at_random_never_make_the_codec_panic() {
+    let mut rng = Rng::new(0xbad_c0de);
+    let random =
+        |rng: &mut Rng, len: u64| -> Vec<u8> { (0..len).map(|_| rng.next_u64() as u8).collect() };
+    for _ in 0..20_000 {
+        let len = rng.below(200);
+        let bytes = random(&mut rng, len);
+        match decode_command(&bytes, bytes.len()) {
+            Ok(command) => {
+                let again = encode_command(&command);
+                assert_eq!(decode_command(&again, again.len()), Ok(command));
+            }
+            Err(Undecodable { to, .. }) => assert_eq!(to.is_some(), bytes.len() >= 16),
+        }
+        drop(decode_message(&bytes));
+    }
+    for _ in 0..50 {
+        let (requests, messages) = (requests(&mut rng), messages(&mut rng));
+        let commands = (requests.into_iter()).map(|request| Command {
+            tab: 1,
+            id: 2,
+            request,
+        });
+        let encoded = (commands.map(|command| encode_command(&command)))
+            .chain(messages.iter().map(encode_message));
+        for bytes in encoded.collect::<Vec<_>>() {
+            for _ in 0..20 {
+                let mut changed = bytes.clone();
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(changed.len() as u64) as usize;
+                    changed[at] = rng.next_u64() as u8;
+                }
+                drop(decode_command(&changed, changed.len()));
+                drop(decode_message(&changed));
+            }
         }
     }
 }

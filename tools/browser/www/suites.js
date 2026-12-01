@@ -176,6 +176,23 @@ export const suites = {
     { run: 'crypto_upload' },
     { run: 'crypto_fixed' },
   ],
+  // The entry point of the Worker of the SDK, through the boundary of a page: the Worker of the
+  // page starts Workers of the SDK (www/sdk-worker.js), nested in its own, talks to them only by
+  // `postMessage` with the binary codec, and terminates one on its `error` event. Each command,
+  // several in flight, also before the module of the Worker is ready; what does not decode; a
+  // `watch`, one value at a time; the key of a room next to its command; the token of the page; a
+  // panic, which closes the Worker, and an allocation that fails, which the page terminates, while
+  // another Worker waits for the directory; and a shutdown while the open waits for it.
+  worker: [
+    { run: 'worker_commands' },
+    { run: 'worker_undecodable' },
+    { run: 'worker_watch' },
+    { run: 'worker_key' },
+    { run: 'worker_token' },
+    { run: 'worker_panic' },
+    { run: 'worker_alloc' },
+    { run: 'worker_shutdown_waiting' },
+  ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
   // that its steps have the time of a page of their own; `quota` in Chromium, in another context
@@ -199,4 +216,5 @@ export const suites = {
 // The suites of a page whose URL names none.
 export const defaults = [
   'reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch', 'lock', 'crypto',
+  'worker',
 ];

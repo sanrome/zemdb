@@ -10,7 +10,8 @@
 //! In WebAssembly the client builds with the feature `wasm`, on the event loop of the browser and
 //! the file layer over its Origin Private File System, with the transport over `fetch`
 //! (`FetchTransport`) and the `CryptoEngine` over WebCrypto, with a key of the application for
-//! each room (`WebCryptoEngine`); without it, the crate is empty there. The transport over HTTP
+//! each room (`WebCryptoEngine`), and the entry point of a Worker that runs the dispatcher for its
+//! page (`dispatch::start_worker`); without it, the crate is empty there. The transport over HTTP
 //! (`native`) is only outside WebAssembly.
 #![cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
 #![forbid(unsafe_code)]
