@@ -122,7 +122,8 @@ export const suites = {
   // page shuts down, and once its Worker is terminated with many handles open, in the middle of a
   // compaction and of a save of the metadata; files held without the lock longer than the wait
   // give `InUse`, counted from the lock, which the store then releases, and a room its own
-  // error, and held for a moment, each wait ends; and the page that reloads opens it again. A
+  // error, and held for a moment after the lock, each wait ends; the deletion and the openings of
+  // a room try a file held for a moment again; and the page that reloads opens it again. A
   // step `_start` of the second page starts an opening that waits in its Worker, and a step
   // `_end` waits for it, after what the first page does in between.
   lock: [
@@ -150,6 +151,7 @@ export const suites = {
     { run: 'lock_raw_swap' },
     { peer: 'lock_room_deadline' },
     { run: 'lock_raw_free' },
+    { run: 'lock_room_retries' },
     { run: 'lock_slow_hold' },
     { peer: 'lock_slow_start' },
     { run: 'lock_slow_release' },

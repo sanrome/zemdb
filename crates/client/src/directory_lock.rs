@@ -71,7 +71,7 @@ mod browser {
     /// directories two names; a path that the layer refuses is refused here, before anything is
     /// touched. The name must not change between versions of the client, or two of them would
     /// open a directory at once.
-    pub(crate) fn name(dir: &Path) -> io::Result<String> {
+    pub(super) fn name(dir: &Path) -> io::Result<String> {
         Ok(format!(
             "zemdb:{}",
             OpfsFiles::directory_names(dir)?.join("/")
@@ -87,8 +87,7 @@ mod browser {
         /// the lock once it resolves.
         release: js_sys::Function,
         /// Takes the request out of the queue of the lock while it waits there: `None` for a
-        /// request that does not wait, and once it got the lock, which an abort would let the
-        /// request settle before the lock is released.
+        /// request that does not wait. Aborting a request that got the lock does nothing.
         abort: Option<AbortController>,
         /// Comes once the request settled: once the browser released the lock it got, or took
         /// the request out of the queue.
@@ -144,7 +143,7 @@ mod browser {
         let release = release.ok_or_else(|| io::Error::other("Promise gave no resolver"))?;
         let (ended, settled) = oneshot::channel();
         let settled = Some(settled);
-        let mut lock = DirectoryLock {
+        let lock = DirectoryLock {
             release,
             abort,
             settled,
@@ -181,10 +180,7 @@ mod browser {
             drop((callback, ended.send(())));
         });
         match answer.await {
-            Ok(Ok(true)) => {
-                lock.abort = None;
-                Ok((lock, Some(rt::now())))
-            }
+            Ok(Ok(true)) => Ok((lock, Some(rt::now()))),
             Ok(Ok(false)) => {
                 let message = format!("{} is held by another client", dir.display());
                 Err(StoreTaken::error(message))

@@ -4,15 +4,20 @@
 //! store of the metadata takes the lock of its directory, a Web Lock of the scope of its Worker,
 //! before it touches any file:
 //! - a second page that does not wait gets `InUse` at once, and touches no file: a layer that
-//!   records the operations around the one over the OPFS ([`Recorded`]) sees none; another
-//!   directory opens at the same time;
-//! - one that waits opens once the first page shuts its client down, and once its Worker is
-//!   terminated: with many handles open, in the middle of a compaction, and in the middle of a
-//!   save of the metadata, which the browser releases after the lock, so the store waits for
-//!   `client.lock` and the client tries the openings of the rooms again;
+//!   records the operations around the one over the OPFS, those of its files and their closes
+//!   included ([`Recorded`]), sees none; another directory opens at the same time;
+//! - one that waits opens once the first page shuts its client down, which closes its last file
+//!   before it releases the lock, and once its Worker is terminated: with many handles open, in
+//!   the middle of a compaction, and in the middle of a save of the metadata, which the browser
+//!   releases after the lock, so the store waits for `client.lock` and the client tries the
+//!   openings of the rooms again;
 //! - with files held longer than the wait for them, by handles of the browser without the lock:
 //!   the store gives `InUse` once the wait ends, counted from the lock, and releases the lock, and
-//!   the opening of a room gives its own error; held for a moment, each wait comes to its end;
+//!   the opening of a room gives its own error; held for a moment after the lock is released, as
+//!   by a Worker that ended, each wait comes to its end;
+//! - in a single page, the rooms try a file of theirs that a handle of the browser holds for a
+//!   moment again: the deletion of a room without metadata, its opening once it registers, and
+//!   its opening again, with its snapshot taken;
 //! - and the page that reloads with the client open opens it again, with no retries of its own.
 //!
 //! The actions of the page run one at a time. So a step of the second page starts its opening in
@@ -29,7 +34,7 @@ use crate::client::{
     Frames, Tokens, LATE_MS,
 };
 use crate::engine::{in_flight, Progress, STARTED};
-use crate::files::check;
+use crate::files::{check, entries};
 use crate::js::{describe, failed, scope, sleep, within};
 use crate::opfs::{file_handle, harness_dir, open, read_all, write_all};
 use async_trait::async_trait;
@@ -47,8 +52,8 @@ use web_sys::{
     FileSystemDirectoryHandle, FileSystemGetDirectoryOptions, FileSystemSyncAccessHandle,
 };
 use zemdb_client::{ClientError, FileMetadata, MetadataStore, StoreTaken, ZemdbClient};
-use zemdb_core::SequencedOperation;
-use zemdb_storage::files::{FileTaken, OpfsFile, OpfsFiles, RoomFiles};
+use zemdb_core::{ClientMessageKind, SequencedOperation};
+use zemdb_storage::files::{FileTaken, OpfsFile, OpfsFiles, RoomFile, RoomFiles};
 use zemdb_storage::{DiskStorageEngine, DiskStorageOptions, StorageEngine};
 
 /// The longest a step of the suite may take.
@@ -129,13 +134,23 @@ struct Op {
 }
 
 /// The layer over the OPFS, which records every operation of the directory, the openings of the
-/// files included: without one, no file is touched.
+/// files included, and those of its files ([`RecordedFile`]), their closes included: without one,
+/// no file is touched.
 #[derive(Debug, Clone, Default)]
 struct Recorded(Rc<RefCell<Vec<Op>>>);
 
 impl Recorded {
     fn ops(&self) -> Vec<Op> {
         self.0.borrow().clone()
+    }
+
+    /// The file `file`, opened at `path`, which records its operations here.
+    fn file(&self, path: &Path, file: OpfsFile) -> RecordedFile {
+        RecordedFile {
+            file,
+            path: path.to_path_buf(),
+            layer: self.clone(),
+        }
     }
 
     /// Records `result` of `what` on `path`, whose `Ok` value `taken` says is a file taken.
@@ -218,28 +233,91 @@ impl Recorded {
     }
 }
 
+/// A file of a [`Recorded`] layer, which records each of its operations, and its close once it is
+/// dropped, which closes the handle of the browser.
+#[derive(Debug)]
+struct RecordedFile {
+    file: OpfsFile,
+    path: PathBuf,
+    layer: Recorded,
+}
+
+impl Drop for RecordedFile {
+    fn drop(&mut self) {
+        let closed: io::Result<()> = Ok(());
+        drop(self.layer.record("close", &self.path, closed, |_| false));
+    }
+}
+
+#[async_trait(?Send)]
+impl RoomFile for RecordedFile {
+    async fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let read = self.file.read_at(offset, len).await;
+        self.layer.record("read_at", &self.path, read, |_| false)
+    }
+
+    async fn write_at(&self, offset: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let written = self.file.write_at(offset, bytes).await;
+        self.layer
+            .record("write_at", &self.path, written, |_| false)
+    }
+
+    async fn size(&self) -> io::Result<u64> {
+        let size = self.file.size().await;
+        self.layer.record("size", &self.path, size, |_| false)
+    }
+
+    async fn set_len(&self, len: u64) -> io::Result<()> {
+        let set = self.file.set_len(len).await;
+        self.layer.record("set_len", &self.path, set, |_| false)
+    }
+
+    async fn sync_data(&self) -> io::Result<()> {
+        let synced = self.file.sync_data().await;
+        self.layer
+            .record("sync_data", &self.path, synced, |_| false)
+    }
+
+    async fn sync_all(&self) -> io::Result<()> {
+        let synced = self.file.sync_all().await;
+        self.layer.record("sync_all", &self.path, synced, |_| false)
+    }
+
+    async fn rename(&mut self, to: &Path) -> io::Result<()> {
+        let renamed = self.file.rename(to).await;
+        if renamed.is_ok() {
+            self.path = to.to_path_buf();
+        }
+        self.layer.record("rename", to, renamed, |_| false)
+    }
+}
+
 #[async_trait(?Send)]
 impl RoomFiles for Recorded {
-    type File = OpfsFile;
+    type File = RecordedFile;
 
-    async fn open_locked(&self, path: &Path) -> io::Result<Option<OpfsFile>> {
+    async fn open_locked(&self, path: &Path) -> io::Result<Option<RecordedFile>> {
         let opened = OpfsFiles.open_locked(path).await;
-        self.record("open_locked", path, opened, Option::is_none)
+        let opened = self.record("open_locked", path, opened, Option::is_none)?;
+        Ok(opened.map(|file| self.file(path, file)))
     }
 
-    async fn create_locked(&self, path: &Path) -> io::Result<Option<OpfsFile>> {
+    async fn create_locked(&self, path: &Path) -> io::Result<Option<RecordedFile>> {
         let created = OpfsFiles.create_locked(path).await;
-        self.record("create_locked", path, created, Option::is_none)
+        let created = self.record("create_locked", path, created, Option::is_none)?;
+        Ok(created.map(|file| self.file(path, file)))
     }
 
-    async fn create(&self, path: &Path) -> io::Result<OpfsFile> {
+    async fn create(&self, path: &Path) -> io::Result<RecordedFile> {
         let created = OpfsFiles.create(path).await;
-        self.record("create", path, created, |_| false)
+        let created = self.record("create", path, created, |_| false)?;
+        Ok(self.file(path, created))
     }
 
-    async fn open_read(&self, path: &Path) -> io::Result<OpfsFile> {
+    async fn open_read(&self, path: &Path) -> io::Result<RecordedFile> {
         let opened = OpfsFiles.open_read(path).await;
-        self.record("open_read", path, opened, |_| false)
+        let opened = self.record("open_read", path, opened, |_| false)?;
+        Ok(self.file(path, opened))
     }
 
     async fn exists(&self, path: &Path) -> io::Result<bool> {
@@ -277,18 +355,19 @@ impl RoomFiles for Recorded {
     }
 }
 
-/// The engine and the store of `dir` over `layer`, and the facade over them, without network:
-/// its store waits for the lock of the directory if `wait`.
+/// The engine and the store of `dir` over `layer`, and the facade over them, with `frames` (a
+/// second page has no network, [`Frames::offline`]): its store waits for the lock of the
+/// directory if `wait`.
 fn opening(
     dir: &Path,
     layer: &Recorded,
     wait: bool,
+    frames: Frames,
 ) -> Result<impl Future<Output = Result<ZemdbClient, ClientError>>, JsError> {
     let options = DiskStorageOptions::new(dir);
     let engine = DiskStorageEngine::with_files(options, layer.clone());
     let engine = engine.map_err(|err| JsError::new(&format!("DiskStorageEngine: {err}")))?;
     let metadata = FileMetadata::with_files(dir, layer.clone()).wait(wait);
-    let frames = Frames::offline();
     Ok(ZemdbClient::open(
         config(),
         engine,
@@ -565,8 +644,9 @@ fn keep(what: impl std::any::Any) {
 // The steps
 
 thread_local! {
-    /// The client that `lock_hold` keeps open until `lock_shutdown` shuts it down.
-    static CLIENT: RefCell<Option<ZemdbClient>> = const { RefCell::new(None) };
+    /// The client that `lock_hold` keeps open until `lock_shutdown` shuts it down, with the layer
+    /// that records its files.
+    static CLIENT: RefCell<Option<(ZemdbClient, Recorded)>> = const { RefCell::new(None) };
 }
 
 /// Starts, in the second page, an opening of the scenario `name` that waits for the lock of its
@@ -579,7 +659,7 @@ async fn start_waiting(
     also: Vec<String>,
 ) -> Result<(), JsError> {
     let layer = Recorded::default();
-    let opened = opening(&scenario(run, name), &layer, true)?;
+    let opened = opening(&scenario(run, name), &layer, true, Frames::offline())?;
     let job = async move {
         let zemdb = opened.await.map_err(|err| format!("{err:?}"))?;
         open_rooms(&zemdb, &rooms).await.map_err(line)?;
@@ -604,7 +684,7 @@ async fn waited(what: &str) -> Result<ZemdbClient, JsError> {
 }
 
 /// In the first page: a client over `held`, with the room `shut` and its rows, open until
-/// `lock_shutdown`.
+/// `lock_shutdown`, over a layer that records its files.
 #[wasm_bindgen]
 pub async fn lock_hold(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_hold", hold_client(&run)).await
@@ -613,12 +693,14 @@ pub async fn lock_hold(run: String) -> Result<(), JsError> {
 async fn hold_client(run: &str) -> Result<(), JsError> {
     let room = room_id("shut")?;
     let frames = Frames::serving(&room, ROWS)?;
-    let zemdb = crate::client::facade(&scenario(run, "held"), &frames, config()).await?;
+    let layer = Recorded::default();
+    let opened = opening(&scenario(run, "held"), &layer, true, frames.clone())?.await;
+    let zemdb = opened.map_err(client("ZemdbClient::open"))?;
     let handle = zemdb.room(room).await.map_err(client("room"))?;
     handle.sync().await.map_err(client("sync"))?;
     expect_rows(&handle, &first_rows(ROWS)).await?;
     keep((frames, handle));
-    CLIENT.with(|held| *held.borrow_mut() = Some(zemdb));
+    CLIENT.with(|held| *held.borrow_mut() = Some((zemdb, layer)));
     Ok(())
 }
 
@@ -637,7 +719,7 @@ async fn in_use(run: &str) -> Result<(), JsError> {
     for dir in [&held, &other_way] {
         let layer = Recorded::default();
         let started = wall()?;
-        let opened = opening(dir, &layer, false)?;
+        let opened = opening(dir, &layer, false, Frames::offline())?;
         let opened = within(LATE_MS as i32, "an open over a held directory", async {
             Ok(opened.await)
         });
@@ -660,7 +742,7 @@ async fn in_use(run: &str) -> Result<(), JsError> {
         format!("the store that is taken touched {:?}", layer.ops())
     })?;
     let layer = Recorded::default();
-    let other = opening(&scenario(run, "other"), &layer, false)?.await;
+    let other = opening(&scenario(run, "other"), &layer, false, Frames::offline())?.await;
     let other = other.map_err(client("the open of another directory"))?;
     layer.expect_order("another directory")?;
     note(&format!(
@@ -678,25 +760,45 @@ pub async fn lock_wait_start(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_wait_start", started).await
 }
 
-/// In the first page: shuts the client of `lock_hold` down, which releases the lock of its
-/// directory once it closed its files, and tells when.
+/// In the first page: shuts the client of `lock_hold` down, which closes the files of its room
+/// and then `client.lock`, its last operation of a file, before it releases the lock of its
+/// directory; and tells when that last operation came, and when the shutdown ended.
 #[wasm_bindgen]
 pub async fn lock_shutdown(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_shutdown", shutdown(&run)).await
 }
 
 async fn shutdown(run: &str) -> Result<(), JsError> {
-    let zemdb = CLIENT.with(|held| held.borrow_mut().take());
-    let zemdb = zemdb.ok_or_else(|| JsError::new("no client is open: lock_hold runs first"))?;
+    let held = CLIENT.with(|held| held.borrow_mut().take());
+    let (zemdb, layer) =
+        held.ok_or_else(|| JsError::new("no client is open: lock_hold runs first"))?;
     let started = wall()?;
     zemdb.shutdown().await.map_err(client("shutdown"))?;
     let ended = wall()?;
-    tell(run, "shutdown-started", started).await?;
-    tell(run, "shutdown-ended", ended).await
+    let ops = layer.ops();
+    let during: Vec<&Op> = ops.iter().filter(|op| op.at >= started).collect();
+    let closed = |op: &Op, entry: &str| op.what == "close" && op.path.ends_with(entry);
+    let room = during.iter().position(|op| closed(op, "/room_shut.wal"));
+    let last = during
+        .last()
+        .ok_or_else(|| JsError::new("the shutdown touched no file"))?;
+    check(room.is_some() && closed(last, "/client.lock"), || {
+        format!("the shutdown did not close the room and then client.lock, last: {during:?}")
+    })?;
+    tell(run, "shutdown-last-file", last.at).await?;
+    tell(run, "shutdown-ended", ended).await?;
+    note(&format!(
+        "lock_shutdown: client.lock closed {:.1} ms before the shutdown ended, after {} \
+         operations of files",
+        ended - last.at,
+        during.len() - 1
+    ));
+    Ok(())
 }
 
 /// In the second page: the opening that waited opened once the first page shut down, at once,
-/// and found no file taken, since the shutdown closed them before it released the lock.
+/// with the lock after the last operation of a file of the shutdown, and found no file taken,
+/// since the shutdown closed them before it released the lock.
 #[wasm_bindgen]
 pub async fn lock_wait_end(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_wait_end", wait_end(&run)).await
@@ -705,15 +807,16 @@ pub async fn lock_wait_end(run: String) -> Result<(), JsError> {
 async fn wait_end(run: &str) -> Result<(), JsError> {
     let (at, opened, layer) = finish(5000.0).await?;
     let zemdb = opened.map_err(|err| JsError::new(&format!("the opening failed: {err}")))?;
-    let started = told(run, "shutdown-started").await?;
+    let last_file = told(run, "shutdown-last-file").await?;
     let ended = told(run, "shutdown-ended").await?;
     let granted = layer
         .first()
         .ok_or_else(|| JsError::new("the opening touched no file"))?;
-    check(granted >= started - SKEW_MS, || {
+    check(granted >= last_file - SKEW_MS, || {
         format!(
-            "the opening touched a file {:.1} ms before the shutdown",
-            started - granted
+            "the opening touched a file {:.1} ms before the last operation of a file of the \
+             shutdown",
+            last_file - granted
         )
     })?;
     check(granted - ended <= LATE_MS, || {
@@ -728,8 +831,9 @@ async fn wait_end(run: &str) -> Result<(), JsError> {
         )
     })?;
     note(&format!(
-        "lock_wait_end: the lock came {:.1} ms after the shutdown ended, and the opening, with its \
-         room, {:.1} ms after it",
+        "lock_wait_end: the lock came {:.1} ms after the last file of the shutdown and {:.1} ms \
+         after it ended, and the opening, with its room, {:.1} ms after it",
+        granted - last_file,
         granted - ended,
         at - ended
     ));
@@ -911,26 +1015,27 @@ pub async fn lock_save_end(run: String) -> Result<(), JsError> {
 /// lock of the directory and a handle of the browser on `client.lock`.
 #[wasm_bindgen]
 pub async fn lock_raw_hold(run: String) -> Result<(), JsError> {
-    let held = raw_hold(&run, "deadline", "late", true);
+    let held = async {
+        raw_hold(&run, "deadline", "late").await?;
+        // Where the WAL of another room would go: opening it fails, and not with the error of a
+        // taken file.
+        browser_dir(&scenario(&run, "deadline").join("room_broken.wal")).await?;
+        Ok(())
+    };
     within(LIMIT_MS, "lock_raw_hold", held).await
 }
 
 /// Makes the room `room` in the scenario `name`, closes it and its store, and holds the lock of
-/// the directory if `locked`, and a handle of the browser on `client.lock`.
-async fn raw_hold(run: &str, name: &str, room: &str, locked: bool) -> Result<(), JsError> {
+/// the directory and a handle of the browser on `client.lock`.
+async fn raw_hold(run: &str, name: &str, room: &str) -> Result<(), JsError> {
     let dir = scenario(run, name);
     let (metadata_store, engine) = rooms(&dir, &[room.to_string()]).await?;
     let closed = engine.close_room(&room_id(room)?).await;
     closed.map_err(|err| JsError::new(&format!("close_room: {err}")))?;
     metadata_store.close().await;
-    if locked {
-        // Where the WAL of another room would go: opening it fails, and not with the error of a
-        // taken file.
-        browser_dir(&dir.join("room_broken.wal")).await?;
-        let lock = take_lock(&lock_name(&dir)).await?;
-        let lock = lock.ok_or_else(|| JsError::new("the lock of the directory is taken"))?;
-        RAW_LOCK.with(|held| *held.borrow_mut() = Some(lock));
-    }
+    let lock = take_lock(&lock_name(&dir)).await?;
+    let lock = lock.ok_or_else(|| JsError::new("the lock of the directory is taken"))?;
+    RAW_LOCK.with(|held| *held.borrow_mut() = Some(lock));
     hold(&dir, "client.lock").await
 }
 
@@ -940,7 +1045,7 @@ async fn raw_hold(run: &str, name: &str, room: &str, locked: bool) -> Result<(),
 pub async fn lock_deadline_start(run: String) -> Result<(), JsError> {
     let started = async {
         let layer = Recorded::default();
-        let opened = opening(&scenario(&run, "deadline"), &layer, true)?;
+        let opened = opening(&scenario(&run, "deadline"), &layer, true, Frames::offline())?;
         let job = async move { opened.await.map_err(|err| format!("{err:?}")) };
         start(layer, Box::pin(job), 300, true).await
     };
@@ -1026,7 +1131,7 @@ pub async fn lock_room_deadline(run: String) -> Result<(), JsError> {
 async fn room_deadline(run: &str) -> Result<(), JsError> {
     let layer = Recorded::default();
     let started = wall()?;
-    let zemdb = opening(&scenario(run, "deadline"), &layer, false)?.await;
+    let zemdb = opening(&scenario(run, "deadline"), &layer, false, Frames::offline())?.await;
     let zemdb = zemdb.map_err(client("ZemdbClient::open"))?;
     let broke = wall()?;
     let broken = zemdb.room(room_id("broken")?).await;
@@ -1068,6 +1173,142 @@ pub async fn lock_raw_free(_run: String) -> Result<(), JsError> {
     let_go("room_late.lock").map(drop)
 }
 
+/// How long [`lock_room_retries`] holds each file, in milliseconds.
+const HELD_MS: i32 = 300;
+
+/// Holds the entry `entry` of `dir` with a handle of the browser, and lets it go after `ms`
+/// milliseconds, in a task of the Worker: the cell then has when, on the clock of the pages.
+async fn hold_for(dir: &Path, entry: &str, ms: i32) -> Result<Rc<Cell<f64>>, JsError> {
+    hold(dir, entry).await?;
+    let released = Rc::new(Cell::new(f64::NAN));
+    let (at, entry) = (Rc::clone(&released), entry.to_string());
+    wasm_bindgen_futures::spawn_local(async move {
+        if sleep(ms).await.is_ok() {
+            if let Ok(when) = let_go(&entry) {
+                at.set(when);
+            }
+        }
+    });
+    Ok(released)
+}
+
+/// The newest generation of the file `name` in `dir`: the entry that the layer over the OPFS
+/// opens.
+async fn newest(dir: &Path, name: &str) -> Result<String, JsError> {
+    let found = entries(&browser_dir(dir).await?).await?;
+    let generation = |entry: &str| match entry.strip_prefix(name)? {
+        "" => Some(0),
+        rest => rest.strip_prefix('~')?.parse::<u64>().ok(),
+    };
+    let newest = found
+        .iter()
+        .filter_map(|entry| Some((generation(entry)?, entry)))
+        .max();
+    let newest = newest.map(|(_, entry)| entry.clone());
+    newest.ok_or_else(|| JsError::new(&format!("{name} has no generation in {found:?}")))
+}
+
+/// Fails unless the operations `ops` found `entry` taken with `what`, and then had it soon after
+/// it was let go at `released`; gives a line for the notes.
+fn expect_wait(ops: &[Op], entry: &str, what: &str, released: f64) -> Result<String, JsError> {
+    let suffix = format!("/{entry}");
+    let ops: Vec<&Op> = ops
+        .iter()
+        .filter(|op| op.what == what && op.path.ends_with(&suffix))
+        .collect();
+    let taken = ops.iter().filter(|op| op.outcome == Outcome::Taken).count();
+    let done = ops.iter().find(|op| op.outcome == Outcome::Done);
+    let after = done.map_or(f64::NAN, |done| done.at - released);
+    check(taken > 0 && (-SKEW_MS..=LATE_MS).contains(&after), || {
+        format!("{entry}, let go at {released:.1}: {ops:?}")
+    })?;
+    Ok(format!(
+        "{entry} taken {taken} times, had {after:.1} ms after it was let go"
+    ))
+}
+
+/// In the first page, in `retries`, with a server that serves the room `fresh`: a handle of the
+/// browser holds a file of the room for a moment, and the client tries it again until it is let
+/// go, and then soon. Without metadata, the room is deleted first, with its lock file taken; its
+/// registration fails, and leaves it empty. Once it registers, it saves its metadata and opens
+/// its storage room, with its lock file taken. And closed, it opens again, with its snapshot
+/// taken, the error of a taken file of the layer and not `RoomLocked`; with all its rows.
+#[wasm_bindgen]
+pub async fn lock_room_retries(run: String) -> Result<(), JsError> {
+    within(LIMIT_MS, "lock_room_retries", room_retries(&run)).await
+}
+
+async fn room_retries(run: &str) -> Result<(), JsError> {
+    let dir = scenario(run, "retries");
+    let room = room_id("fresh")?;
+    let frames = Frames::serving(&room, ROWS)?;
+    let layer = Recorded::default();
+    let zemdb = opening(&dir, &layer, false, frames.clone())?.await;
+    let zemdb = zemdb.map_err(client("ZemdbClient::open"))?;
+    let mut waits = Vec::new();
+
+    frames.fail(ClientMessageKind::RegisterClient, true);
+    let since = layer.ops().len();
+    let released = hold_for(&dir, "room_fresh.lock", HELD_MS).await?;
+    let deleted = zemdb.room(room.clone()).await;
+    check(matches!(&deleted, Err(ClientError::Network(_))), || {
+        let deleted = deleted.as_ref().map(|_| "a handle");
+        format!("deleted, without a registration, the room gave {deleted:?}")
+    })?;
+    let ops = layer.ops();
+    let line = expect_wait(
+        &ops[since..],
+        "room_fresh.lock",
+        "open_locked",
+        released.get(),
+    )?;
+    waits.push(format!("the deletion: {line}"));
+
+    frames.fail(ClientMessageKind::RegisterClient, false);
+    let since = layer.ops().len();
+    let released = hold_for(&dir, "room_fresh.lock", HELD_MS).await?;
+    let handle = zemdb.room(room.clone()).await;
+    let handle = handle.map_err(client("the room, once it registers"))?;
+    let ops = layer.ops();
+    let line = expect_wait(
+        &ops[since..],
+        "room_fresh.lock",
+        "open_locked",
+        released.get(),
+    )?;
+    // Not deleted again: its metadata saved before its storage room is opened.
+    let saved = ops[since..]
+        .iter()
+        .position(|op| op.what == "rename" && op.path.ends_with("/room_fresh.meta"));
+    let removed = ops[since..]
+        .iter()
+        .any(|op| op.what == "remove" && op.path.contains("/room_fresh.meta"));
+    check(saved.is_some() && !removed, || {
+        format!("once it registers, the room did {:?}", &ops[since..])
+    })?;
+    waits.push(format!("the opening once it registers: {line}"));
+    handle.sync().await.map_err(client("sync"))?;
+    expect_rows(&handle, &first_rows(ROWS)).await?;
+
+    handle.close().await.map_err(client("close"))?;
+    let snapshot = newest(&dir, "room_fresh.snap").await?;
+    let since = layer.ops().len();
+    let released = hold_for(&dir, &snapshot, HELD_MS).await?;
+    let handle = zemdb.room(room.clone()).await;
+    let handle = handle.map_err(client("the room, opened again"))?;
+    let ops = layer.ops();
+    let line = expect_wait(
+        &ops[since..],
+        "room_fresh.snap",
+        "open_read",
+        released.get(),
+    )?;
+    waits.push(format!("the opening again ({snapshot}): {line}"));
+    expect_rows(&handle, &first_rows(ROWS)).await?;
+    note(&format!("lock_room_retries: {}", waits.join("; ")));
+    zemdb.shutdown().await.map_err(client("shutdown"))
+}
+
 /// The files of `slow` that the first page holds for a moment, in the order it lets them go, each
 /// with the operation of the opening that finds it taken.
 const SLOW: [(&str, &str); 3] = [
@@ -1076,13 +1317,13 @@ const SLOW: [(&str, &str); 3] = [
     ("room_slow.lock", "open_locked"),
 ];
 
-/// In the first page: a room in `slow`, with its metadata, and then, without the lock of the
-/// directory, handles of the browser on `client.lock`, on the temporary file of the metadata of
-/// the room and on its lock file.
+/// In the first page: a room in `slow`, with its metadata, and then, without a store, the lock of
+/// the directory, and handles of the browser on `client.lock`, on the temporary file of the
+/// metadata of the room and on its lock file.
 #[wasm_bindgen]
 pub async fn lock_slow_hold(run: String) -> Result<(), JsError> {
     let held = async {
-        raw_hold(&run, "slow", "slow", false).await?;
+        raw_hold(&run, "slow", "slow").await?;
         let dir = scenario(&run, "slow");
         for (entry, _) in &SLOW[1..] {
             hold(&dir, entry).await?;
@@ -1092,28 +1333,36 @@ pub async fn lock_slow_hold(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_slow_hold", held).await
 }
 
-/// In the second page: starts an opening of `slow`, and of its room, which gets the lock of the
-/// directory at once and waits for the files.
+/// In the second page: starts an opening of `slow`, and of its room, which waits for the lock of
+/// the directory that the first page holds, touching no file.
 #[wasm_bindgen]
 pub async fn lock_slow_start(run: String) -> Result<(), JsError> {
     let started = async {
         let layer = Recorded::default();
-        let opened = opening(&scenario(&run, "slow"), &layer, false)?;
+        let opened = opening(&scenario(&run, "slow"), &layer, true, Frames::offline())?;
         let job = async move {
             let zemdb = opened.await.map_err(|err| format!("{err:?}"))?;
             let rooms = ["slow".to_string()];
             open_rooms(&zemdb, &rooms).await.map_err(line)?;
             Ok(zemdb)
         };
-        start(layer, Box::pin(job), 200, false).await
+        start(layer, Box::pin(job), 200, true).await
     };
     within(LIMIT_MS, "lock_slow_start", started).await
 }
 
-/// In the first page: lets the files of `slow` go, one each 300 ms, and tells when.
+/// In the first page, as a Worker that ends: releases the lock of `slow`, and then lets its files
+/// go, one each 300 ms, and tells when.
 #[wasm_bindgen]
 pub async fn lock_slow_release(run: String) -> Result<(), JsError> {
     let released = async {
+        sleep(300).await?;
+        let lock = RAW_LOCK.with(|held| held.borrow_mut().take());
+        let lock =
+            lock.ok_or_else(|| JsError::new("no lock is held: lock_slow_hold runs first"))?;
+        let at = wall()?;
+        lock.release().await?;
+        tell(&run, "slow-lock", at).await?;
         for (entry, _) in SLOW {
             sleep(300).await?;
             let at = let_go(entry)?;
@@ -1124,10 +1373,11 @@ pub async fn lock_slow_release(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_slow_release", released).await
 }
 
-/// In the second page: the opening waited for each file of `slow`, asking again until the first
-/// page let it go, and then soon: `client.lock` by the store, the temporary file of the metadata by
-/// the store, which saves them again before it serves them, and the lock file of the room by the
-/// client, which opens the room again; and the room opened, with all its rows.
+/// In the second page: the opening got the lock of `slow` soon after the first page released it,
+/// and then waited for each file, asking again until the first page let it go, and then soon:
+/// `client.lock` by the store, the temporary file of the metadata by the store, which saves them
+/// again before it serves them, and the lock file of the room by the client, which opens the room
+/// again; and the room opened, with all its rows.
 #[wasm_bindgen]
 pub async fn lock_slow_end(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_slow_end", slow_end(&run)).await
@@ -1137,24 +1387,19 @@ async fn slow_end(run: &str) -> Result<(), JsError> {
     let (_, opened, layer) = finish(5000.0).await?;
     let zemdb = opened.map_err(|err| JsError::new(&format!("the opening failed: {err}")))?;
     layer.expect_order("lock_slow_end")?;
-    let mut waits = Vec::new();
+    let released = told(run, "slow-lock").await?;
+    let granted = layer
+        .first()
+        .ok_or_else(|| JsError::new("the opening touched no file"))?;
+    let after = granted - released;
+    check((-SKEW_MS..=LATE_MS).contains(&after), || {
+        format!("the opening touched a file {after:.1} ms after the lock was released")
+    })?;
+    let mut waits = vec![format!("the lock had {after:.1} ms after it was released")];
+    let ops = layer.ops();
     for (entry, what) in SLOW {
         let released = told(run, &format!("slow-{entry}")).await?;
-        let suffix = format!("/{entry}");
-        let ops = layer.ops();
-        let ops: Vec<&Op> = ops
-            .iter()
-            .filter(|op| op.what == what && op.path.ends_with(&suffix))
-            .collect();
-        let taken = ops.iter().filter(|op| op.outcome == Outcome::Taken).count();
-        let done = ops.iter().find(|op| op.outcome == Outcome::Done);
-        let after = done.map_or(f64::NAN, |done| done.at - released);
-        check(taken > 0 && (-SKEW_MS..=LATE_MS).contains(&after), || {
-            format!("{entry}, let go at {released:.1}: {ops:?}")
-        })?;
-        waits.push(format!(
-            "{entry} taken {taken} times, had {after:.1} ms after it was let go"
-        ));
+        waits.push(expect_wait(&ops, entry, what, released)?);
     }
     note(&format!("lock_slow_end: {}", waits.join("; ")));
     zemdb.shutdown().await.map_err(client("shutdown"))
@@ -1184,7 +1429,7 @@ pub async fn lock_reload_hold(run: String) -> Result<(), JsError> {
 pub async fn lock_after_reload(run: String) -> Result<(), JsError> {
     let reopened = async {
         let layer = Recorded::default();
-        let zemdb = opening(&scenario(&run, "reload"), &layer, true)?.await;
+        let zemdb = opening(&scenario(&run, "reload"), &layer, true, Frames::offline())?.await;
         let zemdb = zemdb.map_err(client("ZemdbClient::open after the reload"))?;
         open_rooms(&zemdb, &["kept".to_string()]).await?;
         layer.expect_order("lock_after_reload")?;

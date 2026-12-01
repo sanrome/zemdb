@@ -18,7 +18,7 @@ use crate::ClientConcurrencyBounds;
 /// How long, since a store took the lock of its directory, the handles of a Worker that ended
 /// may still hold the files of the directory, which the store and the client wait for: the
 /// browsers released them some 10 to 200 ms after the lock, where they were measured.
-pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(5);
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 /// How often a file that the handles of a Worker that ended still hold is tried again.
 const RETRY_EVERY: Duration = Duration::from_millis(10);
@@ -49,7 +49,8 @@ pub trait MetadataStore: Debug + ClientConcurrencyBounds {
     /// handles of a client that ended have not released yet: the client tries the opening of a
     /// storage room again while it lasts, if a file of the room is taken (`RoomLocked`, or the
     /// error of a taken file of the file layer). Zero by default, and natively; in WebAssembly a
-    /// [`FileMetadata`] waits for a few seconds since it took the lock of its directory.
+    /// [`FileMetadata`] waits for a few seconds since it took the lock of its directory. A store
+    /// that wraps a `FileMetadata` gives what it gives, or the client does not try its rooms again.
     fn taken_wait(&self) -> Duration {
         Duration::ZERO
     }
@@ -108,7 +109,8 @@ pub trait MetadataStore: Debug + ClientConcurrencyBounds {
 ///
 /// Each operation runs in a task of its own, which runs to its end even if its caller stops
 /// waiting, after the operations before it: none lands after a later one, and the lock of
-/// `client.lock` is released only once the last one ended.
+/// `client.lock` is released only once the last one ended. One that tries a taken file again
+/// holds off `close` through all its attempts, so that none runs after it.
 #[derive(Debug)]
 pub struct FileMetadata<F: RoomFiles = PlatformFiles> {
     files: Arc<F>,
@@ -120,6 +122,9 @@ pub struct FileMetadata<F: RoomFiles = PlatformFiles> {
     released_by: Mutex<Option<rt::Instant>>,
     /// Whether an open waits for the lock of the directory, in WebAssembly.
     wait: bool,
+    /// Held for reading by each operation through all its attempts, and for writing by `close`,
+    /// which so waits for them, also for one between two attempts.
+    in_flight: tokio::sync::RwLock<()>,
 }
 
 /// What the operations of a [`FileMetadata`] share, under the lock each one holds while it runs
@@ -162,7 +167,10 @@ impl FileMetadata {
 }
 
 impl<F: RoomFiles> FileMetadata<F> {
-    /// The metadata in `dir`, through `files`.
+    /// The metadata in `dir`, through `files`. In WebAssembly the lock of the directory is named
+    /// after `dir` as the layer over the Origin Private File System resolves it, whatever
+    /// `files`: a path that that layer refuses (an absolute one, say) fails the open, before
+    /// anything is touched.
     pub fn with_files(dir: impl Into<PathBuf>, files: F) -> Self {
         let state = State {
             lock: None,
@@ -174,6 +182,7 @@ impl<F: RoomFiles> FileMetadata<F> {
             state: Arc::new(tokio::sync::Mutex::new(state)),
             released_by: Mutex::default(),
             wait: false,
+            in_flight: tokio::sync::RwLock::default(),
         }
     }
 
@@ -217,6 +226,7 @@ impl<F: RoomFiles> FileMetadata<F> {
         T: MaybeSend + 'static,
         Fut: Future<Output = io::Result<T>> + MaybeSend + 'static,
     {
+        let _in_flight = self.in_flight.read().await;
         released(|| *self.released_by(), FileTaken::is, || self.run(&op)).await
     }
 }
@@ -404,7 +414,13 @@ impl<F: RoomFiles> MetadataStore for FileMetadata<F> {
         }
     }
 
+    /// Waits for the operations in progress, also for one that tries a taken file again, which
+    /// holds `close` off through all its attempts (at most until the wait for the handles of a
+    /// Worker that ended is over): none of its attempts runs after `close`, once another client
+    /// may hold the directory. Then closes `client.lock`, releases the lock of the directory and,
+    /// in WebAssembly, waits until the browser released it.
     async fn close(&self) {
+        let _closing = self.in_flight.write().await;
         let mut state = self.state.lock().await;
         *self.released_by() = None;
         if let Some((lock, directory)) = state.lock.take() {

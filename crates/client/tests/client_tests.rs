@@ -53,7 +53,16 @@ async fn the_client_id_is_the_person_and_the_device_id_of_the_directory() {
 async fn a_second_client_over_the_same_directory_fails_until_the_first_shuts_down() {
     let dir = tempdir().unwrap();
     let first = open(dir.path()).await.unwrap();
-    assert!(matches!(open(dir.path()).await, Err(ClientError::InUse(_))));
+    // At once, natively, where nothing waits for the files of the directory.
+    let started = std::time::Instant::now();
+    let second = open(dir.path()).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let held = format!("{} is held by another client", dir.path().display());
+    assert!(
+        matches!(&second, Err(ClientError::InUse(message)) if *message == held),
+        "{:?}",
+        second.err()
+    );
     // And so does the facade, which opens the client.
     let facade = ZemdbClient::open(
         ClientConfig::new("ana"),

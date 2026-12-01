@@ -2,7 +2,7 @@
 //! dedicated Worker of a browser with `wasm-bindgen-test`: what the steps of the browser harness do
 //! not reach. Its name, one for every way of writing a directory and another for each directory;
 //! a lock that another holds, refused at once, or waited for until the other is dropped; and a
-//! request that waits, dropped, which is taken out of the queue.
+//! request that waits, dropped, which leaves the queue and never takes the lock.
 
 use super::browser::name;
 use super::*;
@@ -94,4 +94,38 @@ async fn a_request_that_waits_once_dropped_never_takes_the_lock() {
     let again = lock_soon(&dir).await;
     drop(again);
     lock_soon(&dir).await;
+}
+
+/// How many requests of the lock `name` wait in its queue, as `navigator.locks.query()` says.
+async fn pending(name: &str) -> usize {
+    use js_sys::{Array, Function, Promise, Reflect};
+    use wasm_bindgen::JsCast;
+    let navigator = Reflect::get(&js_sys::global(), &"navigator".into()).unwrap();
+    let locks = Reflect::get(&navigator, &"locks".into()).unwrap();
+    let query: Function = Reflect::get(&locks, &"query".into())
+        .unwrap()
+        .unchecked_into();
+    let snapshot: Promise = query.call0(&locks).unwrap().unchecked_into();
+    let snapshot = wasm_bindgen_futures::JsFuture::from(snapshot)
+        .await
+        .unwrap();
+    let waiting: Array = Reflect::get(&snapshot, &"pending".into())
+        .unwrap()
+        .unchecked_into();
+    let of = |request: &wasm_bindgen::JsValue| {
+        let named = Reflect::get(request, &"name".into()).unwrap();
+        named.as_string().as_deref() == Some(name)
+    };
+    waiting.iter().filter(of).count()
+}
+
+#[wasm_bindgen_test]
+async fn a_request_that_waits_once_dropped_leaves_the_queue() {
+    let dir = dir();
+    let (held, _) = lock(Path::new(&dir), false).await.unwrap();
+    let waiting = rt::timeout(Duration::from_millis(100), lock(Path::new(&dir), true)).await;
+    assert!(waiting.is_err(), "it did not wait");
+    rt::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pending(&name(Path::new(&dir)).unwrap()).await, 0);
+    drop(held);
 }

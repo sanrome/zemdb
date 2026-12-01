@@ -2,12 +2,16 @@
 //! Worker of a browser with `wasm-bindgen-test`: what the steps of the browser harness do not
 //! reach. The lock of the directory, which a store holds from its open to its close or until it is
 //! dropped, which a second open of the same store does not change, and which an open that fails
-//! releases; and the wait for the handles of a Worker that ended, which counts from the lock, and
-//! in which an error that is not of a taken file is not tried again.
+//! has released once it returns; and the wait for the handles of a Worker that ended, which counts
+//! from the lock, in which the device id, a save and a removal wait for a taken file, an error
+//! that is not of a taken file is not tried again, and an operation that tries again ends before
+//! the close.
 
 use super::*;
 use crate::directory_lock::lock;
+use std::cell::Cell;
 use std::pin::pin;
+use std::rc::Rc;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 use zemdb_storage::files::OpfsFiles;
 
@@ -82,7 +86,9 @@ async fn an_open_that_fails_releases_the_lock() {
     let store_dir = format!("{dir}/metadata");
     let failed = FileMetadata::new(&store_dir).open().await.unwrap_err();
     assert!(!StoreTaken::is(&failed), "{failed:?}");
-    assert!(freed(&store_dir).await);
+    // Released once the open returns: a request that does not wait gets it.
+    let (probe, _) = lock(Path::new(&store_dir), false).await.unwrap();
+    probe.release().await;
 }
 
 #[wasm_bindgen_test]
@@ -122,4 +128,88 @@ async fn the_wait_for_the_handles_counts_from_the_lock() {
     assert!(wait > since_the_lock && wait <= RELEASE_WAIT, "{wait:?}");
     store.close().await;
     assert_eq!(store.taken_wait(), Duration::ZERO);
+}
+
+/// The metadata of a room of the tests.
+fn metadata() -> RoomMetadata {
+    let table = zemdb_core::TableSchema::builder("tasks")
+        .primary_key("id", zemdb_core::DataType::Int)
+        .column("title", zemdb_core::DataType::String);
+    RoomMetadata {
+        room_incarnation: 1,
+        schema_id: SchemaId::new("tasks").unwrap(),
+        schema: Schema::builder().table(table).build(),
+    }
+}
+
+/// Holds the file `name` of `dir` with a handle of the layer, and lets it go after `ms`.
+async fn hold_for(dir: &str, name: &str, ms: u64) {
+    let path = Path::new(dir).join(name);
+    let held = OpfsFiles.open_locked(&path).await.unwrap().unwrap();
+    drop(rt::spawn(async move {
+        rt::sleep(Duration::from_millis(ms)).await;
+        drop(held);
+    }));
+}
+
+#[wasm_bindgen_test]
+async fn the_device_id_of_an_open_waits_for_a_taken_file() {
+    let dir = dir();
+    OpfsFiles.create_dir_all(Path::new(&dir)).await.unwrap();
+    // The temporary file of the device id, which a new directory saves.
+    hold_for(&dir, "client.meta.tmp", 300).await;
+    let started = rt::now();
+    let store = FileMetadata::new(&dir);
+    store.open().await.unwrap();
+    let took = rt::now().saturating_duration_since(started);
+    assert!(took >= Duration::from_millis(290), "{took:?}");
+    store.close().await;
+}
+
+#[wasm_bindgen_test]
+async fn a_save_and_a_removal_wait_for_a_taken_temporary_file() {
+    let dir = dir();
+    let store = FileMetadata::new(&dir);
+    store.open().await.unwrap();
+    let room = RoomId::new("held").unwrap();
+    for removal in [false, true] {
+        hold_for(&dir, "room_held.meta.tmp", 300).await;
+        let started = rt::now();
+        match removal {
+            false => store.save_room(&room, &metadata()).await.unwrap(),
+            true => store.remove_room(&room).await.unwrap(),
+        }
+        let took = rt::now().saturating_duration_since(started);
+        assert!(took >= Duration::from_millis(290), "{removal}: {took:?}");
+    }
+    store.close().await;
+}
+
+#[wasm_bindgen_test]
+async fn a_save_that_tries_a_taken_file_again_ends_before_the_close() {
+    for _ in 0..3 {
+        let dir = dir();
+        let store = Rc::new(FileMetadata::new(&dir));
+        store.open().await.unwrap();
+        let tmp = Path::new(&dir).join("room_late.meta.tmp");
+        let held = OpfsFiles.open_locked(&tmp).await.unwrap().unwrap();
+        let ended = Rc::new(Cell::new(false));
+        let (saving, saved) = (Rc::clone(&store), Rc::clone(&ended));
+        let save = rt::spawn(async move {
+            let room = RoomId::new("late").unwrap();
+            let result = saving.save_room(&room, &metadata()).await;
+            saved.set(true);
+            result
+        });
+        rt::sleep(Duration::from_millis(100)).await;
+        drop(held);
+        store.close().await;
+        // The close waited for the save, between two of its attempts, before another client may
+        // take the directory.
+        assert!(
+            ended.get(),
+            "the save had not ended once the close returned"
+        );
+        save.await.unwrap().unwrap();
+    }
 }

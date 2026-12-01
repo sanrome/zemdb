@@ -358,7 +358,7 @@ impl Frames {
         }
     }
 
-    fn fail(&self, kind: ClientMessageKind, failing: bool) {
+    pub(crate) fn fail(&self, kind: ClientMessageKind, failing: bool) {
         let mut wire = self.0.borrow_mut();
         match failing {
             true => wire.failing.insert(kind),
@@ -1027,9 +1027,10 @@ async fn metadata_save(run: &str) -> Result<(), JsError> {
 }
 
 /// After the reload, another store over the same directory: its first read of the room saves it
-/// again before it serves it (a generation more), and its second does not; after a save that
-/// failed (its temporary file taken by a handle of the browser), the read saves again what it
-/// reads first, and the next one does not; and a save that succeeds leaves what it saved.
+/// again before it serves it (a generation more), and its second does not; once the wait of the
+/// store for the files of the Worker that ended is over, a save whose temporary file a handle of
+/// the browser holds fails at once, without trying it again; after it, the read saves again what
+/// it reads first, and the next one does not; and a save that succeeds leaves what it saved.
 #[wasm_bindgen]
 pub async fn client_metadata_after_reload(run: String) -> Result<(), JsError> {
     within(
@@ -1062,6 +1063,11 @@ async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
     read("the second read").await?;
     expect_entries(&dir, &[&again], "the second read, which does not").await?;
 
+    // Within the wait, a taken file is tried again: the steps of the suite `lock` and the unit
+    // tests of the metadata see it.
+    while !metadata_store.taken_wait().is_zero() {
+        sleep(50).await?;
+    }
     let tmp = format!("{META_FILE}.tmp");
     let browser = browser_dir(&dir).await?;
     let file = file_handle(&browser, &tmp, true)
@@ -1070,12 +1076,17 @@ async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
     let taken = open(&file)
         .await
         .map_err(failed("createSyncAccessHandle"))?;
+    let started = now()?;
     let failed_save = metadata_store
         .save_room(&room_id, &metadata("second")?)
         .await;
+    let took = now()? - started;
     taken.close();
     check(failed_save.is_err(), || {
         "a save with its temporary file taken succeeded".to_string()
+    })?;
+    check(took <= LATE_MS, || {
+        format!("the save that failed took {took:.1} ms: it was tried again")
     })?;
     expect_entries(&dir, &[&again, &tmp], "the save that failed").await?;
     read("the read after the save that failed").await?;
@@ -1098,7 +1109,7 @@ async fn metadata_after_reload(run: &str) -> Result<(), JsError> {
     })?;
     expect_entries(&dir, &[&format!("{META_FILE}~3")], "a save that succeeds").await?;
     note(&format!(
-        "the save that failed failed with {:?}",
+        "the save that failed failed after {took:.1} ms with {:?}",
         failed_save.map_err(|err| err.to_string())
     ));
     metadata_store.close().await;
