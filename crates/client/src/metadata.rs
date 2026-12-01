@@ -122,8 +122,9 @@ pub struct FileMetadata<F: RoomFiles = PlatformFiles> {
     released_by: Mutex<Option<rt::Instant>>,
     /// Whether an open waits for the lock of the directory, in WebAssembly.
     wait: bool,
-    /// Held for reading by each operation through all its attempts, and for writing by `close`,
-    /// which so waits for them, also for one between two attempts.
+    /// Held for reading by each operation through all its attempts, and by an open from the lock
+    /// of the directory until the store keeps it, and for writing by `close`, which so waits for
+    /// them, also for one between two attempts.
     in_flight: tokio::sync::RwLock<()>,
 }
 
@@ -368,6 +369,8 @@ async fn device(files: &impl RoomFiles, dir: &Path) -> io::Result<u128> {
 impl<F: RoomFiles> MetadataStore for FileMetadata<F> {
     async fn open(&self) -> io::Result<u128> {
         let (directory, taken_at) = directory_lock::lock(&self.dir, self.wait).await?;
+        // Once it has the lock, a close waits until the store keeps it, or released it.
+        let _opening = self.in_flight.read().await;
         let until = taken_at.and_then(|taken_at| taken_at.checked_add(RELEASE_WAIT));
         // The task holds the lock of the directory until it ends, after its last operation, also
         // if its caller stopped waiting, and gives it back with what the open gave.
@@ -417,8 +420,10 @@ impl<F: RoomFiles> MetadataStore for FileMetadata<F> {
     /// Waits for the operations in progress, also for one that tries a taken file again, which
     /// holds `close` off through all its attempts (at most until the wait for the handles of a
     /// Worker that ended is over): none of its attempts runs after `close`, once another client
-    /// may hold the directory. Then closes `client.lock`, releases the lock of the directory and,
-    /// in WebAssembly, waits until the browser released it.
+    /// may hold the directory. Waits too for an open that has the lock of the directory, until it
+    /// opened the store or released the lock, but not for one that waits for the lock in its
+    /// queue, which opens the store once it gets it. Then closes `client.lock`, releases the lock
+    /// of the directory and, in WebAssembly, waits until the browser released it.
     async fn close(&self) {
         let _closing = self.in_flight.write().await;
         let mut state = self.state.lock().await;

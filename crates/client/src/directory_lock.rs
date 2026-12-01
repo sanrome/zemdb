@@ -87,7 +87,9 @@ mod browser {
         /// the lock once it resolves.
         release: js_sys::Function,
         /// Takes the request out of the queue of the lock while it waits there: `None` for a
-        /// request that does not wait. Aborting a request that got the lock does nothing.
+        /// request that does not wait. Aborting a request that got the lock does nothing: "Once
+        /// the lock has been granted, the signal is ignored", as the specification of the Web
+        /// Locks says of the option `signal`.
         abort: Option<AbortController>,
         /// Comes once the request settled: once the browser released the lock it got, or took
         /// the request out of the queue.

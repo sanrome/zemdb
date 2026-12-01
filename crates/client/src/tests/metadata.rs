@@ -4,8 +4,8 @@
 //! dropped, which a second open of the same store does not change, and which an open that fails
 //! has released once it returns; and the wait for the handles of a Worker that ended, which counts
 //! from the lock, in which the device id, a save and a removal wait for a taken file, an error
-//! that is not of a taken file is not tried again, and an operation that tries again ends before
-//! the close.
+//! that is not of a taken file is not tried again, and the close waits for the operations that try
+//! again, and for an open that waits for `client.lock`.
 
 use super::*;
 use crate::directory_lock::lock;
@@ -185,31 +185,60 @@ async fn a_save_and_a_removal_wait_for_a_taken_temporary_file() {
     store.close().await;
 }
 
+/// Three saves of three rooms that try their taken temporary files again, each let go at another
+/// moment, and a close that comes while they all try again, with the files still taken: the close
+/// returns once all of them ended, none of them failing, and does not hang; and the lock is free.
 #[wasm_bindgen_test]
-async fn a_save_that_tries_a_taken_file_again_ends_before_the_close() {
-    for _ in 0..3 {
-        let dir = dir();
-        let store = Rc::new(FileMetadata::new(&dir));
-        store.open().await.unwrap();
-        let tmp = Path::new(&dir).join("room_late.meta.tmp");
-        let held = OpfsFiles.open_locked(&tmp).await.unwrap().unwrap();
-        let ended = Rc::new(Cell::new(false));
-        let (saving, saved) = (Rc::clone(&store), Rc::clone(&ended));
-        let save = rt::spawn(async move {
-            let room = RoomId::new("late").unwrap();
-            let result = saving.save_room(&room, &metadata()).await;
-            saved.set(true);
-            result
+async fn a_close_waits_for_several_operations_that_try_again_and_does_not_hang() {
+    let dir = dir();
+    let store = Rc::new(FileMetadata::new(&dir));
+    store.open().await.unwrap();
+    let mut saves = Vec::new();
+    for (name, ms) in [("a", 200), ("b", 300), ("c", 400)] {
+        hold_for(&dir, &format!("room_{name}.meta.tmp"), ms).await;
+        let (saving, ended) = (Rc::clone(&store), Rc::new(Cell::new(false)));
+        let flag = Rc::clone(&ended);
+        let task = rt::spawn(async move {
+            let room = RoomId::new(name).unwrap();
+            let saved = saving.save_room(&room, &metadata()).await;
+            flag.set(true);
+            saved
         });
-        rt::sleep(Duration::from_millis(100)).await;
-        drop(held);
-        store.close().await;
-        // The close waited for the save, between two of its attempts, before another client may
-        // take the directory.
-        assert!(
-            ended.get(),
-            "the save had not ended once the close returned"
-        );
-        save.await.unwrap().unwrap();
+        saves.push((ended, task));
     }
+    rt::sleep(Duration::from_millis(50)).await;
+    let started = rt::now();
+    let closed = rt::timeout(Duration::from_secs(3), store.close()).await;
+    let took = rt::now().saturating_duration_since(started);
+    assert!(closed.is_ok(), "the close hung");
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    for (ended, task) in saves {
+        assert!(ended.get(), "a save had not ended once the close returned");
+        task.await.unwrap().unwrap();
+    }
+    // A request that does not wait gets the lock once the close returned.
+    let (probe, _) = lock(Path::new(&dir), false).await.unwrap();
+    probe.release().await;
+}
+
+/// A close that comes while an open, with the lock of the directory, waits for `client.lock`,
+/// held for a moment: the close waits for the open, and leaves the store closed and the lock
+/// free.
+#[wasm_bindgen_test]
+async fn a_close_during_an_open_waits_for_it_and_leaves_the_store_closed() {
+    let dir = dir();
+    OpfsFiles.create_dir_all(Path::new(&dir)).await.unwrap();
+    hold_for(&dir, "client.lock", 300).await;
+    let store = Rc::new(FileMetadata::new(&dir));
+    let opening = Rc::clone(&store);
+    let open = rt::spawn(async move { opening.open().await });
+    rt::sleep(Duration::from_millis(100)).await;
+    let started = rt::now();
+    store.close().await;
+    let took = rt::now().saturating_duration_since(started);
+    assert!(took >= Duration::from_millis(150), "{took:?}");
+    open.await.unwrap().unwrap();
+    assert_eq!(store.taken_wait(), Duration::ZERO);
+    let (probe, _) = lock(Path::new(&dir), false).await.unwrap();
+    probe.release().await;
 }

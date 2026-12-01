@@ -798,7 +798,9 @@ async fn shutdown(run: &str) -> Result<(), JsError> {
 
 /// In the second page: the opening that waited opened once the first page shut down, at once,
 /// with the lock after the last operation of a file of the shutdown, and found no file taken,
-/// since the shutdown closed them before it released the lock.
+/// since the shutdown closed them before it released the lock. Its own shutdown, of a store that
+/// waited in the queue of the lock, leaves the lock free once it returns: a request that does not
+/// wait gets it.
 #[wasm_bindgen]
 pub async fn lock_wait_end(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "lock_wait_end", wait_end(&run)).await
@@ -837,7 +839,11 @@ async fn wait_end(run: &str) -> Result<(), JsError> {
         granted - ended,
         at - ended
     ));
-    zemdb.shutdown().await.map_err(client("shutdown"))
+    zemdb.shutdown().await.map_err(client("shutdown"))?;
+    let free = lock_is_free(&lock_name(&scenario(run, "held"))).await?;
+    check(free, || {
+        "the shutdown of a store that waited for the lock returned with the lock held".to_string()
+    })
 }
 
 /// In the first page: [`MANY`] rooms open in `many`, with their store, until its Worker is
