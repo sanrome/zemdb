@@ -7,7 +7,7 @@ use zemdb_core::{
 };
 use zemdb_storage::{KeyRange, ScanDirection, ScanOptions, StorageEngine, StorageError};
 
-use super::crypto::{decrypt, no_engine, Cell, Draft};
+use super::crypto::{at_once, decrypt, no_engine, Cell, Draft};
 use super::watch::Watch;
 use super::write::{bounded, checked, fitting, prechecked, Writer};
 use super::{ChangeStream, Direction, Key, RoomHandle, Row, Scan};
@@ -397,6 +397,11 @@ impl Read {
 
     /// The rows that the read fetched from the storage room `room_id`, by the names of their
     /// columns, with the value of each encrypted column decrypted with `crypto` for its cell.
+    ///
+    /// The values of a row are decrypted at once ([`at_once`]), and the rows one after another: an
+    /// engine that takes the key of the room as a decryption starts decrypts each row with one key
+    /// (unless the key changes on another thread between two of its decryptions), and no more
+    /// decryptions are in flight than the encrypted columns of a row.
     async fn rows(
         &self,
         fetched: Vec<(PrimaryKey, CompactRow)>,
@@ -406,6 +411,8 @@ impl Read {
         let mut rows = Vec::with_capacity(fetched.len());
         for (pk, row) in fetched {
             let mut values = row.into_values();
+            let mut places = Vec::with_capacity(self.sealed.len());
+            let mut decryptions = Vec::with_capacity(self.sealed.len());
             for (place, index, column) in &self.sealed {
                 // A short row lacks the column, which reads `NULL`.
                 let Some(value) = values.get_mut(*place) else {
@@ -419,7 +426,13 @@ impl Read {
                     column_idx: *index,
                 };
                 let stored = std::mem::replace(value, Value::Null);
-                *value = decrypt(crypto, cell, stored, &self.table, column).await?;
+                places.push(*place);
+                decryptions.push(decrypt(crypto, cell, stored, &self.table, column));
+            }
+            for (place, plaintext) in places.into_iter().zip(at_once(decryptions).await?) {
+                if let Some(value) = values.get_mut(place) {
+                    *value = plaintext;
+                }
             }
             rows.push(named(&self.columns, CompactRow::new(values)));
         }

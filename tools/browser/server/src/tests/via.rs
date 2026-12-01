@@ -1,12 +1,34 @@
 use super::*;
 
 fn via(faults: serde_json::Value) -> Via {
-    let config: Config = serde_json::from_value(serde_json::json!({ "id": "v", "faults": faults }))
-        .expect("a configuration of a via");
+    marked(faults, serde_json::json!([]))
+}
+
+fn marked(faults: serde_json::Value, marks: serde_json::Value) -> Via {
+    let config = serde_json::json!({ "id": "v", "faults": faults, "marks": marks });
+    let config: Config = serde_json::from_value(config).expect("a configuration of a via");
     Via {
         faults: Mutex::new(config.faults),
+        marks: config.marks,
+        uploads: Mutex::default(),
         seen: Mutex::default(),
     }
+}
+
+/// The frame of the chunk `index` of `total` of the snapshot `hash`, with `data`.
+fn chunk(hash: u8, index: u32, total: u32, data: &[u8]) -> Vec<u8> {
+    encode_message(&ClientMessage::UploadSnapshotChunk {
+        correlation_id: zemdb_core::CorrelationId::new(1),
+        room_id: RoomId::new("room-a").expect("a room id"),
+        snapshot_head_seq: zemdb_core::SequenceNumber::new(9),
+        chunk_index: index,
+        total_chunks: total,
+        total_bytes: 0,
+        snapshot_hash: [hash; 32],
+        data: Bytes::copy_from_slice(data),
+        room_incarnation: 1,
+    })
+    .expect("the frame of a chunk")
 }
 
 fn name(fault: Option<Fault>) -> String {
@@ -90,4 +112,56 @@ fn the_ends_of_an_event_of_a_block_are_its_blank_lines() {
         ends(b":\n\nevent: ops\ndata: x\n\nevent: ops\ndata: y\n\n"),
         3
     );
+}
+
+#[test]
+fn a_body_records_the_marks_of_its_via_that_it_holds() {
+    let via = marked(serde_json::json!([]), serde_json::json!(["ONE", "TWO", ""]));
+    assert_eq!(via.marks_in(b"..ONE.."), ["ONE"]);
+    assert_eq!(via.marks_in(b"TWO and ONE"), ["ONE", "TWO"]);
+    assert!(via.marks_in(b"neither O-N-E nor TW0").is_empty());
+    assert!(via.marks_in(b"").is_empty());
+    assert!(
+        serde_json::from_value::<Config>(serde_json::json!({ "id": "v", "marks": "ONE" })).is_err()
+    );
+}
+
+#[test]
+fn a_snapshot_uploaded_in_chunks_is_decoded_once_they_are_all_there() {
+    let via = marked(
+        serde_json::json!([]),
+        serde_json::json!(["SEALED", "CLEAR"]),
+    );
+    // Letters of a small alphabet, in an order of their own, with the mark among them: Zstd codes
+    // the literals of the block with Huffman, so the mark is not in the bytes of the snapshot as
+    // it comes, only once it is decoded.
+    let mut state: u32 = 0x2026_1201;
+    let mut letter = || {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        b'a' + u8::try_from((state >> 16) % 16).expect("a letter")
+    };
+    let letters: Vec<u8> = (0..4096).map(|_| letter()).collect();
+    let payload = [&letters[..2048], b"CLEAR", &letters[2048..]].concat();
+    let snapshot = zemdb_storage::snapshot::encode_snapshot_envelope(&payload, true, 3)
+        .expect("a snapshot compressed with zstd");
+    assert!(
+        !holds(&snapshot, b"CLEAR"),
+        "the compressed snapshot shows the mark"
+    );
+    assert!(holds(&payload, b"CLEAR"));
+    let thirds: Vec<&[u8]> = snapshot.chunks(snapshot.len().div_ceil(3)).collect();
+    assert_eq!(thirds.len(), 3);
+    // In any order, and next to the chunks of another snapshot.
+    assert_eq!(via.uploaded(&chunk(1, 2, 3, thirds[2])), None);
+    assert_eq!(via.uploaded(&chunk(2, 0, 2, b"other")), None);
+    assert_eq!(via.uploaded(&chunk(1, 0, 3, thirds[0])), None);
+    let complete = via.uploaded(&chunk(1, 1, 3, thirds[1]));
+    assert_eq!(complete, Some(Ok(vec!["CLEAR".to_string()])));
+    // Once complete, the snapshot is forgotten: its chunks again make another.
+    assert_eq!(via.uploaded(&chunk(1, 0, 3, thirds[0])), None);
+    // One that does not decode says why.
+    let broken = via.uploaded(&chunk(2, 1, 2, b"snapshot"));
+    assert!(matches!(broken, Some(Err(_))), "{broken:?}");
+    // A body that is not the frame of a chunk counts for no snapshot.
+    assert_eq!(via.uploaded(b"not a frame"), None);
 }

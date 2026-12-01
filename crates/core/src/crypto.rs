@@ -25,6 +25,11 @@ impl<T> CryptoConcurrencyBounds for T {}
 
 /// Encrypts and decrypts the values of `encrypted` columns. `aad` is authenticated together
 /// with the ciphertext but not encrypted.
+///
+/// The facade of the client starts the encryptions of a write, and the decryptions of a row, one
+/// after another within one poll: an engine that takes its key as an operation starts, before it
+/// first waits, uses one key for the whole write or row, unless the key changes on another thread
+/// between two of those operations.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait CryptoEngine: CryptoConcurrencyBounds {

@@ -161,6 +161,21 @@ export const suites = {
     { reload: true },
     { run: 'lock_after_reload' },
   ],
+  // The `CryptoEngine` of the client in the browser, over WebCrypto, with keys of the Worker that
+  // are not extractable, under the facade over the engine and the metadata of the OPFS and the
+  // real router: each type of value, `NULL` too, written and read back, also by another client
+  // and through a `watch`; ciphertexts of another cell, room, key or version; a nonce of its own
+  // for each encryption; a room without a key, and the keys that are refused; the snapshot that
+  // the client uploads; and a ciphertext made outside the engine. The vias of its steps see that
+  // no request, nor an uploaded snapshot, carries a plaintext.
+  crypto: [
+    { run: 'crypto_round_trip' },
+    { run: 'crypto_foreign' },
+    { run: 'crypto_nonce' },
+    { run: 'crypto_no_key' },
+    { run: 'crypto_upload' },
+    { run: 'crypto_fixed' },
+  ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
   // that its steps have the time of a page of their own; `quota` in Chromium, in another context
@@ -183,5 +198,5 @@ export const suites = {
 
 // The suites of a page whose URL names none.
 export const defaults = [
-  'reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch', 'lock',
+  'reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch', 'lock', 'crypto',
 ];

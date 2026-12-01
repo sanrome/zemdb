@@ -11,15 +11,16 @@ use common::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 use tempfile::tempdir;
 use zemdb_client::{
     Client, ClientConfig, ClientError, FileMetadata, Key, MemoryMetadata, Rejection, RoomHandle,
-    Row, Scan, Violation, ZemdbClient,
+    Row, Scan, TableHandle, Violation, ZemdbClient,
 };
 use zemdb_core::{
-    encode_message, ClientMessage, ClientMessageKind, ColumnDef, CryptoEngine, DataType, ErrorCode,
-    Operation, OperationKind, OwnerIdentity, PrimaryKey, RoomId, RowBuilder, Schema, SchemaId,
-    TableSchema, Value,
+    encode_message, ClientMessage, ClientMessageKind, ColumnDef, CryptoEngine, CryptoError,
+    DataType, ErrorCode, Operation, OperationKind, OwnerIdentity, PrimaryKey, RoomId, RowBuilder,
+    Schema, SchemaId, TableSchema, Value,
 };
 use zemdb_storage::snapshot::decode_snapshot_envelope;
 use zemdb_storage::{MemoryStorageEngine, ScanOptions, StorageEngine};
@@ -1136,4 +1137,177 @@ async fn bytes_that_another_client_writes_without_the_facade_do_not_decrypt() {
         "{message}"
     );
     assert!(!message.contains("not a ciphertext"), "{message}");
+}
+
+/// A `CryptoEngine` with one key for every room, a byte, which it takes as each encryption and
+/// decryption starts, before it first waits, as the engine of the browser does: a ciphertext is
+/// `key || len(aad) || aad || plaintext ^ key`, and decrypts only with its key and its additional
+/// data. Once `rotate_at` operations started, the application changes the key while that one is in
+/// flight.
+#[derive(Default)]
+struct Keyed {
+    key: Mutex<u8>,
+    started: Mutex<usize>,
+    rotate_at: Mutex<Option<usize>>,
+}
+
+impl Keyed {
+    fn with(key: u8) -> Arc<Self> {
+        let keyed = Self::default();
+        *keyed.key.lock().unwrap() = key;
+        Arc::new(keyed)
+    }
+
+    fn key(&self) -> u8 {
+        *self.key.lock().unwrap()
+    }
+
+    fn set(&self, key: u8) {
+        *self.key.lock().unwrap() = key;
+    }
+
+    /// Changes the key to the next one while the operation that starts after the ones so far is
+    /// in flight.
+    fn rotate_at_the_next(&self) {
+        *self.rotate_at.lock().unwrap() = Some(*self.started.lock().unwrap() + 1);
+    }
+
+    /// Takes the key, waits once, and changes the key if this is the operation `rotate_at`.
+    async fn start(&self) -> u8 {
+        let key = self.key();
+        let started = {
+            let mut started = self.started.lock().unwrap();
+            *started += 1;
+            *started
+        };
+        tokio::task::yield_now().await;
+        if Some(started) == *self.rotate_at.lock().unwrap() {
+            self.set(key + 1);
+        }
+        key
+    }
+}
+
+#[async_trait::async_trait]
+impl CryptoEngine for Keyed {
+    async fn encrypt(
+        &self,
+        _: &RoomId,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let key = self.start().await;
+        let mut sealed = vec![key, u8::try_from(aad.len()).unwrap()];
+        sealed.extend_from_slice(aad);
+        sealed.extend(plaintext.iter().map(|byte| byte ^ key));
+        Ok(sealed)
+    }
+
+    async fn decrypt(&self, _: &RoomId, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let key = self.start().await;
+        let refused = || CryptoError::Decryption("another key or another cell".into());
+        let (&with, rest) = sealed.split_first().ok_or_else(refused)?;
+        let (&len, rest) = rest.split_first().ok_or_else(refused)?;
+        let (data, masked) = rest.split_at_checked(len.into()).ok_or_else(refused)?;
+        if with != key || data != aad {
+            return Err(refused());
+        }
+        Ok(masked.iter().map(|byte| byte ^ key).collect())
+    }
+}
+
+/// A table with two nullable encrypted string columns, `a` and `b`.
+fn pair_schema() -> Schema {
+    let pairs = TableSchema::builder("pairs")
+        .primary_key("id", DataType::Int)
+        .nullable_column("a", DataType::String)
+        .encrypted_column("a", DataType::String)
+        .nullable_column("b", DataType::String)
+        .encrypted_column("b", DataType::String);
+    Schema::builder().table(pairs).build()
+}
+
+/// The facade of `ana` over a new room of [`pair_schema`], with `crypto`, and the table `pairs`.
+async fn pairs(dir: &Path, crypto: &Arc<Keyed>) -> (TestServer, ZemdbClient, TableHandle) {
+    let server = TestServer::new();
+    let room_id = server
+        .create_room_with("room-a", "pairs", pair_schema())
+        .await;
+    let crypto = Arc::clone(crypto) as Arc<dyn CryptoEngine>;
+    let metadata = FileMetadata::new(dir);
+    let (transport, tokens) = (server.transport(), TestTokens::new());
+    let client = ZemdbClient::open(
+        manual("ana"),
+        engine(dir),
+        metadata,
+        transport,
+        tokens,
+        Some(crypto),
+    );
+    let client = client.await.unwrap();
+    let table = open(&client, &room_id).await.table("pairs").unwrap();
+    (server, client, table)
+}
+
+fn pair(id: i64, a: &str, b: &str) -> Row {
+    Row::new().with("id", id).with("a", a).with("b", b)
+}
+
+fn pair_key(id: i64) -> Key {
+    Key::new().with("id", id)
+}
+
+#[tokio::test]
+async fn a_key_changed_in_the_middle_of_a_write_leaves_the_row_under_one_key() {
+    let dir = tempdir().unwrap();
+    let crypto = Keyed::with(7);
+    let (_server, client, pairs) = pairs(dir.path(), &crypto).await;
+    // A row written whole before the change.
+    pairs.insert(&pair(1, "a1", "b1")).await.unwrap();
+    // The key changes from 7 to 8 while the first value of the next write is in flight: every
+    // value of the write took the key as its encryption started, at once, so all of them have 7.
+    crypto.rotate_at_the_next();
+    pairs.insert(&pair(2, "a2", "b2")).await.unwrap();
+    assert_eq!(crypto.key(), 8);
+    let changes = Row::new().with("a", "a3").with("b", "b3");
+    crypto.rotate_at_the_next();
+    pairs.update(&pair_key(1), &changes).await.unwrap();
+    assert_eq!(crypto.key(), 9);
+    crypto.set(7);
+    assert_eq!(pairs.get(&pair_key(2)).await, Ok(Some(pair(2, "a2", "b2"))));
+    let rows = pairs.scan(&Scan::new().columns(["id"])).await;
+    let rows = rows.unwrap().into_iter().map(|row| row.get("id").cloned());
+    assert_eq!(
+        rows.collect::<Vec<_>>(),
+        [Some(Value::from(1)), Some(Value::from(2))]
+    );
+    // The update, whole under 8: with 7 the row does not decrypt, with 8 it reads.
+    is_decryption(pairs.get(&pair_key(1)).await);
+    crypto.set(8);
+    assert_eq!(pairs.get(&pair_key(1)).await, Ok(Some(pair(1, "a3", "b3"))));
+    is_decryption(pairs.get(&pair_key(2)).await);
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_key_changed_in_the_middle_of_a_read_reads_each_row_under_one_key() {
+    let dir = tempdir().unwrap();
+    let crypto = Keyed::with(7);
+    let (_server, client, pairs) = pairs(dir.path(), &crypto).await;
+    pairs.insert(&pair(1, "a1", "b1")).await.unwrap();
+    pairs.insert(&pair(2, "a2", "b2")).await.unwrap();
+    // The key changes from 7 to 8 while the first value of the row is in flight: both values
+    // took 7 as they started, so the row reads.
+    crypto.rotate_at_the_next();
+    assert_eq!(pairs.get(&pair_key(1)).await, Ok(Some(pair(1, "a1", "b1"))));
+    assert_eq!(crypto.key(), 8);
+    // A scan whose first row takes 7 and whose second takes 8 does not decrypt the second, and
+    // reads both once it is read again with the key of the rows.
+    crypto.set(7);
+    crypto.rotate_at_the_next();
+    is_decryption(pairs.scan(&Scan::new()).await);
+    crypto.set(7);
+    let rows = pairs.scan(&Scan::new()).await.unwrap();
+    assert_eq!(rows, [pair(1, "a1", "b1"), pair(2, "a2", "b2")]);
+    client.shutdown().await.unwrap();
 }

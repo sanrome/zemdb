@@ -77,7 +77,7 @@ thread_local! {
     static HELD: RefCell<Option<(ZemdbClient, RoomHandle)>> = const { RefCell::new(None) };
 }
 
-fn fail(what: impl AsRef<str>) -> JsError {
+pub(crate) fn fail(what: impl AsRef<str>) -> JsError {
     JsError::new(what.as_ref())
 }
 
@@ -105,13 +105,13 @@ async fn via(id: &str, faults: Json) -> Result<String, JsError> {
 }
 
 /// What the via `id` saw.
-async fn seen(id: &str) -> Result<Json, JsError> {
+pub(crate) async fn seen(id: &str) -> Result<Json, JsError> {
     let saw = harness("/harness/fault/check", json!({ "id": id }), 200).await?;
     serde_json::from_str(&saw).map_err(|err| fail(err.to_string()))
 }
 
 /// The requests of `endpoint` that a via saw, in the order they came.
-fn of<'a>(saw: &'a Json, endpoint: &str) -> Vec<&'a Json> {
+pub(crate) fn of<'a>(saw: &'a Json, endpoint: &str) -> Vec<&'a Json> {
     let requests = saw["requests"].as_array().into_iter().flatten();
     requests
         .filter(|request| request["endpoint"] == endpoint)
@@ -137,7 +137,11 @@ fn authorization(request: &Json) -> Option<&str> {
 }
 
 /// A transport to `url` with an idle timeout of `idle_ms` and at most `max_streams` streams.
-fn transport(url: &str, idle_ms: f64, max_streams: u32) -> Result<FetchTransport, JsError> {
+pub(crate) fn transport(
+    url: &str,
+    idle_ms: f64,
+    max_streams: u32,
+) -> Result<FetchTransport, JsError> {
     let mut config = FetchTransportConfig::new(url);
     config.idle_timeout = Duration::from_secs_f64(idle_ms / 1000.0);
     config.max_streams = max_streams;
@@ -146,7 +150,7 @@ fn transport(url: &str, idle_ms: f64, max_streams: u32) -> Result<FetchTransport
 
 /// The tokens of the test server, each one new, as a backend issues them: how many it gave.
 #[derive(Debug, Clone, Default)]
-struct Tokens(Rc<Cell<u32>>);
+pub(crate) struct Tokens(Rc<Cell<u32>>);
 
 impl Tokens {
     fn given(&self) -> u32 {
@@ -173,7 +177,7 @@ impl TokenProvider for Tokens {
 
 /// The configuration of the clients of the suite in `freshness`, with short intervals and
 /// retries: a heartbeat every 300 ms, and the retries of the worker from 50 to 300 ms.
-fn config(freshness: Freshness) -> ClientConfig {
+pub(crate) fn config(freshness: Freshness) -> ClientConfig {
     let mut config = ClientConfig::new("harness");
     config.freshness = freshness;
     config.heartbeat_interval = Duration::from_millis(300);
@@ -243,7 +247,7 @@ fn name(key: i64) -> String {
 }
 
 /// Waits until `done` is true, every 20 ms, for at most [`WAIT_MS`].
-async fn until<F>(what: &str, mut done: impl FnMut() -> F) -> Result<(), JsError>
+pub(crate) async fn until<F>(what: &str, mut done: impl FnMut() -> F) -> Result<(), JsError>
 where
     F: Future<Output = Result<bool, JsError>>,
 {

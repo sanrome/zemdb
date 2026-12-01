@@ -9,6 +9,7 @@
 #![cfg(target_arch = "wasm32")]
 
 mod client;
+mod crypto;
 mod engine;
 mod fetch;
 mod files;
