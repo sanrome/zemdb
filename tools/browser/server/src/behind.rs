@@ -143,9 +143,11 @@ impl<'a> Native<'a> {
         CorrelationId::new(self.correlation)
     }
 
-    /// Commits the rows `from..=to` of the snapshots, each at its own sequence.
-    async fn commit(&mut self, from: u64, to: u64) -> Result<(), Box<dyn Error>> {
+    /// Commits the rows `from..=to` of the snapshots, each at its own sequence: the row `key` at
+    /// `head + key`, in a room whose head is `head` before the row `from`.
+    async fn commit(&mut self, from: u64, to: u64, head: u64) -> Result<(), Box<dyn Error>> {
         for key in from..=to {
+            let seq = head + key;
             let correlation_id = self.correlation_id();
             // Unique in the room, which is new.
             let mut mutation_id = [0; 16];
@@ -156,12 +158,12 @@ impl<'a> Native<'a> {
                     room_id: self.room_id.clone(),
                     client_id: self.client_id.clone(),
                     mutation_id: MutationId::new(mutation_id),
-                    last_ack_seq: SequenceNumber::new(key - 1),
+                    last_ack_seq: SequenceNumber::new(seq - 1),
                     op: snapshot_op(key),
                 })
                 .await?;
             match reply {
-                ServerMessage::CommitAck { assigned_seq, .. } if assigned_seq.get() == key => {}
+                ServerMessage::CommitAck { assigned_seq, .. } if assigned_seq.get() == seq => {}
                 reply => return Err(format!("the commit of {key} got {reply:?}").into()),
             }
         }
@@ -182,10 +184,11 @@ fn endpoint(message: &ClientMessage) -> String {
 }
 
 /// `POST /harness/needs`: for `{"room_id", "rows": n}`, a room in which the server asks a client
-/// of the page to upload a snapshot. On a new room of the schema of the snapshots whose lifecycle
-/// seals a segment every few operations, in which the clients of the page registered at its start
-/// and stay `Connected`, the client of the server itself (`harness#native`) registers, commits the
-/// rows `1..=n`, acknowledges the head and deregisters; once those clients acknowledged the head
+/// of the page to upload a snapshot. On a room whose schema has the table of the snapshots as its
+/// table 0 and whose lifecycle seals a segment every few operations, in which the clients of the
+/// page registered and stay `Connected`, with its head at `"head"` (0 by default: a new room), the
+/// client of the server itself (`harness#native`) registers, commits the rows `1..=n` after that
+/// head, acknowledges the head and deregisters; once those clients acknowledged the head
 /// too, which prunes the sealed segments below it, and the tail of the log passed its start,
 /// another (`harness#needy`) registers without a cursor and stays: behind the log, with no snapshot
 /// in the relay, it needs one, and the server designates a `Connected` client to upload it. It
@@ -198,18 +201,23 @@ pub(crate) async fn needs(harness: &Harness, body: &[u8]) -> Response<Body> {
     struct Needs {
         room_id: String,
         rows: u64,
+        #[serde(default)]
+        head: u64,
     }
     let request = match serde_json::from_slice::<Needs>(body) {
-        Ok(request) if request.rows > 0 && request.rows <= MAX_ROWS => request,
+        Ok(request) if request.rows > 0 && request.rows <= MAX_ROWS && request.head <= MAX_ROWS => {
+            request
+        }
         Ok(_) => return text(StatusCode::BAD_REQUEST, "rows out of range".into()),
         Err(err) => return text(StatusCode::BAD_REQUEST, err.to_string()),
     };
     let needed = async {
         let room_id = RoomId::new(request.room_id)?;
         let mut native = Native::new(harness, &room_id, "harness#native")?;
-        native.register(0).await?;
-        native.commit(1, request.rows).await?;
-        native.ack(request.rows).await?;
+        let (head, rows) = (request.head, request.rows);
+        native.register(head).await?;
+        native.commit(1, rows, head).await?;
+        native.ack(head + rows).await?;
         native.deregister().await?;
         let tail = pruned(harness, &room_id).await?;
         let mut needy = Native::new(harness, &room_id, "harness#needy")?;
@@ -273,13 +281,13 @@ async fn made(harness: &Harness, request: Behind) -> Result<String, Box<dyn Erro
     let mut native = Native::new(harness, &room_id, "harness#native")?;
     native.register(0).await?;
     let (rows, more) = (request.rows, request.more);
-    native.commit(1, rows).await?;
+    native.commit(1, rows, 0).await?;
     native.ack(rows).await?;
     let tail = pruned(harness, &room_id).await?;
     if request.stage {
         stage(harness, &room_id, rows).await?;
     }
-    native.commit(rows + 1, rows + more).await?;
+    native.commit(rows + 1, rows + more, 0).await?;
     native.deregister().await?;
     Ok(format!(
         r#"{{"head": {}, "tail": {tail}, "snapshot": {rows}}}"#,

@@ -9,8 +9,9 @@
 //!
 //! In WebAssembly the client builds with the feature `wasm`, on the event loop of the browser and
 //! the file layer over its Origin Private File System, with the transport over `fetch`
-//! (`FetchTransport`); without it, the crate is empty there. The transport over HTTP (`native`)
-//! is only outside WebAssembly.
+//! (`FetchTransport`) and the `CryptoEngine` over WebCrypto, with a key of the application for
+//! each room (`WebCryptoEngine`); without it, the crate is empty there. The transport over HTTP
+//! (`native`) is only outside WebAssembly.
 #![cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
 #![forbid(unsafe_code)]
 // What does not run in WebAssembly is called only from the runtime of the client (`rt`): the lint
@@ -38,6 +39,8 @@ mod rt;
 mod token;
 mod transport;
 mod watch;
+#[cfg(target_arch = "wasm32")]
+mod webcrypto;
 mod worker;
 
 pub use api::{ChangeStream, Direction, Key, RoomHandle, Row, Scan, TableHandle, ZemdbClient};
@@ -52,4 +55,6 @@ pub use metadata::{FileMetadata, MemoryMetadata, MetadataStore, RoomMetadata, St
 pub use rt::ClientConcurrencyBounds;
 pub use token::{TokenError, TokenProvider};
 pub use transport::{endpoint, EventBlocks, EventStream, TransportClient, TransportError};
+#[cfg(target_arch = "wasm32")]
+pub use webcrypto::WebCryptoEngine;
 pub use worker::WorkerStatus;

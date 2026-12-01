@@ -15,6 +15,12 @@
 //! flight until its response is ready, and an event stream until its body ends or its connection
 //! closes. A request whose connection closes before its response is ready counts as gone.
 //!
+//! A via may be given marks (`marks`): each request records which of them its body holds, and the
+//! chunks of a snapshot that a client uploads (`snapshot/upload-chunk`) are put together by the
+//! hash of their snapshot, and the request of the chunk that completes it records which marks the
+//! snapshot holds once decoded (its envelope opened and its body decompressed), or why it does not
+//! decode. So a step sees whether a plaintext goes out, also in a snapshot compressed with Zstd.
+//!
 //! A fault applies to the requests of its endpoint (and of its room, if it names one), the first
 //! `times` of them if it says how many:
 //! - `delay`: the response of the router, `ms` milliseconds after the request came;
@@ -56,8 +62,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use zemdb_core::{encode_message, ErrorCode, RoomId, ServerMessage, MAX_FRAME_SIZE};
+use zemdb_core::{
+    decode_message, encode_message, ClientMessage, ErrorCode, RoomId, ServerMessage, MAX_FRAME_SIZE,
+};
 use zemdb_server::ShutdownSignal;
+use zemdb_storage::snapshot::decode_snapshot_envelope;
 
 /// The pieces of the body of a `long` response.
 const LONG_PIECE: usize = 64 << 10;
@@ -72,9 +81,13 @@ pub(crate) struct Vias {
     shutdown: ShutdownSignal,
 }
 
-/// The faults of a via, and what it saw.
+/// The faults of a via, its marks, and what it saw.
 struct Via {
     faults: Mutex<Vec<Rule>>,
+    marks: Vec<String>,
+    /// The chunks of each snapshot being uploaded, by the hash of the snapshot, until they are
+    /// all there.
+    uploads: Mutex<HashMap<[u8; 32], BTreeMap<u32, Bytes>>>,
     seen: Mutex<Seen>,
 }
 
@@ -84,6 +97,8 @@ struct Config {
     id: String,
     #[serde(default)]
     faults: Vec<Rule>,
+    #[serde(default)]
+    marks: Vec<String>,
 }
 
 /// A fault, and the requests it applies to.
@@ -168,6 +183,11 @@ struct Record {
     /// Of a response reshaped by a fault: the ends of an event (blank lines) of each block it
     /// wrote.
     blocks: Vec<usize>,
+    /// The marks of the via that its body holds.
+    marks: Vec<String>,
+    /// Of the chunk that completes the upload of a snapshot: the marks of the via that the
+    /// snapshot holds, decoded, or why it does not decode.
+    snapshot: Option<Result<Vec<String>, String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -195,6 +215,8 @@ impl Vias {
         };
         let via = Via {
             faults: Mutex::new(config.faults),
+            marks: config.marks,
+            uploads: Mutex::default(),
             seen: Mutex::default(),
         };
         lock(&self.vias).insert(config.id, Arc::new(via));
@@ -266,6 +288,8 @@ impl Vias {
             written: None,
             closed: None,
             blocks: Vec::new(),
+            marks: Vec::new(),
+            snapshot: None,
         };
         let body = axum::body::to_bytes(body, MAX_FRAME_SIZE + MAX_HARNESS_BODY).await;
         let Ok(body) = body else {
@@ -275,11 +299,17 @@ impl Vias {
             ));
         };
         let fault = via.fault(&endpoint, room.as_deref());
+        let snapshot = match endpoint.as_str() {
+            "snapshot/upload-chunk" => via.uploaded(&body),
+            _ => None,
+        };
         let index = {
             let mut recorded = lock(&via.seen);
             recorded.requests.push(Record {
                 body: body.len(),
                 fault: fault.as_ref().map(|fault| format!("{fault:?}")),
+                marks: via.marks_in(&body),
+                snapshot,
                 ..seen
             });
             recorded.requests.len() - 1
@@ -482,6 +512,43 @@ impl Vias {
 }
 
 impl Via {
+    /// The marks of the via that `bytes` holds.
+    fn marks_in(&self, bytes: &[u8]) -> Vec<String> {
+        let marks = self.marks.iter();
+        marks
+            .filter(|mark| holds(bytes, mark.as_bytes()))
+            .cloned()
+            .collect()
+    }
+
+    /// Takes `body`, the frame of a chunk of an upload, and, if it completes its snapshot, the
+    /// marks of the via that the snapshot holds once decoded, or why it does not decode. A body
+    /// that is not the frame of a chunk counts for no snapshot.
+    fn uploaded(&self, body: &[u8]) -> Option<Result<Vec<String>, String>> {
+        let Ok(ClientMessage::UploadSnapshotChunk {
+            chunk_index,
+            total_chunks,
+            snapshot_hash,
+            data,
+            ..
+        }) = decode_message::<ClientMessage>(body)
+        else {
+            return None;
+        };
+        let chunks = {
+            let mut uploads = lock(&self.uploads);
+            let chunks = uploads.entry(snapshot_hash).or_default();
+            chunks.insert(chunk_index, data);
+            if chunks.len() < total_chunks as usize {
+                return None;
+            }
+            uploads.remove(&snapshot_hash)?
+        };
+        let snapshot: Vec<u8> = chunks.into_values().flatten().collect();
+        let decoded = decode_snapshot_envelope(&snapshot).map_err(|err| err.to_string());
+        Some(decoded.map(|payload| self.marks_in(&payload)))
+    }
+
     /// The fault of the next request of `endpoint` in `room`, which counts it.
     fn fault(&self, endpoint: &str, room: Option<&str>) -> Option<Fault> {
         let mut faults = lock(&self.faults);
@@ -594,6 +661,11 @@ fn refusal(room: Option<&str>, code: ErrorCode, max_age: Option<u64>) -> Respons
         }
     }
     response
+}
+
+/// Whether `bytes` holds `mark`, which is not empty.
+fn holds(bytes: &[u8], mark: &[u8]) -> bool {
+    !mark.is_empty() && bytes.windows(mark.len()).any(|window| window == mark)
 }
 
 /// How many ends of an event (blank lines, `\n\n`) `block` holds.
