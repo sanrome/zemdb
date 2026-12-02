@@ -6,7 +6,8 @@
 //! from the lock, in which the device id, a save and a removal wait for a taken file, an error
 //! that is not of a taken file is not tried again, and the close waits for the operations that try
 //! again, and for an open that waits for `client.lock`, and not for one that waits in the queue
-//! of the lock; and an open cut while it waits in that queue, which fails and touches nothing.
+//! of the lock; and an open cut while it waits in that queue, or before it asks for the lock, also
+//! without waiting, which fails and touches nothing.
 
 use super::*;
 use crate::directory_lock::lock;
@@ -300,5 +301,23 @@ async fn an_open_cut_while_it_waits_for_the_lock_fails_and_the_next_one_opens() 
     let again = rt::timeout(LATE, store.open()).await;
     again.expect("the next open did not come").unwrap();
     store.close().await;
+    assert!(freed(&dir).await);
+}
+
+/// An open whose cut ended before it asked for the lock fails with the error of a taken store,
+/// also one that does not wait and finds the directory free, touching no file: the shutdown that
+/// ended it came first.
+#[wasm_bindgen_test]
+async fn an_open_cut_before_it_asks_for_the_lock_fails_without_waiting_too() {
+    let dir = dir();
+    let (end, cut) = tokio::sync::oneshot::channel::<()>();
+    drop(end);
+    let store = FileMetadata::new(&dir).stop_waiting(crate::dispatch::Cut(cut));
+    let cut = rt::timeout(LATE, store.open()).await;
+    let taken = cut.expect("the cut did not end the open").unwrap_err();
+    assert!(StoreTaken::is(&taken), "{taken:?}");
+    assert!(taken.to_string().contains("stopped waiting"), "{taken}");
+    let touched = OpfsFiles.exists(&Path::new(&dir).join("client.lock")).await;
+    assert!(!touched.unwrap(), "the open cut created client.lock");
     assert!(freed(&dir).await);
 }

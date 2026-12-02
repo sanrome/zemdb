@@ -8,14 +8,16 @@
 //! Only [`read`] and [`post`] know the codec, which another one may replace.
 
 use async_trait::async_trait;
-use js_sys::{Array, ArrayBuffer, Uint8Array};
+use js_sys::{Array, ArrayBuffer, Reflect, Uint8Array};
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 use zemdb_core::CryptoEngine;
+use zemdb_storage::files::OpfsFiles;
 use zemdb_storage::{DiskStorageEngine, DiskStorageOptions};
 
 use super::{
@@ -28,7 +30,9 @@ use crate::{
 
 #[wasm_bindgen]
 extern "C" {
-    /// `close()` of the global scope, that of the Worker: it runs no other task.
+    /// `close()` of the global scope, that of the Worker: the tasks that it has queued are
+    /// discarded, and it queues no other, but the microtasks of the checkpoint in progress, the
+    /// tasks of the event loop of the module that are ready, still run.
     #[wasm_bindgen(js_name = close)]
     fn close_worker();
 }
@@ -37,6 +41,9 @@ thread_local! {
     /// Whether the entry point started in this Worker.
     static STARTED: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Whether the module panicked: from then on the entry point takes no message, and posts nothing.
+static PANICKED: AtomicBool = AtomicBool::new(false);
 
 /// Starts the entry point of the dedicated Worker that it is called in, once: its messages, from
 /// here on, are the commands of its page, and `early` holds those that came before, in their
@@ -49,19 +56,22 @@ thread_local! {
 /// tab and an id. A command of a key is answered here, by the engine of the Worker, as
 /// `set_key` and `remove_key` answer, and any other goes to the dispatcher.
 ///
-/// From here on a panic closes the Worker, after the panic hook it had: the instance is unusable
-/// after it, and closing ends the Worker as a crash does, which releases its files and the lock
-/// of its directory. Its page learns it by the `error` event of the Worker, as for an allocation
-/// that fails, which no hook sees, and terminates it then.
+/// From here on a panic, which leaves the instance unusable, marks it: the entry point takes no
+/// other message and posts nothing more, the file layer over the Origin Private File System does
+/// nothing more (`OpfsFiles::refuse`), and the Worker closes, as a crash, which releases its
+/// files and the lock of its directory; then the panic hook it had runs. The tasks of the module
+/// that are ready when it panics may still run, but they reach neither the page nor the files.
+/// Its page learns it by the `error` event of the Worker, as for an allocation that fails, which
+/// no hook sees, terminates it then, and takes nothing more from it. A panic hook of the module of
+/// its own goes before `start_worker`; one set afterwards replaces this one, so it has to run it
+/// (`std::panic::take_hook`), or a panic leaves the Worker alive.
 pub fn start_worker(early: &Array) -> Result<(), ClientError> {
-    let scope: DedicatedWorkerGlobalScope = js_sys::global().dyn_into().map_err(|_| {
-        ClientError::Config("The entry point runs in a dedicated Worker".to_string())
-    })?;
-    if STARTED.with(|started| started.replace(true)) {
-        return Err(ClientError::Config("The entry point started".to_string()));
-    }
+    let scope = dedicated(js_sys::global().into())?;
+    started()?;
     let panicked = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        PANICKED.store(true, Ordering::SeqCst);
+        OpfsFiles::refuse();
         close_worker();
         panicked(info);
     }));
@@ -87,6 +97,20 @@ pub fn start_worker(early: &Array) -> Result<(), ClientError> {
     Ok(())
 }
 
+/// `global` as the scope of a dedicated Worker, the only one where the entry point runs.
+fn dedicated(global: JsValue) -> Result<DedicatedWorkerGlobalScope, ClientError> {
+    let not_dedicated = || ClientError::Config("The entry point runs in a dedicated Worker".into());
+    global.dyn_into().map_err(|_| not_dedicated())
+}
+
+/// Marks the entry point started in this Worker: once only.
+fn started() -> Result<(), ClientError> {
+    match STARTED.with(|started| started.replace(true)) {
+        true => Err(ClientError::Config("The entry point started".to_string())),
+        false => Ok(()),
+    }
+}
+
 /// What the entry point keeps: the dispatcher, and the engine whose keys the page gives.
 struct Entry {
     dispatcher: Dispatcher,
@@ -95,8 +119,11 @@ struct Entry {
 }
 
 impl Entry {
-    /// Takes a message of the page.
+    /// Takes a message of the page, unless the module panicked.
     fn take(&self, data: &JsValue) {
+        if PANICKED.load(Ordering::SeqCst) {
+            return;
+        }
         let Some((bytes, length, beside)) = read(data) else {
             return;
         };
@@ -133,16 +160,16 @@ impl Entry {
 /// The bytes of a message of the page, its length, and what comes next to them: of one that is
 /// longer than a command may be, only its tab and its id are copied. `None` for one that is not a
 /// message of the codec.
-fn read(data: &JsValue) -> Option<(Vec<u8>, usize, JsValue)> {
+fn read(data: &JsValue) -> Option<(Vec<u8>, u64, JsValue)> {
     let (buffer, beside) = match data.dyn_ref::<Array>() {
         Some(parts) => (parts.get(0), parts.get(1)),
         None => (data.clone(), JsValue::UNDEFINED),
     };
     let buffer: ArrayBuffer = buffer.dyn_into().ok()?;
-    let length = buffer.byte_length() as usize;
-    let copied = match length > codec::MAX_COMMAND_BYTES {
-        true => 16,
-        false => length,
+    let length = byte_length(&buffer);
+    let copied = match usize::try_from(length) {
+        Ok(length) if length <= codec::MAX_COMMAND_BYTES => length,
+        _ => 16,
     };
     // A view of a detached buffer, whose length is 0, would throw.
     let bytes = match copied {
@@ -152,9 +179,20 @@ fn read(data: &JsValue) -> Option<(Vec<u8>, usize, JsValue)> {
     Some((bytes, length, beside))
 }
 
+/// The length of `buffer`, also past 4 GiB, which a `u32` does not hold: `byteLength`, a number,
+/// which a browser keeps below 2^53.
+fn byte_length(buffer: &ArrayBuffer) -> u64 {
+    let length = Reflect::get(buffer, &"byteLength".into()).ok();
+    length.and_then(|length| length.as_f64()).unwrap_or(0.0) as u64
+}
+
 /// Posts `message` to the page in an `ArrayBuffer` that it transfers: a copy, out of the memory
-/// of the module, so nothing of it points there once it is posted.
+/// of the module, so nothing of it points there once it is posted. Nothing, once the module
+/// panicked.
 fn post(scope: &DedicatedWorkerGlobalScope, message: &Message) {
+    if PANICKED.load(Ordering::SeqCst) {
+        return;
+    }
     let buffer = transferable(&codec::encode_message(message));
     // An `ArrayBuffer` of its own, neither detached nor shared, always posts.
     drop(scope.post_message_with_transfer(&buffer, &Array::of1(&buffer)));

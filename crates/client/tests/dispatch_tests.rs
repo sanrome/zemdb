@@ -2684,7 +2684,7 @@ fn messages(rng: &mut Rng) -> Vec<Message> {
 
 /// The tab and the id that the codec gives a command whose request does not decode.
 fn undecodable(bytes: &[u8], length: usize) -> Option<(u64, u64)> {
-    let decoded = decode_command(bytes, length);
+    let decoded = decode_command(bytes, length as u64);
     let undecodable = decoded.expect_err("it decodes");
     assert!(!undecodable.why.is_empty());
     undecodable.to
@@ -2704,7 +2704,7 @@ fn every_command_and_message_goes_through_the_codec_of_the_entry_point_unchanged
             // Its tab and its id first, each in 8 bytes, little-endian.
             assert_eq!(bytes[..8], command.tab.to_le_bytes());
             assert_eq!(bytes[8..16], command.id.to_le_bytes());
-            let decoded = decode_command(&bytes, bytes.len()).unwrap();
+            let decoded = decode_command(&bytes, bytes.len() as u64).unwrap();
             assert_eq!(decoded, command);
             assert_eq!(encode_command(&decoded), bytes, "{command:?}");
         }
@@ -2764,12 +2764,129 @@ fn a_command_longer_than_its_limit_does_not_decode_and_keeps_its_tab_and_its_id(
         request: Request::ClientId,
     };
     let bytes = encode_command(&command);
-    let too_long = MAX_COMMAND_BYTES + 1;
-    let refused = decode_command(&bytes[..16], too_long).unwrap_err();
-    assert_eq!(refused.to, Some((3, 9)));
-    assert!(refused.why.contains(&too_long.to_string()), "{refused:?}");
-    assert_eq!(decode_command(&bytes, MAX_COMMAND_BYTES), Ok(command));
+    // The limit is 32 MiB, written as a number: changing it changes what a page may send.
+    assert_eq!(MAX_COMMAND_BYTES, 33_554_432);
+    for too_long in [33_554_433, 1 << 32, u64::MAX] {
+        let refused = decode_command(&bytes[..16], too_long).unwrap_err();
+        assert_eq!(refused.to, Some((3, 9)));
+        assert!(refused.why.contains(&too_long.to_string()), "{refused:?}");
+    }
+    assert_eq!(decode_command(&bytes, 33_554_432), Ok(command));
 }
+
+/// `count` columns of their own, with the value `Null`.
+fn null_columns<T: FromIterator<(String, Value)>>(count: usize) -> T {
+    (0..count)
+        .map(|at| (format!("{at:x}"), Value::Null))
+        .collect()
+}
+
+/// A row, a key and the names of the columns of a scan decode with as many elements as a table
+/// has columns, and not with one more: also a key in the bound of a scan, and the changes of an
+/// update.
+#[test]
+fn a_command_decodes_with_as_many_columns_as_a_table_has_and_not_with_one_more() {
+    use zemdb_core::schema::MAX_COLUMNS;
+    let table = Table {
+        room_id: RoomId::new("room-a").unwrap(),
+        name: "notes".to_string(),
+    };
+    let names = |count: usize| (0..count).map(|at| format!("{at:x}")).collect();
+    let requests = |count: usize| {
+        let on_table = |call| Request::Table(table.clone(), call);
+        [
+            on_table(TableCall::Insert(null_columns(count))),
+            on_table(TableCall::Get(null_columns(count))),
+            on_table(TableCall::Update(Key::new(), null_columns(count))),
+            on_table(TableCall::Scan(Scan {
+                start: Bound::Included(null_columns(count)),
+                ..Scan::new()
+            })),
+            on_table(TableCall::Scan(Scan {
+                columns: Some(names(count)),
+                ..Scan::new()
+            })),
+            Request::Watch(table.clone(), Watch::Row(null_columns(count))),
+        ]
+    };
+    for (full, more) in requests(MAX_COLUMNS)
+        .into_iter()
+        .zip(requests(MAX_COLUMNS + 1))
+    {
+        let command = Command {
+            tab: 4,
+            id: 5,
+            request: full,
+        };
+        let bytes = encode_command(&command);
+        assert_eq!(decode_command(&bytes, bytes.len() as u64), Ok(command));
+        let bytes = encode_command(&Command {
+            tab: 4,
+            id: 5,
+            request: more,
+        });
+        let refused = decode_command(&bytes, bytes.len() as u64).unwrap_err();
+        assert_eq!(refused.to, Some((4, 5)), "{refused:?}");
+        assert!(refused.why.contains("65535"), "{refused:?}");
+    }
+}
+
+/// The bytes of some commands and messages, written out: a change of the codec, of the order of
+/// the variants or of the fields of what it carries, changes them, and with it what a page of
+/// another build would read. The page and its Worker are of one build.
+#[test]
+fn the_bytes_of_the_codec_are_these() {
+    let room_id = RoomId::new("room-a").unwrap();
+    let table = Table {
+        room_id: room_id.clone(),
+        name: "t".to_string(),
+    };
+    let open = Command {
+        tab: 1,
+        id: 2,
+        request: Request::Open(Box::new(DispatchConfig::new("ana", "/", "d"))),
+    };
+    let row = Row::new()
+        .with("a", Value::Int(-1))
+        .with("b", Value::Float(-0.0))
+        .with("c", Value::from("ñ"))
+        .with("d", Value::Bytes(vec![0, 255].into()))
+        .with("e", Value::Bool(true))
+        .with("f", Value::Null)
+        .with("g", Value::Timestamp(i64::MIN))
+        .with("h", Value::Uuid([7; 16]));
+    let insert = Command {
+        tab: 3,
+        id: 300,
+        request: Request::Table(table, TableCall::Insert(row)),
+    };
+    let reply = Message::Reply(Reply {
+        tab: 1,
+        id: 2,
+        result: Err(ClientError::RoomClosed(room_id.clone())),
+    });
+    let notice = Message::Notice(Notice::Token {
+        tab: 1,
+        request: 9,
+        client_id: ClientId::new("ana#7").unwrap(),
+        room_id,
+    });
+    let hex = |bytes: Vec<u8>| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    assert_eq!(hex(encode_command(&open)), OPEN_BYTES);
+    assert_eq!(hex(encode_command(&insert)), INSERT_BYTES);
+    assert_eq!(hex(encode_message(&reply)), REPLY_BYTES);
+    assert_eq!(hex(encode_message(&notice)), NOTICE_BYTES);
+}
+
+const OPEN_BYTES: &str = "010000000000000002000000000000000003616e611e0000fc00e1f5050500fc0000002001011e0001001e00fb580200012f01643c000200";
+const INSERT_BYTES: &str = "03000000000000002c010000000000000406726f6f6d2d610174020801610101016202000000000000008001630402c3b10164060200ff01650501016600016703fdffffffffffffffff01680707070707070707070707070707070707";
+const REPLY_BYTES: &str = "000102010206726f6f6d2d61";
+const NOTICE_BYTES: &str = "0102010905616e61233706726f6f6d2d61";
 
 /// `bytes` with the first `[len, ..marked]` in them, the length of a string, of bytes or of a
 /// sequence followed by its elements, declaring `declared` instead, as a varint of `bincode`.
@@ -2862,10 +2979,10 @@ fn bytes_at_random_never_make_the_codec_panic() {
     for _ in 0..20_000 {
         let len = rng.below(200);
         let bytes = random(&mut rng, len);
-        match decode_command(&bytes, bytes.len()) {
+        match decode_command(&bytes, bytes.len() as u64) {
             Ok(command) => {
                 let again = encode_command(&command);
-                assert_eq!(decode_command(&again, again.len()), Ok(command));
+                assert_eq!(decode_command(&again, again.len() as u64), Ok(command));
             }
             Err(Undecodable { to, .. }) => assert_eq!(to.is_some(), bytes.len() >= 16),
         }
@@ -2887,7 +3004,7 @@ fn bytes_at_random_never_make_the_codec_panic() {
                     let at = rng.below(changed.len() as u64) as usize;
                     changed[at] = rng.next_u64() as u8;
                 }
-                drop(decode_command(&changed, changed.len()));
+                drop(decode_command(&changed, changed.len() as u64));
                 drop(decode_message(&changed));
             }
         }

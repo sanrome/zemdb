@@ -7,12 +7,17 @@
 //! [`Request`](super::Request) with `bincode` and its default options (integers as varints,
 //! little-endian, and no bytes left over), so that one whose request does not decode still gives
 //! its tab and its id, which its error goes to. A message is its `Message` with the same options.
+//! The bytes depend on the build (the order of the variants and of the fields of what they
+//! carry), and nothing versions them: the page and its Worker are of one build.
 //!
 //! What a command says reserves nothing before it is checked against its limits: its length,
 //! against [`MAX_COMMAND_BYTES`], before anything of it is read; the length of a string, against
-//! what is left of the command, before it is copied; and a sequence (the bytes of a
-//! `Value::Bytes`, the columns of a scan) reserves at most 1 MiB for the length it declares, as in
-//! the codec of the protocol, and then grows with what it reads.
+//! what is left of the command, before it is copied; a sequence (the bytes of a `Value::Bytes`)
+//! reserves at most 1 MiB for the length it declares, as in the codec of the protocol, and then
+//! grows with what it reads; and a row, a key or the names of the columns of a scan hold at most
+//! as many elements as a table has columns. So decoding a command takes, beyond its bytes, at most
+//! twice its bytes for its values, since the bytes of a `Value::Bytes` grow by doubling as they
+//! are read, and some 100 bytes for each element of its collections, at most three of 65535.
 
 use bincode::Options;
 use zemdb_core::MAX_MESSAGE_SIZE;
@@ -50,7 +55,7 @@ pub fn encode_command(command: &Command) -> Vec<u8> {
 /// The command of a message of `length` bytes from its first `bytes`: all of them, unless it is
 /// longer than [`MAX_COMMAND_BYTES`], which does not decode, so that its first 16 bytes, its tab
 /// and its id, suffice.
-pub fn decode_command(bytes: &[u8], length: usize) -> Result<Command, Undecodable> {
+pub fn decode_command(bytes: &[u8], length: u64) -> Result<Command, Undecodable> {
     let head = bytes.split_first_chunk::<8>().and_then(|(tab, rest)| {
         let (id, request) = rest.split_first_chunk::<8>()?;
         Some((u64::from_le_bytes(*tab), u64::from_le_bytes(*id), request))
@@ -63,7 +68,7 @@ pub fn decode_command(bytes: &[u8], length: usize) -> Result<Command, Undecodabl
         to: Some((tab, id)),
         why,
     };
-    if length > MAX_COMMAND_BYTES {
+    if length > MAX_COMMAND_BYTES as u64 {
         let why = format!("{length} bytes, more than {MAX_COMMAND_BYTES}");
         return Err(undecodable(why));
     }

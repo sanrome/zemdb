@@ -2,14 +2,21 @@
 //! `wasm-bindgen-test`: what the steps of the browser harness do not reach. A message of the page
 //! read for its bytes and its key, also one that is not a message, one longer than a command may
 //! be, and one whose buffer was transferred away; a message for the page in a buffer of its own,
-//! out of the memory of the module; and a command that declares lengths beyond what it holds,
-//! which grows that memory by little.
+//! out of the memory of the module; a command that declares lengths beyond what it holds, which
+//! grows that memory by little, one with more columns than a table has, which does not decode,
+//! and one with its collections full, which grows it at most by the bound of a command; the length
+//! of a buffer past 4 GiB; where the entry point runs, and that it starts once; and, once the
+//! module panicked, an entry point that takes no message and posts nothing.
 
 use super::*;
 use crate::dispatch::{Command, Table, TableCall};
-use crate::Row;
-use js_sys::{Object, Reflect};
+use crate::{Key, Row, Scan};
+use js_sys::{Function, Object, Reflect};
+use std::cell::RefCell;
+use std::ops::Bound;
+use std::rc::Rc;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+use zemdb_core::schema::MAX_COLUMNS;
 use zemdb_core::{RoomId, Value};
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
@@ -76,7 +83,10 @@ fn of_a_message_longer_than_a_command_only_its_tab_and_its_id_are_copied() {
     let head = Uint8Array::new_with_byte_offset_and_length(&long, 0, 16);
     head.copy_from(&[3, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
     let (got, length, _) = read(&long).unwrap();
-    assert_eq!((got.len(), length), (16, codec::MAX_COMMAND_BYTES + 1));
+    assert_eq!(
+        (got.len(), length),
+        (16, codec::MAX_COMMAND_BYTES as u64 + 1)
+    );
     let refused = codec::decode_command(&got, length).unwrap_err();
     assert_eq!(refused.to, Some((3, 9)));
 }
@@ -130,10 +140,301 @@ fn a_command_that_declares_lengths_beyond_what_it_holds_grows_the_memory_by_litt
     let before = memory_bytes();
     for _ in 0..100 {
         for bytes in &huge {
-            let refused = codec::decode_command(bytes, bytes.len()).unwrap_err();
+            let refused = codec::decode_command(bytes, bytes.len() as u64).unwrap_err();
             assert_eq!(refused.to, Some((1, 2)));
         }
     }
     let grown = memory_bytes() - before;
     assert!(grown <= 4 << 20, "the memory grew {grown} bytes");
+}
+
+fn table() -> Table {
+    Table {
+        room_id: RoomId::new("room-a").unwrap(),
+        name: "notes".to_string(),
+    }
+}
+
+/// `count` columns of their own, of the shortest names, with `value`.
+fn columns<T: FromIterator<(String, Value)>>(count: usize, value: &Value) -> T {
+    (0..count)
+        .map(|at| (format!("{at:x}"), value.clone()))
+        .collect()
+}
+
+/// The bytes of a command of the page with `request`.
+fn command_of(request: Request) -> Vec<u8> {
+    codec::encode_command(&Command {
+        tab: 1,
+        id: 2,
+        request,
+    })
+}
+
+/// `value` as a varint of `bincode`.
+fn varint(value: usize) -> Vec<u8> {
+    match value {
+        0..=250 => vec![value as u8],
+        251..=0xffff => [&[251][..], &(value as u16).to_le_bytes()].concat(),
+        _ => [&[252][..], &(value as u32).to_le_bytes()].concat(),
+    }
+}
+
+/// The bytes of `count` columns of their own, of the shortest names, each with the bytes of a
+/// value, `value`, as `bincode` encodes a `Row` or a `Key`; and of the names alone, as it encodes
+/// the columns of a scan, without `value`. Made without the columns themselves, so that decoding
+/// them is what grows the memory of the module.
+fn columns_bytes(count: usize, value: &[u8]) -> Vec<u8> {
+    let mut bytes = varint(count);
+    for at in 0..count {
+        let name = format!("{at:x}");
+        bytes.extend(varint(name.len()));
+        bytes.extend(name.as_bytes());
+        bytes.extend(value);
+    }
+    bytes
+}
+
+/// Decodes `bytes` once, and gives how much the memory of the module grew.
+fn decoded_growth(bytes: &[u8]) -> (Result<Command, Undecodable>, usize) {
+    let before = memory_bytes();
+    let decoded = codec::decode_command(bytes, bytes.len() as u64);
+    (decoded, memory_bytes() - before)
+}
+
+#[wasm_bindgen_test]
+fn a_command_of_more_columns_than_a_table_has_does_not_decode_and_reserves_nothing() {
+    // A scan that names one column, and then one that declares as many empty names as fit in a
+    // command: one byte each.
+    let scan = Scan {
+        columns: Some(vec!["q".to_string()]),
+        ..Scan::new()
+    };
+    let bytes = command_of(Request::Table(table(), TableCall::Scan(scan)));
+    let at = bytes.windows(3).position(|w| w == [1, 1, b'q']).unwrap();
+    let count = codec::MAX_COMMAND_BYTES - bytes.len() - 8;
+    let mut huge = bytes[..at].to_vec();
+    huge.extend(varint(count));
+    huge.resize(huge.len() + count, 0);
+    huge.extend(&bytes[at + 3..]);
+    assert!(huge.len() <= codec::MAX_COMMAND_BYTES);
+    let (decoded, grown) = decoded_growth(&huge);
+    assert_eq!(decoded.unwrap_err().to, Some((1, 2)));
+    assert!(grown <= 1 << 20, "the memory grew {grown} bytes");
+    // Nor do one more column than a table has, nor one more name.
+    let more = Request::Table(
+        table(),
+        TableCall::Insert(columns(MAX_COLUMNS + 1, &Value::Null)),
+    );
+    let refused = codec::decode_command(&command_of(more), 0);
+    assert_eq!(refused.unwrap_err().to, Some((1, 2)));
+}
+
+#[wasm_bindgen_test]
+fn a_command_with_its_collections_full_decodes_within_the_bound_of_a_command() {
+    // An update whose key and changes have every column of a table, each a string of one
+    // character, and a scan whose bounds and names do: the most elements of a command.
+    let text: &[u8] = &[4, 1, b'x'];
+    let update = command_of(Request::Table(
+        table(),
+        TableCall::Update(Key::new(), Row::new()),
+    ));
+    let (head, tail) = update.split_at(update.len() - 2);
+    assert_eq!(tail, [0, 0]);
+    let full_update = [
+        head,
+        &columns_bytes(MAX_COLUMNS, text),
+        &columns_bytes(MAX_COLUMNS, text),
+    ]
+    .concat();
+    let bounded = Scan {
+        start: Bound::Included(Key::new()),
+        end: Bound::Excluded(Key::new()),
+        columns: Some(Vec::new()),
+        ..Scan::new()
+    };
+    let scan = command_of(Request::Table(table(), TableCall::Scan(bounded)));
+    let (head, tail) = scan.split_at(scan.len() - 8);
+    assert_eq!(tail, [1, 0, 2, 0, 0, 0, 1, 0]);
+    let full_scan = [
+        head,
+        &[1],
+        &columns_bytes(MAX_COLUMNS, text),
+        &[2],
+        &columns_bytes(MAX_COLUMNS, text),
+        &[0, 0, 1],
+        &columns_bytes(MAX_COLUMNS, &[]),
+    ]
+    .concat();
+    for bytes in [full_update, full_scan] {
+        let (decoded, grown) = decoded_growth(&bytes);
+        let collections = match decoded.map(|command| command.request) {
+            Ok(Request::Table(_, TableCall::Update(key, row))) => [key.len(), row.len(), 0],
+            Ok(Request::Table(_, TableCall::Scan(scan))) => match (scan.start, scan.end) {
+                (Bound::Included(start), Bound::Excluded(end)) => [
+                    start.len(),
+                    end.len(),
+                    scan.columns.map_or(0, |names| names.len()),
+                ],
+                other => panic!("the bounds of the scan are {other:?}"),
+            },
+            other => panic!("the command decodes as {other:?}"),
+        };
+        assert!(
+            collections[..2] == [MAX_COLUMNS, MAX_COLUMNS],
+            "{collections:?}"
+        );
+        assert!(grown <= ELEMENTS_BOUND, "the memory grew {grown} bytes");
+    }
+}
+
+#[wasm_bindgen_test]
+fn a_command_of_one_value_as_long_as_the_limit_decodes_within_the_bound_of_a_command() {
+    let blob = command_of(Request::Table(
+        table(),
+        TableCall::Insert(Row::new().with("blob", Value::Bytes(Box::new([0xab])))),
+    ));
+    let at = blob.windows(2).position(|w| w == [1, 0xab]).unwrap();
+    let room = codec::MAX_COMMAND_BYTES - blob.len() - 8;
+    let mut bytes = blob[..at].to_vec();
+    bytes.extend(varint(room));
+    bytes.resize(bytes.len() + room, 0xab);
+    bytes.extend(&blob[at + 2..]);
+    assert!(bytes.len() <= codec::MAX_COMMAND_BYTES);
+    let (decoded, grown) = decoded_growth(&bytes);
+    let row = match decoded.map(|command| command.request) {
+        Ok(Request::Table(_, TableCall::Insert(row))) => row,
+        other => panic!("the command decodes as {other:?}"),
+    };
+    assert!(matches!(row.get("blob"), Some(Value::Bytes(blob)) if blob.len() == room));
+    assert!(grown <= VALUE_BOUND, "the memory grew {grown} bytes");
+}
+
+/// How much decoding the elements of the collections of a command grows the memory of the
+/// module, at most: some 100 bytes for each of three collections of [`MAX_COLUMNS`] elements (a
+/// full update grows it some 10 MiB, and a full scan some 12 MiB).
+const ELEMENTS_BOUND: usize = 20 << 20;
+
+/// How much decoding a value as long as the limit of a command grows the memory of the module, at
+/// most: twice its bytes, since the bytes of a `Value::Bytes` grow by doubling as they are read.
+const VALUE_BOUND: usize = 2 * codec::MAX_COMMAND_BYTES;
+
+#[wasm_bindgen_test]
+fn the_length_of_a_buffer_past_4_gib_is_read_whole() {
+    let past = Object::new();
+    Reflect::set(
+        &past,
+        &"byteLength".into(),
+        &JsValue::from_f64(4_294_967_313.0),
+    )
+    .unwrap();
+    assert_eq!(byte_length(past.unchecked_ref()), 4_294_967_313);
+    assert_eq!(byte_length(&buffer(&[1, 2, 3])), 3);
+}
+
+#[wasm_bindgen_test]
+fn the_entry_point_runs_only_in_a_dedicated_worker_and_starts_once() {
+    let refused = dedicated(Object::new().into()).unwrap_err();
+    assert!(matches!(refused, ClientError::Config(_)), "{refused:?}");
+    assert!(dedicated(js_sys::global().into()).is_ok());
+    assert_eq!(started(), Ok(()));
+    assert!(matches!(started(), Err(ClientError::Config(_))));
+}
+
+/// How many buffers the global scope posts while it lives, in place of its `postMessage`, which it
+/// gives back once dropped: what the console of the tests posts, which is not a buffer, goes on.
+struct Posted {
+    count: Rc<RefCell<usize>>,
+    original: JsValue,
+    _listener: Closure<dyn FnMut(JsValue, JsValue)>,
+}
+
+impl Posted {
+    fn record() -> Self {
+        let original = Reflect::get(&js_sys::global(), &"postMessage".into()).unwrap();
+        let forward: Function = original.clone().unchecked_into();
+        let posted = Rc::new(RefCell::new(0));
+        let counting = Rc::clone(&posted);
+        let listener =
+            Closure::<dyn FnMut(JsValue, JsValue)>::new(move |data: JsValue, more| match data
+                .is_instance_of::<ArrayBuffer>(
+            ) {
+                true => *counting.borrow_mut() += 1,
+                false => drop(forward.call2(&js_sys::global(), &data, &more)),
+            });
+        let function: &Function = listener.as_ref().unchecked_ref();
+        Reflect::set(&js_sys::global(), &"postMessage".into(), function).unwrap();
+        Self {
+            count: posted,
+            original,
+            _listener: listener,
+        }
+    }
+
+    fn count(&self) -> usize {
+        *self.count.borrow()
+    }
+}
+
+impl Drop for Posted {
+    fn drop(&mut self) {
+        Reflect::set(&js_sys::global(), &"postMessage".into(), &self.original).unwrap();
+    }
+}
+
+/// A new non-extractable key of AES-GCM of 256 bits, generated in the Worker.
+async fn generated_key() -> JsValue {
+    let crypto = Reflect::get(&js_sys::global(), &"crypto".into()).unwrap();
+    let subtle = Reflect::get(&crypto, &"subtle".into()).unwrap();
+    let generate: Function = Reflect::get(&subtle, &"generateKey".into())
+        .unwrap()
+        .unchecked_into();
+    let algorithm = Object::new();
+    Reflect::set(&algorithm, &"name".into(), &"AES-GCM".into()).unwrap();
+    Reflect::set(&algorithm, &"length".into(), &256.into()).unwrap();
+    let usages = Array::of2(&"encrypt".into(), &"decrypt".into());
+    let promise = generate.call3(&subtle, &algorithm, &false.into(), &usages);
+    let promise: js_sys::Promise = promise.unwrap().unchecked_into();
+    wasm_bindgen_futures::JsFuture::from(promise).await.unwrap()
+}
+
+#[wasm_bindgen_test]
+async fn once_the_module_panicked_the_entry_point_takes_nothing_and_posts_nothing() {
+    let key = generated_key().await;
+    let posted = Posted::record();
+    let scope = dedicated(js_sys::global().into()).unwrap();
+    let crypto = Arc::new(WebCryptoEngine::new());
+    let platform = Browser {
+        crypto: Arc::clone(&crypto),
+    };
+    let posting = scope.clone();
+    let entry = Entry {
+        dispatcher: Dispatcher::new(platform, move |message| post(&posting, &message)),
+        crypto: Arc::clone(&crypto),
+        scope: scope.clone(),
+    };
+    // A command of a key, which the entry point takes without the dispatcher: what it took shows
+    // in the rooms of the engine.
+    let key_of = |room: &str| {
+        let command = command_of(Request::Key(RoomId::new(room).unwrap()));
+        Array::of2(&buffer(&command), &key).into()
+    };
+    let reply = Message::Reply(Reply {
+        tab: 1,
+        id: 3,
+        result: Ok(Answer::Done),
+    });
+    entry.take(&key_of("room-before"));
+    post(&scope, &reply);
+    assert_eq!(posted.count(), 2);
+    PANICKED.store(true, Ordering::SeqCst);
+    entry.take(&key_of("room-after"));
+    post(&scope, &reply);
+    PANICKED.store(false, Ordering::SeqCst);
+    assert_eq!(posted.count(), 2);
+    let rooms = format!("{crypto:?}");
+    assert!(
+        rooms.contains("room-before") && !rooms.contains("room-after"),
+        "{rooms}"
+    );
 }

@@ -31,25 +31,29 @@ use crate::crypto::{
     declare, generated, key, marked_via, new_key, row, same, sealed, sent, CLEAR, TABLE,
 };
 use crate::fetch::fail;
-use crate::files::check;
+use crate::files::{check, layer};
 use crate::js::{failed, now, sleep, within};
 use crate::server::harness;
 use js_sys::{Array, ArrayBuffer, Function, Promise, Reflect, Uint8Array};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
+use web_sys::{
+    ErrorEvent, EventTarget, MessageEvent, MessageEventInit, Worker, WorkerOptions, WorkerType,
+};
 use zemdb_client::dispatch::{
     decode_message, encode_command, Answer, Command, DispatchConfig, Message, Notice, Request,
     RoomCall, Table, TableCall, Watch, MAX_COMMAND_BYTES,
 };
 use zemdb_client::{ClientConfig, ClientError, Freshness, Key, Row, Scan};
 use zemdb_core::{RoomId, Value};
+use zemdb_storage::files::{OpfsFile, OpfsFiles, RoomFile, RoomFiles};
 
 /// The longest a step of the suite may take.
 const LIMIT_MS: i32 = 20_000;
@@ -71,12 +75,69 @@ pub fn sdk_worker(early: Array) -> Result<(), JsError> {
     started.map_err(|err| JsError::new(&format!("start_worker: {err:?}")))
 }
 
-/// A command of the steps, which the SDK does not bring: a panic in a task of the Worker.
+thread_local! {
+    /// The file that a task ready when the Worker panics writes to ([`sdk_worker_hold`]).
+    static HELD: RefCell<Option<OpfsFile>> = const { RefCell::new(None) };
+}
+
+/// What that task writes to the file it holds.
+const WRITTEN: &[u8] = b"written once the Worker panicked";
+
+/// A command of the steps, which the SDK does not bring: opens the file `path` through the layer
+/// over the OPFS, emptied, in a directory of its own, and holds it for a task ready when the
+/// Worker panics ([`sdk_worker_panic`]).
+#[wasm_bindgen]
+pub async fn sdk_worker_hold(path: String) -> Result<(), JsError> {
+    let path = Path::new(&path);
+    if let Some(dir) = path.parent() {
+        OpfsFiles
+            .create_dir_all(dir)
+            .await
+            .map_err(layer("create_dir_all"))?;
+    }
+    let file = OpfsFiles.create(path).await.map_err(layer("create"))?;
+    HELD.with(|held| held.replace(Some(file)));
+    Ok(())
+}
+
+/// A command of the steps, which the SDK does not bring: a panic in a task of the Worker, with
+/// three tasks ready when it panics, which still run before the Worker closes: one that waits for
+/// a promise that resolves at once, and two after the panic. The first two give the entry point a
+/// command each (a `ClientId`, as a message of the page, with the id `u64::MAX` and the one
+/// before), which the entry point would answer; the third writes to the file that the Worker
+/// holds, if it holds one, which the layer over the OPFS would write.
 #[wasm_bindgen]
 pub fn sdk_worker_panic() {
     wasm_bindgen_futures::spawn_local(async {
+        drop(JsFuture::from(Promise::resolve(&JsValue::NULL)).await);
+        to_the_entry_point(u64::MAX);
+    });
+    wasm_bindgen_futures::spawn_local(async {
         panic!("a panic of the Worker of the SDK, on purpose");
     });
+    wasm_bindgen_futures::spawn_local(async {
+        to_the_entry_point(u64::MAX - 1);
+    });
+    wasm_bindgen_futures::spawn_local(async {
+        if let Some(file) = HELD.with(|held| held.take()) {
+            drop(file.write_at(0, WRITTEN.to_vec()).await);
+        }
+    });
+}
+
+/// Gives the entry point of this Worker a `ClientId` with the id `id`, as a message of its page.
+fn to_the_entry_point(id: u64) {
+    let bytes = encode_command(&Command {
+        tab: TAB,
+        id,
+        request: Request::ClientId,
+    });
+    let init = MessageEventInit::new();
+    init.set_data(&Uint8Array::from(bytes.as_slice()).buffer());
+    if let Ok(event) = MessageEvent::new_with_event_init_dict("message", &init) {
+        let scope: EventTarget = js_sys::global().unchecked_into();
+        drop(scope.dispatch_event(&event));
+    }
 }
 
 /// A command of the steps, which the SDK does not bring: an allocation that fails in a task of the
@@ -102,12 +163,21 @@ struct Inbox {
     strays: Vec<String>,
     /// The messages of the `error` events of the Worker, with when they came.
     errors: Vec<(f64, String)>,
+    /// The strings that the script of the Worker posts: the message of a panic, from the hook that
+    /// the entry point runs after its own, and the outcome of a second start.
+    strings: Vec<String>,
+    /// What came once the Worker had its `error` event, which the page ignores, as a page has to:
+    /// nothing of the Worker counts after it.
+    after_error: Vec<String>,
 }
 
 impl Inbox {
     fn take(&mut self, message: Result<Message, String>, sent: u64) {
         self.came += 1;
         let at = now().unwrap_or_default();
+        if !self.errors.is_empty() {
+            return self.after_error.push(format!("{message:?}"));
+        }
         match message {
             Ok(Message::Reply(reply)) if reply.tab == TAB && (1..=sent).contains(&reply.id) => {
                 let entry = (self.came, at, reply.result);
@@ -173,7 +243,12 @@ impl Sdk {
         let (inbox, last) = (Rc::<RefCell<Inbox>>::default(), Rc::new(Cell::new(0)));
         let (into, posting, ids) = (Rc::clone(&inbox), worker.clone(), Rc::clone(&last));
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-            let bytes = event.data().dyn_into::<ArrayBuffer>();
+            let data = event.data();
+            let before_the_error = into.borrow().errors.is_empty();
+            if let (Some(string), true) = (data.as_string(), before_the_error) {
+                return into.borrow_mut().strings.push(string);
+            }
+            let bytes = data.dyn_into::<ArrayBuffer>();
             let bytes = bytes.map(|buffer| Uint8Array::new(&buffer).to_vec());
             let message = match bytes {
                 Ok(bytes) => decode_message(&bytes),
@@ -297,6 +372,28 @@ impl Sdk {
 
     fn errors(&self) -> Vec<(f64, String)> {
         self.inbox.borrow().errors.clone()
+    }
+
+    /// The first string that the script of the Worker posted that starts with `start`, within
+    /// [`WAIT_MS`].
+    async fn string(&self, start: &str) -> Result<String, JsError> {
+        let deadline = now()? + WAIT_MS;
+        loop {
+            let strings = self.inbox.borrow().strings.clone();
+            if let Some(found) = strings.into_iter().find(|string| string.starts_with(start)) {
+                return Ok(found);
+            }
+            check(now()? < deadline, || format!("no {start} came"))?;
+            sleep(5).await?;
+        }
+    }
+
+    /// What came once the Worker had its `error` event: nothing, or it fails.
+    fn nothing_after_the_error(&self) -> Result<(), JsError> {
+        let after = self.inbox.borrow().after_error.clone();
+        check(after.is_empty(), || {
+            format!("after its error, the Worker posted {after:?}")
+        })
     }
 
     /// What came that is not a reply to a command nor a notice of the page: none, or it fails.
@@ -468,16 +565,29 @@ pub async fn worker_commands(run: String) -> Result<(), JsError> {
 async fn commands(run: &str) -> Result<(), JsError> {
     let room_id = create_room(run, "commands").await?;
     let sdk = Sdk::start(true, true)?;
-    // Posted with the Worker, so before its module is ready.
+    // Posted with the Worker, so before its module is ready, and taken in their order: the first
+    // open opens the client, and the second, while the first is in flight, is `Config`.
     let opening = sdk.send(open(config(run, "commands", "/", false)))?;
+    let again = sdk.send(open(config(run, "commands", "/", false)))?;
     let early = sdk.send(Request::ClientId)?;
     let (_, _, opened) = sdk.reply(opening).await?;
     let Ok(Answer::ClientId(client_id)) = opened else {
-        return Err(fail(format!("the open gave {opened:?}")));
+        return Err(fail(format!("the first open gave {opened:?}")));
     };
+    let (_, _, again) = sdk.reply(again).await?;
+    let once = ClientError::Config("the client opens once".to_string());
+    check(again == Err(once), || {
+        format!("the second open gave {again:?}")
+    })?;
     let (_, _, early) = sdk.reply(early).await?;
     check(matches!(early, Err(ClientError::Config(_))), || {
         format!("the client id while the client opens gave {early:?}")
+    })?;
+    // The entry point starts once: a second start, in the script of the Worker, is `Config`.
+    sdk.post_raw(&"start-again".into(), &Array::new())?;
+    let restarted = sdk.string("start-again: ").await?;
+    check(restarted.contains("The entry point started"), || {
+        format!("a second start gave {restarted}")
     })?;
     let again = sdk.ok(Request::ClientId).await?;
     check(again == Answer::ClientId(client_id.clone()), || {
@@ -977,7 +1087,9 @@ async fn queued(name: &str) -> Result<(), JsError> {
 
 /// A panic in the Worker (a command of the steps): its `error` event reaches the page, and the
 /// Worker closes by itself, which this page does not terminate: the other Worker, whose open waited
-/// for the directory, opens it, and the room reopens with what was applied.
+/// for the directory, opens it, and the room reopens with what was applied. The hook that the
+/// module had before the entry point runs too, and nothing of the Worker comes after its error,
+/// also from two tasks that were ready when it panicked, and gave the entry point commands.
 #[wasm_bindgen]
 pub async fn worker_panic(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "worker_panic", panic(&run)).await
@@ -986,9 +1098,25 @@ pub async fn worker_panic(run: String) -> Result<(), JsError> {
 async fn panic(run: &str) -> Result<(), JsError> {
     let (first, second) = (Sdk::start(false, true)?, Sdk::start(true, true)?);
     let (room_id, waiting) = held_and_waited(run, "panic", &first, &second).await?;
+    // A file of the layer over the OPFS that the first holds, out of its directory, which a task
+    // ready when it panics writes to.
+    let held = format!("{}/held", directory(run, "panic-held"));
+    first.post_raw(
+        &Array::of2(&"hold".into(), &held.as_str().into()),
+        &Array::new(),
+    )?;
+    let holds = first.string("held").await?;
+    check(holds == "held", || format!("holding a file gave {holds}"))?;
     let panicked = now()?;
     first.post_raw(&"panic".into(), &Array::new())?;
     let (errored, message) = first.error().await?;
+    // The hook that the module had runs after the one of the entry point, and posts the message
+    // of the panic; and nothing of the Worker comes after its error, also from the tasks that were
+    // ready when it panicked, and gave the entry point commands.
+    let hook = first.string("panicked: ").await?;
+    check(hook.contains("on purpose"), || {
+        format!("the hook posted {hook}")
+    })?;
     let (_, opened, client_id) = second.reply(waiting).await?;
     check(matches!(client_id, Ok(Answer::ClientId(_))), || {
         format!("the open that waited gave {client_id:?}")
@@ -1001,7 +1129,32 @@ async fn panic(run: &str) -> Result<(), JsError> {
     crate::client::note(&note);
     applied(&second, &room_id).await?;
     second.ok(Request::Shutdown).await?;
+    first.nothing_after_the_error()?;
+    // The layer over the OPFS refused the write of the task that was ready: the file is empty.
+    let held = read_whole(Path::new(&held)).await?;
+    check(held.is_empty(), || {
+        let held = String::from_utf8_lossy(&held);
+        format!("once the Worker panicked, its file was written: {held:?}")
+    })?;
+    first.no_strays()?;
     second.no_strays()
+}
+
+/// What the file `path` holds, through the layer over the OPFS, once the Worker that held it let
+/// it go, within [`WAIT_MS`].
+async fn read_whole(path: &Path) -> Result<Vec<u8>, JsError> {
+    let deadline = now()? + WAIT_MS;
+    let file = loop {
+        match OpfsFiles.open_read(path).await {
+            Ok(file) => break file,
+            Err(err) => check(now()? < deadline, || {
+                format!("{} did not open: {err}", path.display())
+            })?,
+        }
+        sleep(5).await?;
+    };
+    let size = file.size().await.map_err(layer("size"))?;
+    file.read_at(0, size as usize).await.map_err(layer("read"))
 }
 
 /// An allocation that fails in the Worker (a command of the steps): no hook sees it, and it
