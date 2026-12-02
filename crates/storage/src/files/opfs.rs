@@ -37,6 +37,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
 use wasm_bindgen::prelude::*;
@@ -68,6 +69,9 @@ extern "C" {
 /// lock an operation takes, and nothing that holds it waits for another operation of the layer.
 static TURN: Mutex<()> = Mutex::const_new(());
 
+/// Whether the layer refuses every operation, in this instance of the module ([`OpfsFiles::refuse`]).
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
 /// The Origin Private File System of the origin, from a dedicated Worker.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpfsFiles;
@@ -78,6 +82,22 @@ impl OpfsFiles {
     /// the layer ([`io::ErrorKind::InvalidInput`]) for a path that it refuses.
     pub fn directory_names(path: &Path) -> io::Result<Vec<String>> {
         opfs_names::dir_names(path)
+    }
+
+    /// From now on, in this instance of the module, every operation of the layer, of every
+    /// [`OpfsFiles`] and [`OpfsFile`], fails with an error, without calling the OPFS: what an
+    /// instance that panicked calls, since the tasks that still run before its Worker closes may
+    /// see in memory what the panic left halfway. A call to the OPFS in flight is not cut.
+    pub fn refuse() {
+        REFUSED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The error of an operation of a layer that refuses them.
+fn refused() -> io::Result<()> {
+    match REFUSED.load(Ordering::SeqCst) {
+        true => Err(io::Error::other("the layer refuses: its module panicked")),
+        false => Ok(()),
     }
 }
 
@@ -91,7 +111,10 @@ async fn run<T: 'static>(
 ) -> io::Result<T> {
     let turn = TURN.lock().await;
     sys::spawn(async move {
-        let result = operation.await;
+        let result = match refused() {
+            Ok(()) => operation.await,
+            Err(err) => Err(err),
+        };
         drop(turn);
         result
     })
@@ -522,6 +545,7 @@ impl OpfsFile {
         op: impl FnOnce(&FileSystemSyncAccessHandle) -> Result<T, JsValue>,
     ) -> io::Result<T> {
         let _permit = self.permit.lock().await;
+        refused()?;
         let mut open = self.open.borrow_mut();
         op(open.access()?).map_err(|err| error(what, &err, &[]))
     }

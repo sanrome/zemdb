@@ -1,6 +1,6 @@
 use super::*;
 use crate::dispatch::{
-    Command, DispatchConfig, Dispatcher, Message, PageTokens, Platform, Request,
+    Command, Cut, DispatchConfig, Dispatcher, Message, PageTokens, Platform, Request,
 };
 use crate::{ClientError, ZemdbClient};
 use async_trait::async_trait;
@@ -15,7 +15,12 @@ struct Closed;
 
 #[async_trait]
 impl Platform for Closed {
-    async fn open(&self, _: DispatchConfig, _: PageTokens) -> Result<ZemdbClient, ClientError> {
+    async fn open(
+        &self,
+        _: DispatchConfig,
+        _: PageTokens,
+        _: Cut,
+    ) -> Result<ZemdbClient, ClientError> {
         Err(ClientError::Config("No client".to_string()))
     }
 }

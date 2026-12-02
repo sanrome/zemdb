@@ -4,12 +4,16 @@
 //! time, their ends, and the requests of a token.
 //!
 //! It does not depend on the browser: the [`Platform`] opens the client over the storage, the
-//! metadata and the transport of the platform, and the entry point of the Worker decodes the
-//! messages of the pages and posts what the dispatcher publishes.
+//! metadata and the transport of the platform, and the entry point of the Worker (in WebAssembly,
+//! `start_worker`) decodes the messages of the pages with the binary codec ([`decode_command`])
+//! and posts what the dispatcher publishes ([`encode_message`]).
 
+mod codec;
 mod command;
 mod subscription;
 mod token;
+#[cfg(target_arch = "wasm32")]
+mod worker;
 
 use async_trait::async_trait;
 use futures::future::OptionFuture;
@@ -19,11 +23,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::oneshot::{self, error::TryRecvError};
 use zemdb_core::RoomId;
 
+pub use codec::{
+    decode_command, decode_message, encode_command, encode_message, Undecodable, MAX_COMMAND_BYTES,
+};
 pub use command::{
     Answer, Command, DispatchConfig, Message, Notice, Reply, Request, RoomCall, Table, TableCall,
     Watch,
 };
 pub use token::PageTokens;
+#[cfg(target_arch = "wasm32")]
+pub use worker::start_worker;
 
 use crate::rt::{self, MaybeSend};
 use crate::{ClientConcurrencyBounds, ClientError, ZemdbClient};
@@ -44,12 +53,28 @@ impl<T: Fn(Message) + ClientConcurrencyBounds> Publish for T {}
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait Platform: ClientConcurrencyBounds {
     /// Opens the client of `config`, as [`ZemdbClient::open`] does, with `tokens` as its token
-    /// provider, which asks the pages for the tokens.
+    /// provider, which asks the pages for the tokens. Once `cut` ends, a `Shutdown` came: an open
+    /// that still waits for its directory in the queue of its lock stops waiting, and fails
+    /// (`FileMetadata::stop_waiting`, in WebAssembly), so that the shutdown does not wait for
+    /// another tab; one past the queue goes on, and the shutdown shuts down the client it opens.
     async fn open(
         &self,
         config: DispatchConfig,
         tokens: PageTokens,
+        cut: Cut,
     ) -> Result<ZemdbClient, ClientError>;
+}
+
+/// The cut of the open of the client, which [`Platform::open`] gets: it ends once a `Shutdown`
+/// comes while the open is in flight.
+#[derive(Debug)]
+pub struct Cut(pub(crate) oneshot::Receiver<()>);
+
+impl Cut {
+    /// Ends once a `Shutdown` came, which drops what ends it.
+    pub async fn ended(self) {
+        drop(self.0.await);
+    }
 }
 
 /// The dispatcher of the commands of the pages of a client.
@@ -107,6 +132,8 @@ struct State {
     tokens: HashMap<u64, (u64, oneshot::Sender<Option<String>>)>,
     /// Whether the dispatcher was dropped: no tab answers a request of a token any more.
     dropped: bool,
+    /// What ends the [`Cut`] of the open in flight, which a shutdown drops.
+    cut: Option<oneshot::Sender<()>>,
 }
 
 impl Dispatcher {
@@ -206,6 +233,10 @@ impl Dispatcher {
                 shared.reply(tab, id, Ok(Answer::Done));
             }
             Request::Left => shared.left(tab, id),
+            Request::Key(_) | Request::RemoveKey(_) => {
+                let elsewhere = "The key of a room goes next to its command, to the entry point";
+                shared.reply(tab, id, Err(ClientError::Config(elsewhere.to_string())));
+            }
         }
     }
 }
@@ -334,17 +365,20 @@ impl Shared {
     /// Opens the client in a task that holds the life lock, unless it is open, or an open or a
     /// shutdown came before. A client that fails to open may be opened again.
     fn open(self: &Arc<Self>, tab: u64, id: u64, config: DispatchConfig) {
-        let state = self.state();
+        let mut state = self.state();
         let life = Arc::clone(&self.life).try_lock_owned();
         let (false, None, Ok(life)) = (state.shut_down, &state.client, life) else {
             drop(state);
             let refused = ClientError::Config("the client opens once".to_string());
             return self.reply(tab, id, Err(refused));
         };
+        let (cut, ends) = oneshot::channel();
+        state.cut = Some(cut);
+        drop(state);
         let shared = Arc::clone(self);
         self.spawn(tab, id, async move {
             let tokens = PageTokens::new(&shared);
-            let client = shared.platform.open(config, tokens).await?;
+            let client = shared.platform.open(config, tokens, Cut(ends)).await?;
             let client_id = client.client_id();
             // A shutdown that came meanwhile waits for the life lock, and shuts it down.
             shared.state().client = Some(client);
@@ -355,11 +389,15 @@ impl Shared {
 
     /// Shuts the client down once the open in flight, if any, ended: every command on a room
     /// that comes afterwards is `RoomClosed`, and the subscriptions end with their streams. The
-    /// tabs of the rooms are forgotten once the client shut down, so that a request of a token
-    /// meanwhile (the last acknowledgement of a worker, a write in flight) goes to a tab of its
-    /// room.
+    /// open in flight is cut first: one that still waits for its directory in the queue of its
+    /// lock stops waiting, and fails. The tabs of the rooms are forgotten once the client shut
+    /// down, so that a request of a token meanwhile (the last acknowledgement of a worker, a write
+    /// in flight) goes to a tab of its room.
     fn shutdown(self: &Arc<Self>, tab: u64, id: u64) {
-        self.state().shut_down = true;
+        let mut state = self.state();
+        state.shut_down = true;
+        state.cut = None;
+        drop(state);
         let shared = Arc::clone(self);
         self.spawn(tab, id, async move {
             let _life = shared.life.lock().await;

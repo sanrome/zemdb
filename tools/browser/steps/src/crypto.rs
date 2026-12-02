@@ -47,13 +47,13 @@ const LIMIT_MS: i32 = 20_000;
 const WATCH_MS: i32 = 5000;
 
 /// The mark that the plaintext of the encrypted values of the steps holds.
-const SEALED: &str = "SEALED-IN-THE-CLEAR";
+pub(crate) const SEALED: &str = "SEALED-IN-THE-CLEAR";
 
 /// The mark of a column in the clear: the control, which a body that holds it shows.
-const CLEAR: &str = "PLAIN-CONTROL-MARK";
+pub(crate) const CLEAR: &str = "PLAIN-CONTROL-MARK";
 
 /// The table of the encrypted columns, its id, and the positions of some of its columns.
-const TABLE: &str = "secrets";
+pub(crate) const TABLE: &str = "secrets";
 const SECRETS: u16 = 1;
 const TEXT: u16 = 3;
 const NOTE: u16 = 9;
@@ -118,16 +118,16 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-fn sealed(tail: &str) -> String {
+pub(crate) fn sealed(tail: &str) -> String {
     format!("{SEALED} {tail}")
 }
 
-fn key(id: i64) -> Key {
+pub(crate) fn key(id: i64) -> Key {
     Key::new().with("id", Value::Int(id))
 }
 
 /// The row `id`, with `label` and the encrypted columns that `values` names; the others `NULL`.
-fn row(id: i64, label: &str, values: &[(&str, Value)]) -> Row {
+pub(crate) fn row(id: i64, label: &str, values: &[(&str, Value)]) -> Row {
     let mut row = Row::new()
         .with("id", Value::Int(id))
         .with("label", Value::from(label));
@@ -176,7 +176,7 @@ fn rows() -> Vec<Row> {
 }
 
 /// Whether `got` is `expected`, column by column: a column that it lacks is `NULL`.
-fn same(got: &Row, expected: &Row) -> bool {
+pub(crate) fn same(got: &Row, expected: &Row) -> bool {
     expected
         .iter()
         .all(|(name, value)| got.get(name).unwrap_or(&Value::Null) == value)
@@ -189,7 +189,11 @@ fn scenario(run: &str, name: &str) -> PathBuf {
 
 /// Declares the schema and the room `id` of the suite through the Control Plane, each with one of
 /// the statuses `expected`.
-async fn declare(id: &str, lifecycle: Json, expected: &[u16]) -> Result<RoomId, JsError> {
+pub(crate) async fn declare(
+    id: &str,
+    lifecycle: Json,
+    expected: &[u16],
+) -> Result<RoomId, JsError> {
     let schema = serde_json::to_value(schema()).map_err(|err| fail(err.to_string()))?;
     let schema = json!({ "schema_id": id, "schema": schema });
     let room = json!({ "room_id": id, "schema_id": id, "lifecycle": lifecycle });
@@ -217,7 +221,7 @@ async fn create_room(run: &str, name: &str, lifecycle: Json) -> Result<RoomId, J
 
 /// A via of the test server without faults, which records which of the marks the body of each
 /// request holds: the path under which the router is.
-async fn marked_via(id: &str) -> Result<String, JsError> {
+pub(crate) async fn marked_via(id: &str) -> Result<String, JsError> {
     let config = json!({ "id": id, "faults": [], "marks": [SEALED, CLEAR] });
     harness("/harness/fault", config, 204).await?;
     Ok(format!("/harness/via/{id}"))
@@ -265,7 +269,10 @@ async fn settled(
 
 /// A new key, generated in the Worker, never extractable: of the algorithm `algorithm`, with
 /// `usages`.
-async fn generated(algorithm: &[(&str, JsValue)], usages: &[&str]) -> Result<CryptoKey, JsError> {
+pub(crate) async fn generated(
+    algorithm: &[(&str, JsValue)],
+    usages: &[&str],
+) -> Result<CryptoKey, JsError> {
     let usages: Array = usages
         .iter()
         .map(|usage| JsValue::from_str(usage))
@@ -278,7 +285,7 @@ async fn generated(algorithm: &[(&str, JsValue)], usages: &[&str]) -> Result<Cry
 
 /// A new key of the engine: of AES-GCM, of 256 bits, to encrypt and decrypt, generated in the
 /// Worker and not extractable.
-async fn new_key() -> Result<CryptoKey, JsError> {
+pub(crate) async fn new_key() -> Result<CryptoKey, JsError> {
     let algorithm = [("name", "AES-GCM".into()), ("length", 256.into())];
     generated(&algorithm, &["encrypt", "decrypt"]).await
 }
@@ -498,7 +505,7 @@ async fn next(
 /// What the via `id` saw: no request carries the mark of a plaintext, and of its `commits`
 /// commits, all taken, the control, the commit of the mark in the clear, does. How many requests
 /// and commits it saw.
-async fn sent(id: &str, commits: usize) -> Result<(usize, usize), JsError> {
+pub(crate) async fn sent(id: &str, commits: usize) -> Result<(usize, usize), JsError> {
     let saw = seen(id).await?;
     let requests = none_sealed(&saw)?;
     let committed = of(&saw, "commit");

@@ -19,8 +19,8 @@ crate-type = ["cdylib", "rlib"]
 zemdb-core = { path = "../../../crates/core" }
 # The file layer over the OPFS, which the suite `files` tests.
 zemdb-storage = { path = "../../../crates/storage" }
-# The client in wasm32, which the suites `client`, `fetch`, `lock` and `crypto` test, without the
-# transport over HTTP.
+# The client in wasm32, which the suites `client`, `fetch`, `lock`, `crypto` and `worker` test,
+# without the transport over HTTP.
 zemdb-client = { path = "../../../crates/client", default-features = false, features = ["wasm"] }
 async-trait = "0.1"
 base64 = "0.22"
@@ -35,6 +35,9 @@ web-sys = { version = "0.3", features = [
     "CryptoKey",
     "DedicatedWorkerGlobalScope",
     "DomException",
+    "ErrorEvent",
+    "Event",
+    "EventTarget",
     "FileSystemDirectoryHandle",
     "FileSystemFileHandle",
     "FileSystemGetDirectoryOptions",
@@ -42,6 +45,8 @@ web-sys = { version = "0.3", features = [
     "FileSystemReadWriteOptions",
     "FileSystemSyncAccessHandle",
     "Headers",
+    "MessageEvent",
+    "MessageEventInit",
     "Performance",
     "ReadableStream",
     "ReadableStreamDefaultReader",
@@ -50,8 +55,11 @@ web-sys = { version = "0.3", features = [
     "Response",
     "StorageManager",
     "SubtleCrypto",
+    "Worker",
     "WorkerGlobalScope",
     "WorkerNavigator",
+    "WorkerOptions",
+    "WorkerType",
     "console",
 ] }
 

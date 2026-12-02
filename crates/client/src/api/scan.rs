@@ -30,7 +30,9 @@ pub struct Scan {
     pub direction: Direction,
     /// The most rows it gives.
     pub limit: Option<usize>,
-    /// The columns of the rows it gives, each once, or every column of the table.
+    /// The columns of the rows it gives, each once, or every column of the table. It deserializes
+    /// with at most `MAX_COLUMNS` names, as many as a table has columns.
+    #[serde(default, deserialize_with = "super::row::column_names")]
     pub columns: Option<Vec<String>>,
 }
 

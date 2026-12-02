@@ -20,6 +20,7 @@ mod opfs;
 mod reload;
 mod server;
 mod tabs;
+mod worker;
 
 use wasm_bindgen::prelude::*;
 

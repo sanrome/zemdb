@@ -44,8 +44,9 @@ tokio = { version = "1.49", default-features = false, features = ["sync", "macro
 # `crypto.getRandomValues`, as in the storage.
 getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 # The tasks, the timers, the clock and the wall clock of `rt`, the transport over `fetch`
-# (`FetchTransport`) and the `CryptoEngine` over WebCrypto (`WebCryptoEngine`). The version of
-# wasm-bindgen is the one of the CLI of the browser harness (tools/browser/build.sh).
+# (`FetchTransport`), the `CryptoEngine` over WebCrypto (`WebCryptoEngine`) and the entry point of
+# the Worker (`dispatch::start_worker`). The version of wasm-bindgen is the one of the CLI of the
+# browser harness (tools/browser/build.sh).
 wasm-bindgen = { version = "0.2.129", optional = true }
 wasm-bindgen-futures = { version = "0.4.79", optional = true }
 js-sys = { version = "0.3.106", optional = true }
@@ -54,7 +55,9 @@ web-sys = { version = "0.3.106", features = [
     "AbortSignal",
     "AesGcmParams",
     "CryptoKey",
+    "DedicatedWorkerGlobalScope",
     "Headers",
+    "MessageEvent",
     "Performance",
     "ReadableStream",
     "ReadableStreamDefaultReader",

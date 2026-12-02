@@ -2,7 +2,7 @@
 //! `wasm-bindgen-test`. They reach what a step of the browser harness does not: the errors as
 //! the layer makes them, and a point in the middle of an operation, where a test acts on its
 //! file (a reopening that fails, a move that fails, a file taken between a listing and its
-//! opening).
+//! opening); and a layer that refuses every operation.
 
 use super::*;
 use futures::FutureExt;
@@ -480,4 +480,31 @@ async fn a_rotation_of_the_engine_that_cannot_reopen_the_wal_loses_nothing() {
         let row = engine.get(&room, "users", &PrimaryKey::single(key)).await;
         assert!(row.unwrap().is_some(), "row {key} lost");
     }
+}
+
+/// A layer that refuses, as once its module panicked: every operation fails, of the directory and
+/// of a file already open, and none reaches the OPFS.
+#[wasm_bindgen_test]
+async fn a_layer_that_refuses_calls_nothing_of_the_opfs() {
+    let dir = fresh("refused").await;
+    let mut open = OpfsFiles.create(&dir.join("open")).await.unwrap();
+    open.write_at(0, vec![1, 2, 3]).await.unwrap();
+    OpfsFiles::refuse();
+    let refused = [
+        OpfsFiles.create(&dir.join("new")).await.map(drop),
+        OpfsFiles.exists(&dir.join("open")).await.map(drop),
+        OpfsFiles.list(&dir, "").await.map(drop),
+        OpfsFiles.remove(&dir.join("open")).await,
+        open.write_at(0, vec![9]).await,
+        open.read_at(0, 3).await.map(drop),
+        open.sync_data().await,
+        open.rename(&dir.join("moved")).await,
+    ];
+    REFUSED.store(false, Ordering::SeqCst);
+    for refused in refused {
+        let err = refused.unwrap_err();
+        assert!(err.to_string().contains("refuses"), "{err}");
+    }
+    assert_eq!(entries_of(&dir).await, ["open"]);
+    assert_eq!(open.read_at(0, 3).await.unwrap(), [1, 2, 3]);
 }

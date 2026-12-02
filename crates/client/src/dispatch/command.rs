@@ -89,6 +89,16 @@ pub enum Request {
     /// The tab left: its subscriptions and the requests of a token to it end, and the rooms that
     /// it opened, and no other tab did, close.
     Left,
+    /// Gives the room the key that comes next to the message of the command, in place of the one
+    /// it had: in the browser, a `CryptoKey` of the page, by structured clone, which the entry
+    /// point of the Worker gives its engine (`WebCryptoEngine::set_key`, whose error is the reply:
+    /// `Config` for one that is not a key of the engine, and the room keeps the key it had). The
+    /// key is of the engine of the Worker, not of the client: the command is the same before the
+    /// open and once the client shut down. The dispatcher, which has no keys, replies `Config`.
+    Key(RoomId),
+    /// Takes the key of the room away (`WebCryptoEngine::remove_key`), at the entry point of the
+    /// Worker, as [`Request::Key`]: an encryption or a decryption in flight goes on with it.
+    RemoveKey(RoomId),
 }
 
 /// A call on a room, as the [`RoomHandle`](crate::RoomHandle) of the room makes it.

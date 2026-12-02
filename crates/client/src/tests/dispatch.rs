@@ -6,7 +6,12 @@ struct Closed;
 
 #[async_trait]
 impl Platform for Closed {
-    async fn open(&self, _: DispatchConfig, _: PageTokens) -> Result<ZemdbClient, ClientError> {
+    async fn open(
+        &self,
+        _: DispatchConfig,
+        _: PageTokens,
+        _: Cut,
+    ) -> Result<ZemdbClient, ClientError> {
         Err(ClientError::Config("No client".to_string()))
     }
 }
