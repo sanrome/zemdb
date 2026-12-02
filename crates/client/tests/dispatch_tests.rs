@@ -2831,6 +2831,78 @@ fn a_command_decodes_with_as_many_columns_as_a_table_has_and_not_with_one_more()
     }
 }
 
+/// A row, a key or the names of a scan that declare more elements than a table has columns, and
+/// bring fewer, do not decode by the limit, before they read any: not by the end of the bytes.
+#[test]
+fn a_command_that_declares_more_columns_than_a_table_has_does_not_decode_by_the_limit() {
+    let table = Table {
+        room_id: RoomId::new("room-a").unwrap(),
+        name: "notes".to_string(),
+    };
+    let row = Row::new().with("q", Value::Null);
+    let key = Key::new().with("q", Value::Null);
+    let names = Scan {
+        columns: Some(vec!["q".to_string()]),
+        ..Scan::new()
+    };
+    for call in [
+        TableCall::Insert(row),
+        TableCall::Get(key),
+        TableCall::Scan(names),
+    ] {
+        let bytes = encode_command(&Command {
+            tab: 4,
+            id: 5,
+            request: Request::Table(table.clone(), call),
+        });
+        // The collection of one element, `q`, declares 65536.
+        let at = bytes.windows(3).position(|w| w == [1, 1, b'q']).unwrap();
+        let declared = [
+            &bytes[..at],
+            &[252],
+            &65_536u32.to_le_bytes(),
+            &bytes[at + 1..],
+        ]
+        .concat();
+        let refused = decode_command(&declared, declared.len() as u64).unwrap_err();
+        assert_eq!(refused.to, Some((4, 5)), "{refused:?}");
+        assert!(refused.why.contains("65535"), "{refused:?}");
+    }
+}
+
+/// In a format that does not say how many elements a collection has, as JSON, a row, a key and
+/// the names of a scan deserialize with as many elements as a table has columns, and not with one
+/// more: they are counted as they are read.
+#[test]
+fn a_collection_without_its_length_deserializes_with_as_many_columns_as_a_table_has() {
+    use zemdb_core::schema::MAX_COLUMNS;
+    for count in [MAX_COLUMNS, MAX_COLUMNS + 1] {
+        let row: Row = null_columns(count);
+        let key: Key = null_columns(count);
+        let names = Scan {
+            columns: Some((0..count).map(|at| format!("{at:x}")).collect()),
+            ..Scan::new()
+        };
+        let row_again = serde_json::from_str::<Row>(&serde_json::to_string(&row).unwrap());
+        let key_again = serde_json::from_str::<Key>(&serde_json::to_string(&key).unwrap());
+        let names_again = serde_json::from_str::<Scan>(&serde_json::to_string(&names).unwrap());
+        if count == MAX_COLUMNS {
+            assert_eq!(row_again.unwrap(), row);
+            assert_eq!(key_again.unwrap(), key);
+            assert_eq!(names_again.unwrap(), names);
+        } else {
+            for refused in [
+                row_again.map(drop),
+                key_again.map(drop),
+                names_again.map(drop),
+            ] {
+                let refused = refused.unwrap_err().to_string();
+                assert!(refused.contains("65535"), "{refused}");
+            }
+        }
+    }
+}
+
 /// The bytes of some commands and messages, written out: a change of the codec, of the order of
 /// the variants or of the fields of what it carries, changes them, and with it what a page of
 /// another build would read. The page and its Worker are of one build.

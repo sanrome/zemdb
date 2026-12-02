@@ -16,8 +16,10 @@
 //! reserves at most 1 MiB for the length it declares, as in the codec of the protocol, and then
 //! grows with what it reads; and a row, a key or the names of the columns of a scan hold at most
 //! as many elements as a table has columns. So decoding a command takes, beyond its bytes, at most
-//! twice its bytes for its values, since the bytes of a `Value::Bytes` grow by doubling as they
-//! are read, and some 100 bytes for each element of its collections, at most three of 65535.
+//! some 64 MiB for its values, since the bytes of a `Value::Bytes` grow by doubling as they are
+//! read and leave the blocks they freed (up to some 4 times the bytes of one just past a power of
+//! two), and some 100 bytes for each element of its collections, at most three of 65535: with its
+//! copy, at most some 116 MiB.
 
 use bincode::Options;
 use zemdb_core::MAX_MESSAGE_SIZE;

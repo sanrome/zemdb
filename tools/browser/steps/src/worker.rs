@@ -164,10 +164,11 @@ struct Inbox {
     /// The messages of the `error` events of the Worker, with when they came.
     errors: Vec<(f64, String)>,
     /// The strings that the script of the Worker posts: the message of a panic, from the hook that
-    /// the entry point runs after its own, and the outcome of a second start.
+    /// the entry point runs after its own, and the outcome of a second start. The message of a
+    /// panic may come before the `error` event of the Worker or after it: nothing orders the two.
     strings: Vec<String>,
-    /// What came once the Worker had its `error` event, which the page ignores, as a page has to:
-    /// nothing of the Worker counts after it.
+    /// The messages of the codec that came once the Worker had its `error` event, which the page
+    /// ignores, as a page has to: nothing of the entry point counts after it.
     after_error: Vec<String>,
 }
 
@@ -244,8 +245,7 @@ impl Sdk {
         let (into, posting, ids) = (Rc::clone(&inbox), worker.clone(), Rc::clone(&last));
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             let data = event.data();
-            let before_the_error = into.borrow().errors.is_empty();
-            if let (Some(string), true) = (data.as_string(), before_the_error) {
+            if let Some(string) = data.as_string() {
                 return into.borrow_mut().strings.push(string);
             }
             let bytes = data.dyn_into::<ArrayBuffer>();
@@ -254,7 +254,8 @@ impl Sdk {
                 Ok(bytes) => decode_message(&bytes),
                 Err(data) => Err(format!("not an ArrayBuffer: {data:?}")),
             };
-            if let (true, Ok(Message::Notice(Notice::Token { tab: TAB, .. }))) = (tokens, &message)
+            let answers = tokens && into.borrow().errors.is_empty();
+            if let (true, Ok(Message::Notice(Notice::Token { tab: TAB, .. }))) = (answers, &message)
             {
                 answer_token(&posting, &ids, message.as_ref().ok());
                 return;
@@ -388,7 +389,8 @@ impl Sdk {
         }
     }
 
-    /// What came once the Worker had its `error` event: nothing, or it fails.
+    /// The messages of the codec that came once the Worker had its `error` event: none, or it
+    /// fails. The strings of the script of the Worker do not count.
     fn nothing_after_the_error(&self) -> Result<(), JsError> {
         let after = self.inbox.borrow().after_error.clone();
         check(after.is_empty(), || {
@@ -1111,8 +1113,9 @@ async fn panic(run: &str) -> Result<(), JsError> {
     first.post_raw(&"panic".into(), &Array::new())?;
     let (errored, message) = first.error().await?;
     // The hook that the module had runs after the one of the entry point, and posts the message
-    // of the panic; and nothing of the Worker comes after its error, also from the tasks that were
-    // ready when it panicked, and gave the entry point commands.
+    // of the panic, before the error or after it; and no message of the codec comes after the
+    // error, also from the tasks that were ready when it panicked, and gave the entry point
+    // commands.
     let hook = first.string("panicked: ").await?;
     check(hook.contains("on purpose"), || {
         format!("the hook posted {hook}")

@@ -4,8 +4,9 @@
 //! be, and one whose buffer was transferred away; a message for the page in a buffer of its own,
 //! out of the memory of the module; a command that declares lengths beyond what it holds, which
 //! grows that memory by little, one with more columns than a table has, which does not decode,
-//! and one with its collections full, which grows it at most by the bound of a command; the length
-//! of a buffer past 4 GiB; where the entry point runs, and that it starts once; and, once the
+//! and those with their collections full, or with values just past a power of two or as long as
+//! the limit, which grow it at most by the bound of a command, measured with its free memory
+//! taken; the length of a buffer past 4 GiB; where the entry point runs, and that it starts once; and, once the
 //! module panicked, an entry point that takes no message and posts nothing.
 
 use super::*;
@@ -180,26 +181,57 @@ fn varint(value: usize) -> Vec<u8> {
     }
 }
 
-/// The bytes of `count` columns of their own, of the shortest names, each with the bytes of a
-/// value, `value`, as `bincode` encodes a `Row` or a `Key`; and of the names alone, as it encodes
-/// the columns of a scan, without `value`. Made without the columns themselves, so that decoding
-/// them is what grows the memory of the module.
-fn columns_bytes(count: usize, value: &[u8]) -> Vec<u8> {
-    let mut bytes = varint(count);
+/// Appends to `bytes` those of `count` columns of their own, of the shortest names (their index,
+/// in hexadecimal), each with the bytes of a value, `value`, as `bincode` encodes a `Row` or a
+/// `Key`; or of the names alone, as it encodes the columns of a scan, without `value`. Written in
+/// place, without the columns or a string for each name, so that decoding them is what grows the
+/// memory of the module, without blocks that writing them freed.
+fn push_columns(bytes: &mut Vec<u8>, count: usize, value: &[u8]) {
+    bytes.extend(varint(count));
     for at in 0..count {
-        let name = format!("{at:x}");
-        bytes.extend(varint(name.len()));
-        bytes.extend(name.as_bytes());
+        let digits = (usize::BITS - at.leading_zeros()).div_ceil(4).max(1);
+        bytes.push(digits as u8);
+        for digit in (0..digits).rev() {
+            bytes.push(b"0123456789abcdef"[(at >> (4 * digit)) & 0xf]);
+        }
         bytes.extend(value);
     }
-    bytes
 }
 
-/// Decodes `bytes` once, and gives how much the memory of the module grew.
+/// Appends to `bytes` those of the value of a column `name` of one character: a `Value::Bytes` of
+/// `len` bytes.
+fn push_bytes_value(bytes: &mut Vec<u8>, name: u8, len: usize) {
+    bytes.extend([1, name, 6]);
+    bytes.extend(varint(len));
+    bytes.resize(bytes.len() + len, 0xab);
+}
+
+/// Blocks that take the free memory of the module, so that what comes next grows it as in a new
+/// instance, without reusing what the tests before freed: blocks of each size until one grows it,
+/// from 1 MiB down to 16 bytes.
+fn taking_the_free_memory() -> Vec<Vec<u8>> {
+    let mut taken = Vec::with_capacity(1 << 16);
+    for size in [1 << 20, 64 << 10, 4 << 10, 256, 64, 16] {
+        loop {
+            let before = memory_bytes();
+            taken.push(vec![1u8; size]);
+            if memory_bytes() > before || taken.len() == taken.capacity() {
+                break;
+            }
+        }
+    }
+    taken
+}
+
+/// Decodes `bytes` once, with the free memory of the module taken, and gives how much the memory
+/// grew.
 fn decoded_growth(bytes: &[u8]) -> (Result<Command, Undecodable>, usize) {
+    let taken = taking_the_free_memory();
     let before = memory_bytes();
     let decoded = codec::decode_command(bytes, bytes.len() as u64);
-    (decoded, memory_bytes() - before)
+    let grown = memory_bytes() - before;
+    drop(taken);
+    (decoded, grown)
 }
 
 #[wasm_bindgen_test]
@@ -241,12 +273,10 @@ fn a_command_with_its_collections_full_decodes_within_the_bound_of_a_command() {
     ));
     let (head, tail) = update.split_at(update.len() - 2);
     assert_eq!(tail, [0, 0]);
-    let full_update = [
-        head,
-        &columns_bytes(MAX_COLUMNS, text),
-        &columns_bytes(MAX_COLUMNS, text),
-    ]
-    .concat();
+    let mut full_update = Vec::with_capacity(4 << 20);
+    full_update.extend(head);
+    push_columns(&mut full_update, MAX_COLUMNS, text);
+    push_columns(&mut full_update, MAX_COLUMNS, text);
     let bounded = Scan {
         start: Bound::Included(Key::new()),
         end: Bound::Excluded(Key::new()),
@@ -256,16 +286,14 @@ fn a_command_with_its_collections_full_decodes_within_the_bound_of_a_command() {
     let scan = command_of(Request::Table(table(), TableCall::Scan(bounded)));
     let (head, tail) = scan.split_at(scan.len() - 8);
     assert_eq!(tail, [1, 0, 2, 0, 0, 0, 1, 0]);
-    let full_scan = [
-        head,
-        &[1],
-        &columns_bytes(MAX_COLUMNS, text),
-        &[2],
-        &columns_bytes(MAX_COLUMNS, text),
-        &[0, 0, 1],
-        &columns_bytes(MAX_COLUMNS, &[]),
-    ]
-    .concat();
+    let mut full_scan = Vec::with_capacity(4 << 20);
+    full_scan.extend(head);
+    full_scan.push(1);
+    push_columns(&mut full_scan, MAX_COLUMNS, text);
+    full_scan.push(2);
+    push_columns(&mut full_scan, MAX_COLUMNS, text);
+    full_scan.extend([0, 0, 1]);
+    push_columns(&mut full_scan, MAX_COLUMNS, &[]);
     for bytes in [full_update, full_scan] {
         let (decoded, grown) = decoded_growth(&bytes);
         let collections = match decoded.map(|command| command.request) {
@@ -310,14 +338,64 @@ fn a_command_of_one_value_as_long_as_the_limit_decodes_within_the_bound_of_a_com
     assert!(grown <= VALUE_BOUND, "the memory grew {grown} bytes");
 }
 
+#[wasm_bindgen_test]
+fn a_command_of_values_just_past_a_power_of_two_decodes_within_the_bound_of_a_command() {
+    // A value of 16 MiB and a byte, whose bytes grow by doubling up to 32 MiB as they are read,
+    // and leave the blocks they freed: some 4 times its bytes.
+    let insert = command_of(Request::Table(table(), TableCall::Insert(Row::new())));
+    let (head, tail) = insert.split_at(insert.len() - 1);
+    assert_eq!(tail, [0]);
+    let past = (16 << 20) + 1;
+    let mut one = Vec::with_capacity(past + 64);
+    one.extend(head);
+    one.push(1);
+    push_bytes_value(&mut one, b'a', past);
+    let (decoded, grown) = decoded_growth(&one);
+    assert!(decoded.is_ok(), "{decoded:?}");
+    assert!(grown <= VALUE_BOUND, "the memory grew {grown} bytes");
+    // An update whose key has every column of a table, and whose changes are that value and
+    // another up to the limit of a command: within the bound of a command, with its copy.
+    let update = command_of(Request::Table(
+        table(),
+        TableCall::Update(Key::new(), Row::new()),
+    ));
+    let (head, tail) = update.split_at(update.len() - 2);
+    assert_eq!(tail, [0, 0]);
+    let mut full = Vec::with_capacity(codec::MAX_COMMAND_BYTES);
+    full.extend(head);
+    push_columns(&mut full, MAX_COLUMNS, &[4, 1, b'x']);
+    full.push(2);
+    push_bytes_value(&mut full, b'a', past);
+    let rest = codec::MAX_COMMAND_BYTES - full.len() - 16;
+    push_bytes_value(&mut full, b'b', rest);
+    assert!(full.len() <= codec::MAX_COMMAND_BYTES);
+    let (decoded, grown) = decoded_growth(&full);
+    match decoded.map(|command| command.request) {
+        Ok(Request::Table(_, TableCall::Update(key, row))) => {
+            assert_eq!((key.len(), row.len()), (MAX_COLUMNS, 2));
+        }
+        other => panic!("the command decodes as {other:?}"),
+    }
+    assert!(
+        grown <= VALUE_BOUND + ELEMENTS_BOUND && full.len() + grown <= COMMAND_BOUND,
+        "the memory grew {grown} bytes"
+    );
+}
+
 /// How much decoding the elements of the collections of a command grows the memory of the
 /// module, at most: some 100 bytes for each of three collections of [`MAX_COLUMNS`] elements (a
-/// full update grows it some 10 MiB, and a full scan some 12 MiB).
+/// full update grows it some 12.7 MiB, and a full scan some 14.4 MiB).
 const ELEMENTS_BOUND: usize = 20 << 20;
 
-/// How much decoding a value as long as the limit of a command grows the memory of the module, at
-/// most: twice its bytes, since the bytes of a `Value::Bytes` grow by doubling as they are read.
+/// How much decoding the values of a command grows the memory of the module, at most: some
+/// 64 MiB, twice the limit of a command. The bytes of a `Value::Bytes` grow by doubling as they
+/// are read, and leave the blocks they freed: up to some 4 times the bytes of one just past a
+/// power of two, and some twice those of one as long as the limit.
 const VALUE_BOUND: usize = 2 * codec::MAX_COMMAND_BYTES;
+
+/// How much a command takes in the memory of the module, at most: its copy, at most the limit,
+/// and what decoding it grows.
+const COMMAND_BOUND: usize = codec::MAX_COMMAND_BYTES + VALUE_BOUND + ELEMENTS_BOUND;
 
 #[wasm_bindgen_test]
 fn the_length_of_a_buffer_past_4_gib_is_read_whole() {
