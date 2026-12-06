@@ -1,10 +1,13 @@
 //! Fixtures shared by the integration tests: the server in process, with a transport to it that
 //! logs what is sent and answers on demand, a file layer that logs what is done to the files and
 //! fails on demand, a storage engine that fails on demand, a `CryptoEngine` that authenticates its
-//! additional data, and a client over a disk engine.
+//! additional data, a client over a disk engine, and the channels and the locks of the Workers of
+//! the tabs, in memory.
 
 // Every file in `tests/` is a crate of its own that uses only part of this module.
 #![allow(dead_code)]
+
+pub mod tabs;
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};

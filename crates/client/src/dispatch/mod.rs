@@ -11,6 +11,7 @@
 mod codec;
 mod command;
 mod subscription;
+mod tabs;
 mod token;
 #[cfg(target_arch = "wasm32")]
 mod worker;
@@ -31,6 +32,10 @@ pub use codec::{
 pub use command::{
     Answer, Command, DispatchConfig, Message, Notice, Reply, Request, RoomCall, Table, TableCall,
     Watch,
+};
+pub use tabs::{
+    decode_tab_message, encode_tab_message, tab_message_reads, Body, Channel, Channels, Discovery,
+    Front, Keys, Locks, NotRead, Received, TabMessage, TAB_HEADER_BYTES,
 };
 pub use token::PageTokens;
 #[cfg(target_arch = "wasm32")]

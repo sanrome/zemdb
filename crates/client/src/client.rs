@@ -44,7 +44,7 @@ const CHUNK_RETRIES: u32 = 3;
 const UPLOAD_PAUSE: Duration = Duration::from_secs(60);
 
 /// How long the token provider has to give a token.
-const TOKEN_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TOKEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The client of a device: one replica per room it opens.
 pub struct Client {
