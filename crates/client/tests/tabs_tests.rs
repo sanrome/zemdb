@@ -3099,6 +3099,51 @@ fn the_shutdown_of_the_leader_closes_its_client_only_once_the_commands_of_the_ot
 }
 
 #[test]
+fn a_hub_dropped_lets_go_of_its_tab_only_once_the_commands_of_the_others_ended_with_threads() {
+    let threads = Runtime::Threads(4);
+    with_each_seed_on(PER_SEED, threads, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let server = TestServer::new();
+        let s = server.create_room_with("room-s", "secrets", secrets_schema());
+        let s = s.await;
+        let dir = tempdir().unwrap();
+        let transport = server.transport();
+        let blocking = Blocking::default();
+        let platform = TestPlatform::new(&transport, false).encrypting(blocking.clone());
+        let (mut page, hub, _) = lead(&browser, platform).await;
+        page.call(open(dir.path())).await.unwrap();
+        let mut following = TestFollower::new(&browser, 2).await;
+        following.join([2; 16]).await;
+        let opening = Request::Room(s.clone(), RoomCall::Open);
+        assert_eq!(following.call(opening).await, Ok(Answer::Done));
+        // A write of the follower, whose encryption blocks its thread; and the hub goes, as the
+        // Worker that holds it ends, while the follower asks for the lock of the tab of the leader.
+        let (blocked, release) = blocking.arm();
+        let secrets = Table {
+            room_id: s.clone(),
+            name: "secrets".to_string(),
+        };
+        let row = Row::new().with("number", 2).with("text", "a secret");
+        following.send(Request::Table(secrets, TableCall::Insert(row)));
+        blocked.await.unwrap();
+        let leading = tab_name(&LEADING);
+        let mut gone = Box::pin(following.worker.shared(&leading));
+        assert!(ready(&mut gone).is_none());
+        drop(hub.lock().unwrap().take());
+        // While the write is polled, its cut does not end: the lock of the tab of the leader does
+        // not come; once the write goes on, it comes.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let early = ready(&mut gone).is_some();
+        release.send(()).unwrap();
+        assert!(
+            !early,
+            "the lock came while the write of the other tab was polled"
+        );
+        gone.await.unwrap();
+    });
+}
+
+#[test]
 fn a_command_of_a_follower_that_does_not_decode_gets_config_with_its_id_and_its_keys_go_to_the_engine(
 ) {
     with_each_seed(false, |seed| async move {
