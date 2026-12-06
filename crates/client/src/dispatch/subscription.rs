@@ -78,16 +78,20 @@ impl Drop for Running {
 
 /// Subscribes `tab` to `watch` of `table`, with the command `id`, whose reply, with the id of the
 /// subscription, comes before its first value. The stream subscribes now, before its first read.
-/// A room that the tab does not hold is `RoomClosed`, with no subscription: checked before the
-/// stream subscribes, and again as the subscription enters the dispatcher, under the lock under
-/// which a close of the tab ends its subscriptions of the room. A tab cut meanwhile gets nothing.
+/// A room that the tab does not hold, or whose `Left` is in flight, is `RoomClosed`, with no
+/// subscription: checked as the stream subscribes and the subscription enters the dispatcher, all
+/// under the lock under which a close or the `Left` of the tab ends its subscriptions of the room
+/// (the locks of the facade and of the core come after it). A tab cut meanwhile gets nothing.
 pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch: Watch) {
     let room_id = table.room_id.clone();
+    let mut state = shared.state();
+    if state.is_cut(tab) {
+        return;
+    }
+    let client = state.client.clone();
+    let client = client.filter(|_| !state.shut_down && state.holds(&room_id, tab));
     let not_held = || ClientError::RoomClosed(room_id.clone());
-    let values = shared.client(&room_id).and_then(|client| {
-        if !shared.state().holds(&room_id, tab) {
-            return Err(not_held());
-        }
+    let values = client.ok_or_else(not_held).and_then(|client| {
         let table = client.handle(table.room_id).table(&table.name)?;
         Ok(match watch {
             Watch::Row(key) => rt::boxed(table.watch(&key).map(|row| row.map(Answer::Row))),
@@ -98,19 +102,13 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
     });
     let values = match values {
         Ok(values) => values,
-        Err(err) => return shared.reply(tab, id, Err(err)),
-    };
-    let subscription = shared.state().next_id();
-    let (watcher, start) = entered(shared, tab, room_id.clone(), subscription, values);
-    let mut state = shared.state();
-    let (held, cut) = (state.holds(&room_id, tab), state.is_cut(tab));
-    if !held || cut {
-        drop((state, watcher));
-        if !cut {
-            shared.reply(tab, id, Err(not_held()));
+        Err(err) => {
+            drop(state);
+            return shared.reply(tab, id, Err(err));
         }
-        return;
-    }
+    };
+    let subscription = state.next_id();
+    let (watcher, start) = entered(shared, tab, room_id, subscription, values);
     state.subscriptions.insert(subscription, (tab, watcher));
     drop(state);
     shared.reply(tab, id, Ok(Answer::Subscription(subscription)));
@@ -119,11 +117,10 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
 }
 
 impl State {
-    /// Whether `tab` holds `room_id`.
+    /// Whether `tab` holds `room_id`, and its notice that it left is not in flight.
     pub(super) fn holds(&self, room_id: &RoomId, tab: u64) -> bool {
-        self.rooms
-            .get(room_id)
-            .is_some_and(|tabs| tabs.contains(&tab))
+        let tabs = self.rooms.get(room_id);
+        tabs.is_some_and(|tabs| tabs.contains(&tab)) && !self.leaving.contains(&tab)
     }
 }
 

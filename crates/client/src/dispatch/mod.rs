@@ -205,7 +205,9 @@ impl Dispatcher {
     /// command on a room before the open or after the shutdown) replies at once, and so do
     /// `Watch`, `Confirm`, `Token` and `SetFreshness`. `Unwatch`, `Confirm` and `Token` change
     /// nothing for a subscription or a request that ended, or that is not of the tab. A command
-    /// of a tab that was cut, but its `Left`, does nothing and gets no reply.
+    /// of a tab that was cut, but its `Left`, does nothing and gets no reply. The open of a room
+    /// and a `Watch` of a tab whose `Left` is in flight are `RoomClosed`, so that nothing of the
+    /// tab outlives its `Left`.
     pub fn dispatch(&self, command: Command) {
         let Command { tab, id, request } = command;
         let shared = &self.shared;
@@ -216,6 +218,7 @@ impl Dispatcher {
         if state.is_cut(tab) && !matches!(request, Request::Left) {
             return;
         }
+        let leaving = state.leaving.contains(&tab);
         drop(state);
         match request {
             Request::Open(config) => shared.open(tab, id, *config),
@@ -236,6 +239,9 @@ impl Dispatcher {
                 };
                 let (room, it) = (client.handle(room_id.clone()), Arc::clone(shared));
                 match call {
+                    RoomCall::Open if leaving => {
+                        shared.reply(tab, id, Err(ClientError::RoomClosed(room_id)));
+                    }
                     RoomCall::Open => {
                         let call = it.open_room(client, room_id.clone(), tab);
                         shared.in_turn(tab, id, &room_id, call);
@@ -306,8 +312,8 @@ impl Dispatcher {
     }
 
     /// What ends once the directory of the client is of the tab, as the platform tells the open
-    /// in flight, or the last one: whether it told it, and `false` before an open, and once the
-    /// open ended without telling it.
+    /// in flight, or the last one: whether it told it (also for an open that failed after it), and
+    /// `false` before an open, and once the open ended without telling it.
     pub fn granted(&self) -> impl Future<Output = bool> + 'static {
         let granted = self.shared.state().granted.clone();
         async move {
@@ -334,7 +340,7 @@ impl Dispatcher {
     pub fn cut(&self, tab: u64) -> impl Future<Output = ()> + 'static {
         let mut state = self.shared.state();
         state.cut_tabs.insert(tab);
-        state.cut(false)
+        state.cut(Some(tab))
     }
 
     /// Cuts every command of the tabs but that of the `Open`, also an open, a close or a discard
@@ -344,7 +350,7 @@ impl Dispatcher {
     pub fn cut_others(&self) -> impl Future<Output = ()> + 'static {
         let mut state = self.shared.state();
         state.others_cut = true;
-        state.cut(true)
+        state.cut(None)
     }
 }
 
@@ -425,16 +431,16 @@ impl State {
         self.cut_tabs.contains(&tab) || (self.others_cut && self.leader != Some(tab))
     }
 
-    /// Cuts the commands in flight of the tabs cut, but those that began if not `begun`, their
-    /// subscriptions and the asks of a token to them, and gives what ends once their tasks ended.
-    fn cut(&mut self, begun: bool) -> impl Future<Output = ()> + 'static {
-        let cuts = |tab: &u64| {
-            self.cut_tabs.contains(tab) || (self.others_cut && self.leader != Some(*tab))
-        };
-        self.tokens.retain(|_, (tab, _)| !cuts(tab));
+    /// Cuts the commands in flight of `tab`, but those that began, or with none, those of every
+    /// tab but that of the `Open`, also those that began; their subscriptions and the asks of a
+    /// token to them; and gives what ends once their tasks ended.
+    fn cut(&mut self, tab: Option<u64>) -> impl Future<Output = ()> + 'static {
+        let leader = self.leader;
+        let cuts = |of: &u64| tab.map_or(leader != Some(*of), |tab| *of == tab);
+        self.tokens.retain(|_, (of, _)| !cuts(of));
         let calls = self.calls.values_mut().filter(|call| cuts(&call.tab));
-        let calls = Vec::from_iter(calls.map(|call| call.cut(begun)));
-        let watchers = self.subscriptions.values_mut().filter(|(tab, _)| cuts(tab));
+        let calls = Vec::from_iter(calls.map(|call| call.cut(tab.is_none())));
+        let watchers = self.subscriptions.values_mut().filter(|(of, _)| cuts(of));
         let watchers = Vec::from_iter(watchers.map(|(_, watcher)| watcher.end()));
         async move {
             // Each ends without a value, once its task dropped what it ran with.
@@ -561,13 +567,15 @@ impl Shared {
     }
 
     /// Marks `tab` in `state` as a tab whose notice that it left is in flight, until what it gives
-    /// is dropped: no request of a token goes to it meanwhile.
+    /// is dropped, also on a panic: no request of a token goes to it meanwhile, and then the
+    /// dispatcher forgets it.
     fn leaving(self: &Arc<Self>, state: &mut State, tab: u64) -> Undo {
         state.leaving.push(tab);
         self.undo(move |state| {
             if let Some(at) = state.leaving.iter().position(|of| *of == tab) {
                 state.leaving.swap_remove(at);
             }
+            state.forget(tab);
         })
     }
 
@@ -807,8 +815,9 @@ impl Shared {
     /// calls of the room dispatched before it ended, and before those dispatched after it. It
     /// takes the turn of the rooms that the tab holds and of those with a turn in flight, which
     /// may be of the tab, and waits for each on its own, so that a room does not wait for
-    /// another. Until it replies, no request of a token goes to the tab, and once it replies, no
-    /// notice of its subscriptions comes, and the dispatcher forgets the tab.
+    /// another. Until it replies, no request of a token goes to the tab, nor does the tab open a
+    /// room or subscribe, and once it replies, no notice of its subscriptions comes, and the
+    /// dispatcher forgets the tab, also if it panicked.
     fn left(self: &Arc<Self>, tab: u64, id: u64) {
         let Some(client) = self.state().client.clone() else {
             self.state().forget(tab);
@@ -856,12 +865,11 @@ impl Shared {
                 }
             }
         }));
-        let shared = Arc::clone(self);
         self.spawn(tab, id, async move {
+            // Once dropped, the dispatcher forgets the tab.
             let _leaving = leaving;
             let ended = futures::future::join_all(watchers);
             let (closed, _) = futures::future::join(futures::future::join_all(closes), ended).await;
-            shared.state().forget(tab);
             let closed = closed.into_iter();
             closed.collect::<Result<Vec<()>, _>>().map(|_| Answer::Done)
         });

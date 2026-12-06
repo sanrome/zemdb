@@ -111,7 +111,15 @@ async fn the_marks_of_an_open_and_of_a_tab_that_left_are_undone_once_dropped() {
     assert_eq!(shared.state().leaving, [5, 4]);
     drop((second, other));
     assert!(shared.state().leaving.is_empty());
-    // Also on a panic.
+    // Also on a panic; and once a tab no longer leaves, it is forgotten: its cut, the modes it
+    // asked for and its last command.
+    {
+        let mut state = shared.state();
+        state.cut_tabs.insert(5);
+        state.recent.insert(5, 1);
+        let modes = state.modes.entry(room("room-b")).or_default();
+        modes.insert(5, Freshness::Live);
+    }
     let shared_too = Arc::clone(shared);
     let panicked = tokio::spawn(async move {
         let _opening = shared_too.opening(&room("room-b"), 5);
@@ -119,8 +127,9 @@ async fn the_marks_of_an_open_and_of_a_tab_that_left_are_undone_once_dropped() {
         panic!("The notice panics");
     });
     assert!(panicked.await.unwrap_err().is_panic());
-    assert!(shared.state().opening.is_empty());
-    assert!(shared.state().leaving.is_empty());
+    let state = shared.state();
+    assert!(state.opening.is_empty() && state.leaving.is_empty());
+    assert!(state.cut_tabs.is_empty() && state.modes.is_empty() && state.recent.is_empty());
 }
 
 /// The replies of a dispatcher, as their tabs and their ids, in order.
@@ -268,4 +277,88 @@ async fn a_cut_of_the_other_tabs_cuts_also_what_began_and_not_the_tab_of_the_ope
     until(|| !replies.lock().unwrap().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(*replies.lock().unwrap(), [(7, 70)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_of_a_tab_does_not_wait_for_what_began_of_another_tab_cut_before() {
+    let dispatcher = dispatcher();
+    let began = Probe::default();
+    let (call, go) = began.call();
+    dispatcher.shared.in_turn(1, 10, &room("room-a"), call);
+    until(|| began.began() == 1).await;
+    let mut first = Box::pin(dispatcher.cut(1));
+    assert!(futures::poll!(&mut first).is_pending());
+    let second = tokio::time::timeout(Duration::from_secs(5), dispatcher.cut(2));
+    second.await.expect("The cut waited for another tab");
+    assert!(futures::poll!(&mut first).is_pending());
+    go.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_cut_once_its_turn_came_and_before_it_began_does_not_begin() {
+    let dispatcher = dispatcher();
+    let shared = &dispatcher.shared;
+    let a = room("room-a");
+    let first = shared.turn(&a).await;
+    let second = Probe::default();
+    let (call, _go) = second.call();
+    shared.in_turn(2, 20, &a, call);
+    // The turn of the call comes while the state is locked, from out of the tasks, so that a task
+    // takes it meanwhile, and the cut comes under that lock: once the lock is let go, the call
+    // sees its cut, and does not begin.
+    let cut = {
+        let mut state = shared.state();
+        drop(first);
+        std::thread::sleep(Duration::from_millis(100));
+        state.cut_tabs.insert(2);
+        state.cut(Some(2))
+    };
+    tokio::time::timeout(Duration::from_secs(5), cut)
+        .await
+        .unwrap();
+    assert_eq!((second.began(), second.dropped()), (0, 1));
+}
+
+/// What a call sees once it is dropped: whether its command is still in the dispatcher, and
+/// whether its end was told.
+struct Sees {
+    shared: Arc<Shared>,
+    key: u64,
+    seen: Arc<Mutex<Option<(bool, bool)>>>,
+}
+
+impl Drop for Sees {
+    fn drop(&mut self) {
+        let state = self.shared.state();
+        let call = state.calls.get(&self.key);
+        let told = call.is_some_and(|call| call.ended.clone().now_or_never().is_some());
+        *self.seen.lock().unwrap() = Some((call.is_some(), told));
+    }
+}
+
+#[tokio::test]
+async fn a_command_cut_leaves_the_dispatcher_once_its_call_was_dropped_and_then_tells_its_end() {
+    let dispatcher = dispatcher();
+    let shared = &dispatcher.shared;
+    let seen = Arc::new(Mutex::new(None));
+    let (it, seen_by) = (Arc::clone(shared), Arc::clone(&seen));
+    shared.spawn_call(1, 10, move |key| {
+        let sees = Sees {
+            shared: it,
+            key,
+            seen: seen_by,
+        };
+        async move {
+            let _sees = sees;
+            std::future::pending::<Outcome>().await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.cut(1))
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), Some((true, false)));
+    assert!(shared.state().calls.is_empty());
 }

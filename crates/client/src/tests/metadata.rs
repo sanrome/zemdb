@@ -68,8 +68,8 @@ async fn a_store_holds_the_lock_of_its_directory_from_its_open_to_its_close() {
     assert!(freed(&dir).await);
 }
 
-/// An open tells that the directory is of its store once it has its lock, and one refused for a
-/// directory that another store holds does not.
+/// An open tells that the directory is of its store once it has its lock, before it goes on, and
+/// one refused for a directory that another store holds does not.
 #[wasm_bindgen_test]
 async fn an_open_tells_once_it_has_the_lock_of_its_directory_and_one_refused_does_not() {
     use crate::dispatch::Granted;
@@ -87,10 +87,15 @@ async fn an_open_tells_once_it_has_the_lock_of_its_directory_and_one_refused_doe
     let early = rt::timeout(Duration::from_millis(200), opening.as_mut()).await;
     assert!(early.is_err(), "the open did not wait for the lock");
     assert_eq!(told.try_recv(), Err(TryRecvError::Empty));
+    // Told once it has the lock, before it goes on: here, held back as a close holds it back.
+    let closing = store.in_flight.write().await;
     holder.release().await;
+    let held_back = rt::timeout(Duration::from_millis(200), opening.as_mut()).await;
+    assert!(held_back.is_err(), "the open did not wait for the close");
+    assert_eq!(told.try_recv(), Ok(()));
+    drop(closing);
     let opened = rt::timeout(LATE, opening).await;
     opened.expect("the open did not come").unwrap();
-    assert_eq!(told.try_recv(), Ok(()));
     store.close().await;
     assert!(freed(&dir).await);
 }

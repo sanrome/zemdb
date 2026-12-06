@@ -72,6 +72,8 @@ struct TestPlatform {
     /// Whether an open tells that the directory is of the tab once it came, before it opens the
     /// client, as the store tells it once it has the lock of its directory.
     tells: bool,
+    /// Held by the test while an open whose directory came must wait to open the client.
+    opens: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TestPlatform {
@@ -84,6 +86,7 @@ impl TestPlatform {
             gate: Arc::default(),
             stops: false,
             tells: true,
+            opens: Arc::default(),
         }
     }
 
@@ -126,6 +129,7 @@ impl Platform for TestPlatform {
         if self.tells {
             granted.tell();
         }
+        drop(self.opens.lock().await);
         let dir = Path::new(&config.directory);
         let storage = TestEngine::new(DiskStorageEngine::new(options(dir))?);
         *self.engine.lock().unwrap() = Some(storage.clone());
@@ -1245,6 +1249,46 @@ async fn a_discard_tells_each_other_tab_of_the_room_before_the_replies_to_the_ne
     assert!(!is_open(&mut page, &room_id).await);
 }
 
+/// A discard that fails tells each other tab before its reply, as one that does not, and leaves
+/// the room out of the client, as the facade leaves it, and of no tab.
+#[tokio::test]
+async fn a_discard_that_fails_tells_each_other_tab_and_leaves_the_room_of_no_tab() {
+    let (server, room_id) = notes().await;
+    let dir = tempdir().unwrap();
+    let (mut page, platform, _) = opened(&server, dir.path()).await;
+    for tab in [1, 2, 3] {
+        open_room(&mut page, tab, &room_id).await;
+    }
+    let error = std::io::Error::other("Injected");
+    platform
+        .engine()
+        .fail_next("delete_room", StorageError::Io(error));
+    let discarding = page.send(1, on_room(&room_id, RoomCall::Discard));
+    let discarded = page.reply(discarding).await.result;
+    let failed = matches!(discarded, Err(ClientError::Storage(_)));
+    assert!(failed, "{discarded:?}");
+    let released = |tab| Notice::Released {
+        tab,
+        room_id: room_id.clone(),
+    };
+    let mut notices = vec![page.notice().await, page.notice().await];
+    notices.sort_by_key(|notice| match notice {
+        Notice::Released { tab, .. } => *tab,
+        notice => panic!("{notice:?}"),
+    });
+    assert_eq!(notices, [released(2), released(3)]);
+    for tab in [2, 3] {
+        assert!(page.logged_notice(&released(tab)) < page.logged_reply(discarding));
+    }
+    assert!(!is_open(&mut page, &room_id).await);
+    let not_held = Err(ClientError::RoomClosed(room_id.clone()));
+    for tab in [1, 2, 3] {
+        let closed = page.call(tab, on_room(&room_id, RoomCall::Close)).await;
+        assert_eq!(closed, not_held, "{tab}");
+    }
+    assert!(page.no_notice().await);
+}
+
 /// The status of `room_id`, as another tab asks for it.
 async fn status_of(page: &mut Page, room_id: &RoomId) -> RoomStatus {
     match page.call(99, on_room(room_id, RoomCall::Status)).await {
@@ -1954,6 +1998,40 @@ async fn a_watch_of_a_tab_that_does_not_hold_its_room_is_room_closed_without_a_s
     let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
     assert_eq!(subscription_of(&page.notice().await), all);
     assert_eq!(watches(&mut page, &room_id).await, 1);
+}
+
+/// A tab whose `Left` waits for the turn of its room, which it still holds meanwhile, neither
+/// subscribes nor opens a room: its `Watch` and its open are `RoomClosed`, and once the `Left`
+/// replied, nothing of the tab is left.
+#[tokio::test(start_paused = true)]
+async fn a_tab_whose_left_is_in_flight_neither_subscribes_nor_opens_a_room() {
+    let server = TestServer::new();
+    let [a, b] = [
+        notes_in(&server, "room-a").await,
+        notes_in(&server, "room-b").await,
+    ];
+    let dir = tempdir().unwrap();
+    let (mut page, _, client_id) = asking(&server, dir.path()).await;
+    for tab in [1, 2] {
+        open_asking(&mut page, &client_id, tab, &a).await;
+    }
+    // Tab 2 opens A again, and holds the answer to its request: the turn of A stays taken. Tab 1
+    // leaves meanwhile, and then subscribes to A and opens B.
+    let opening = page.send(2, on_room(&a, RoomCall::Open));
+    let (asked_tab, request, _) = asked(&mut page, &client_id).await;
+    assert_eq!(asked_tab, 2);
+    let left = page.send(1, Request::Left);
+    let closed = |room_id: &RoomId| Err(ClientError::RoomClosed(room_id.clone()));
+    let watched = page.call(1, watch(&a, Watch::Rows(Scan::new()))).await;
+    assert_eq!(watched, closed(&a));
+    assert_eq!(page.call(1, on_room(&b, RoomCall::Open)).await, closed(&b));
+    assert!(!page.has_replied(left));
+    answer(&mut page, 2, request, &token(&client_id, &a)).await;
+    assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+    assert_eq!(page.reply(left).await.result, Ok(Answer::Done));
+    assert_eq!(watches(&mut page, &a).await, 0);
+    assert!(!is_open(&mut page, &b).await);
+    assert!(page.no_notice().await);
 }
 
 #[tokio::test]
@@ -3174,12 +3252,16 @@ async fn the_dispatcher_tells_that_the_directory_is_of_its_tab_once_its_platform
     let opened = page.reply(opening).await.result;
     assert!(matches!(opened, Err(ClientError::InUse(_))), "{opened:?}");
     assert!(!granted().await);
-    // The next one, once its directory came.
+    // The next one, once its directory came, before it opens the client.
     let opening = page.send(TAB, open(dir.path()));
     let mut told = pin!(granted());
     assert!(tokio::time::timeout(a_while, told.as_mut()).await.is_err());
+    let opens = platform.opens.lock().await;
     drop(gate);
-    assert!(told.await);
+    let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+    assert!(told.expect("Not told before the client opened"));
+    assert!(!page.has_replied(opening));
+    drop(opens);
     let opened = page.reply(opening).await.result;
     assert_eq!(opened, Ok(Answer::ClientId(platform.opened().client_id())));
     assert!(granted().await);

@@ -216,8 +216,10 @@ async fn a_request_whose_tab_is_cut_goes_to_the_next_one_at_once_and_without_one
     dispatcher.dispatch(answer(1, asks[0].1, Some("v1.cut")));
     dispatcher.dispatch(answer(2, asks[1].1, Some("v1.second")));
     assert_eq!(soon(asking).await.unwrap(), Ok("v1.second".to_string()));
-    // A tab asked before, beyond its 5 s, that is cut changes nothing: the one asked last may
-    // still answer.
+    // A tab asked before, beyond its 5 s, that is cut asks no other one: the one asked last still
+    // has its 5 s. Tab 4 holds the room too, and has no last command.
+    let tabs = HashSet::from([1, 2, 3, 4]);
+    dispatcher.shared.state().rooms.insert(a.clone(), tabs);
     let sent = asked(&notices).len();
     let asking = {
         let (tokens, client_id, a) = (tokens.clone(), client_id.clone(), a.clone());
@@ -231,12 +233,19 @@ async fn a_request_whose_tab_is_cut_goes_to_the_next_one_at_once_and_without_one
         .unwrap();
     idle().await;
     assert_eq!(asked(&notices).len(), sent + 2);
-    // And the last one cut, with no other, ends it without a token, at once.
+    // The one asked last cut, the next one is asked at once; and the last one cut, with no other,
+    // ends it without a token, at once.
     tokio::time::timeout(Duration::from_secs(1), dispatcher.cut(3))
         .await
         .unwrap();
+    idle().await;
+    let asks = Vec::from_iter(asked(&notices).into_iter().skip(sent));
+    assert_eq!(Vec::from_iter(asks.iter().map(|ask| ask.0)), [2, 3, 4]);
+    tokio::time::timeout(Duration::from_secs(1), dispatcher.cut(4))
+        .await
+        .unwrap();
     assert!(soon(asking).await.unwrap().is_err());
-    assert_eq!(asked(&notices).len(), sent + 2);
+    assert_eq!(asked(&notices).len(), sent + 3);
     assert!(dispatcher.shared.state().tokens.is_empty());
 }
 
