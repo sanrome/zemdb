@@ -1585,6 +1585,18 @@ fn a_tab_in_memory_that_ends_before_its_grant_is_told_never_gets_it_and_the_orig
 
 #[test]
 fn each_seed_in_memory_is_bounded_on_the_real_clock_also_with_the_clock_paused() {
+    let failure = |test: &dyn Fn()| {
+        let failed = std::panic::catch_unwind(AssertUnwindSafe(test)).unwrap_err();
+        *failed.downcast::<String>().unwrap()
+    };
+    // A seed that fails makes the test fail with the seed, and with why.
+    let fails = failure(&|| {
+        with_each_seed(false, |seed| async move {
+            assert!(seed != 5, "on purpose");
+        });
+    });
+    let said = fails.starts_with("With the seed 5: ") && fails.contains("on purpose");
+    assert!(said, "{fails}");
     // A wait longer than the bound on the paused clock takes no time, and does not fail.
     let waited = with_each_seed(true, |seed| async move {
         tokio::time::sleep(2 * PER_SEED).await;
@@ -1592,13 +1604,11 @@ fn each_seed_in_memory_is_bounded_on_the_real_clock_also_with_the_clock_paused()
     });
     assert_eq!(waited, SEEDS.collect::<Vec<_>>());
     // A seed that only yields, which never lets the paused clock advance, and one that blocks its
-    // thread, fail with the seed once the bound passed.
-    let (bound, stop) = (Duration::from_millis(200), Arc::new(AtomicBool::new(false)));
-    let hung = |test: &dyn Fn()| {
-        let failed = std::panic::catch_unwind(AssertUnwindSafe(test)).unwrap_err();
-        *failed.downcast::<String>().unwrap()
-    };
-    let spins = hung(&|| {
+    // thread, fail with the seed once the bound passed; each, until the test lets it go.
+    let bound = Duration::from_millis(200);
+    let (stop, release) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let started = std::time::Instant::now();
+    let spins = failure(&|| {
         with_each_seed_within(bound, true, |_| {
             let stop = Arc::clone(&stop);
             async move {
@@ -1609,13 +1619,22 @@ fn each_seed_in_memory_is_bounded_on_the_real_clock_also_with_the_clock_paused()
         });
     });
     stop.store(true, Ordering::Relaxed);
-    let blocks = hung(&|| {
-        with_each_seed_within(bound, false, |_| async move {
-            std::thread::sleep(2 * bound);
+    let blocks = failure(&|| {
+        with_each_seed_within(bound, false, |_| {
+            let release = Arc::clone(&release);
+            async move {
+                while !release.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
         });
     });
+    release.store(true, Ordering::Relaxed);
     let failed = format!("With the seed 0: it did not end within {bound:?}");
     assert_eq!((spins, blocks), (failed.clone(), failed));
+    // Each, within its own bound: far from that of the tests.
+    let took = started.elapsed();
+    assert!(took < PER_SEED, "{took:?}");
 }
 
 #[tokio::test]
