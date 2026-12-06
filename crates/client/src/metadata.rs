@@ -12,7 +12,7 @@ use zemdb_core::{RoomId, Schema, SchemaId};
 use zemdb_storage::files::{FileTaken, PlatformFiles, RoomFile, RoomFiles};
 
 use crate::directory_lock::{self, DirectoryLock};
-use crate::dispatch::Cut;
+use crate::dispatch::{Cut, Granted};
 use crate::rt::{self, MaybeSend};
 use crate::ClientConcurrencyBounds;
 
@@ -125,6 +125,8 @@ pub struct FileMetadata<F: RoomFiles = PlatformFiles> {
     wait: bool,
     /// What makes the next open stop waiting for the lock of the directory, in WebAssembly.
     cut: Mutex<Option<Cut>>,
+    /// What the next open tells once it has the lock of the directory, in WebAssembly.
+    granted: Mutex<Option<Granted>>,
     /// Held for reading by each operation through all its attempts, and by an open from the lock
     /// of the directory until the store keeps it, and for writing by `close`, which so waits for
     /// them, also for one between two attempts.
@@ -187,6 +189,7 @@ impl<F: RoomFiles> FileMetadata<F> {
             released_by: Mutex::default(),
             wait: false,
             cut: Mutex::default(),
+            granted: Mutex::default(),
             in_flight: tokio::sync::RwLock::default(),
         }
     }
@@ -207,6 +210,14 @@ impl<F: RoomFiles> FileMetadata<F> {
     #[cfg(target_arch = "wasm32")]
     pub fn stop_waiting(mut self, cut: Cut) -> Self {
         self.cut = Mutex::new(Some(cut));
+        self
+    }
+
+    /// The store, whose next open tells `granted` once it has the lock of its directory, before
+    /// it touches any file of it: so a dispatcher knows that the directory is of its tab.
+    #[cfg(target_arch = "wasm32")]
+    pub fn on_locked(mut self, granted: Granted) -> Self {
+        self.granted = Mutex::new(Some(granted));
         self
     }
 
@@ -383,7 +394,13 @@ async fn device(files: &impl RoomFiles, dir: &Path) -> io::Result<u128> {
 impl<F: RoomFiles> MetadataStore for FileMetadata<F> {
     async fn open(&self) -> io::Result<u128> {
         let cut = self.cut.lock().ok().and_then(|mut cut| cut.take());
-        let (directory, taken_at) = directory_lock::lock(&self.dir, self.wait, cut).await?;
+        let granted = self
+            .granted
+            .lock()
+            .ok()
+            .and_then(|mut granted| granted.take());
+        let (directory, taken_at) =
+            directory_lock::lock(&self.dir, self.wait, cut, granted).await?;
         // Once it has the lock, a close waits until the store keeps it, or released it.
         let _opening = self.in_flight.read().await;
         let until = taken_at.and_then(|taken_at| taken_at.checked_add(RELEASE_WAIT));

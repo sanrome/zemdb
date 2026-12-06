@@ -1,30 +1,46 @@
 //! The subscriptions of `watch` of a dispatcher: a task per subscription reads its stream and
 //! publishes each value as a notice to its tab, and does not read the next one until the tab
 //! confirms it, so that a subscription has at most one value in flight, and its stream keeps the
-//! last one meanwhile.
+//! last one meanwhile. A subscription is of a room that its tab holds, and ends once the tab
+//! closes the room.
 
 use futures::future::{FutureExt, Shared as Ended};
 use futures::stream::StreamExt;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::oneshot;
+use zemdb_core::RoomId;
 
-use super::{Answer, Notice, Outcome, Shared, Table, Watch};
+use super::{Answer, Notice, Outcome, Shared, State, Table, Watch};
 use crate::rt::{self, BoxStream};
+use crate::ClientError;
 
 /// A subscription in the dispatcher, until its task ended, also once an `Unwatch` or the notice
 /// that its tab left cut it.
 pub(super) struct Watcher {
+    /// The room it reads.
+    pub(super) room_id: RoomId,
     /// Confirms the value in flight, if any, until the task is cut.
     pub(super) confirm: Option<oneshot::Sender<()>>,
     /// Whether its task was cut.
     cut: bool,
+    /// Ends the subscription as the end of its stream would, once its tab closed its room.
+    close: Option<oneshot::Sender<()>>,
     task: rt::Task<()>,
     /// What ends once its task ended, as many times as it is waited for.
     ended: Ended<oneshot::Receiver<()>>,
 }
 
 impl Watcher {
+    /// Ends the subscription as the end of its stream does: once its value in flight, if any, is
+    /// confirmed, its task reads nothing more and publishes its end.
+    pub(super) fn close(&mut self) {
+        if let Some(close) = self.close.take() {
+            // A task that ended meanwhile does not take it.
+            let _ = close.send(());
+        }
+    }
+
     /// Cuts the task of the subscription now, if it was not cut, and gives what ends once it
     /// ended: no notice of the subscription comes afterwards.
     pub(super) fn end(&mut self) -> impl Future<Output = ()> + Send + 'static {
@@ -62,8 +78,20 @@ impl Drop for Running {
 
 /// Subscribes `tab` to `watch` of `table`, with the command `id`, whose reply, with the id of the
 /// subscription, comes before its first value. The stream subscribes now, before its first read.
+/// A room that the tab does not hold, or whose `Left` is in flight, is `RoomClosed`, with no
+/// subscription: checked as the stream subscribes and the subscription enters the dispatcher, all
+/// under the lock under which a close or the `Left` of the tab ends its subscriptions of the room
+/// (the locks of the facade and of the core come after it). A tab cut meanwhile gets nothing.
 pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch: Watch) {
-    let values = shared.client(&table.room_id).and_then(|client| {
+    let room_id = table.room_id.clone();
+    let mut state = shared.state();
+    if state.is_cut(tab) {
+        return;
+    }
+    let client = state.client.clone();
+    let client = client.filter(|_| !state.shut_down && state.holds(&room_id, tab));
+    let not_held = || ClientError::RoomClosed(room_id.clone());
+    let values = client.ok_or_else(not_held).and_then(|client| {
         let table = client.handle(table.room_id).table(&table.name)?;
         Ok(match watch {
             Watch::Row(key) => rt::boxed(table.watch(&key).map(|row| row.map(Answer::Row))),
@@ -74,28 +102,39 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
     });
     let values = match values {
         Ok(values) => values,
-        Err(err) => return shared.reply(tab, id, Err(err)),
+        Err(err) => {
+            drop(state);
+            return shared.reply(tab, id, Err(err));
+        }
     };
-    let subscription = shared.state().next_id();
-    let (watcher, start) = entered(shared, tab, subscription, values);
-    shared
-        .state()
-        .subscriptions
-        .insert(subscription, (tab, watcher));
+    let subscription = state.next_id();
+    let (watcher, start) = entered(shared, tab, room_id, subscription, values);
+    state.subscriptions.insert(subscription, (tab, watcher));
+    drop(state);
     shared.reply(tab, id, Ok(Answer::Subscription(subscription)));
     // A subscription ended meanwhile does not take it.
     let _ = start.send(());
 }
 
-/// The subscription `subscription` of `tab` to `values`, with its task, which starts once what it
-/// gives besides is sent.
+impl State {
+    /// Whether `tab` holds `room_id`, and its notice that it left is not in flight.
+    pub(super) fn holds(&self, room_id: &RoomId, tab: u64) -> bool {
+        let tabs = self.rooms.get(room_id);
+        tabs.is_some_and(|tabs| tabs.contains(&tab)) && !self.leaving.contains(&tab)
+    }
+}
+
+/// The subscription `subscription` of `tab` to `values` of `room_id`, with its task, which starts
+/// once what it gives besides is sent.
 pub(super) fn entered(
     shared: &Arc<Shared>,
     tab: u64,
+    room_id: RoomId,
     subscription: u64,
     values: BoxStream<'static, Outcome>,
 ) -> (Watcher, oneshot::Sender<()>) {
     let ((start, started), (ended, end)) = (oneshot::channel(), oneshot::channel());
+    let (close, closed) = oneshot::channel();
     let running = Running {
         shared: Arc::clone(shared),
         subscription,
@@ -103,22 +142,44 @@ pub(super) fn entered(
         _ended: ended,
     };
     let watcher = Watcher {
+        room_id,
         confirm: None,
         cut: false,
-        task: rt::spawn(run(running, tab, started)),
+        close: Some(close),
+        task: rt::spawn(run(running, tab, started, closed)),
         ended: end.shared(),
     };
     (watcher, start)
 }
 
 /// Publishes to `tab`, once `started`, each value of its subscription, once the tab confirmed the
-/// one before, and then the end of its stream.
-async fn run(mut running: Running, tab: u64, started: oneshot::Receiver<()>) {
+/// one before, and then the end of its stream, or of the subscription once `closed`.
+async fn run(
+    mut running: Running,
+    tab: u64,
+    started: oneshot::Receiver<()>,
+    closed: oneshot::Receiver<()>,
+) {
     let subscription = running.subscription;
     if started.await.is_err() {
         return;
     }
-    while let Some(value) = running.values.next().await {
+    // Only a close ends it so: a watcher dropped cuts its task.
+    let closed = closed.then(|closed| async move {
+        if closed.is_err() {
+            std::future::pending::<()>().await;
+        }
+    });
+    let mut closed = std::pin::pin!(closed);
+    loop {
+        let value = tokio::select! {
+            biased;
+            () = &mut closed => None,
+            value = running.values.next() => value,
+        };
+        let Some(value) = value else {
+            break;
+        };
         let (confirm, confirmed) = oneshot::channel();
         match running.shared.state().subscriptions.get_mut(&subscription) {
             Some((_, watcher)) if !watcher.cut => watcher.confirm = Some(confirm),

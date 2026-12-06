@@ -8,7 +8,8 @@
 //! little-endian, and no bytes left over), so that one whose request does not decode still gives
 //! its tab and its id, which its error goes to. A message is its `Message` with the same options.
 //! The bytes depend on the build (the order of the variants and of the fields of what they
-//! carry), and nothing versions them: the page and its Worker are of one build.
+//! carry), and nothing versions them between the page and its Worker, of one build; between the
+//! Workers of two tabs, [`TABS_PROTOCOL_VERSION`] does.
 //!
 //! What a command says reserves nothing before it is checked against its limits: its length,
 //! against [`MAX_COMMAND_BYTES`], before anything of it is read; the length of a string, against
@@ -25,6 +26,12 @@ use bincode::Options;
 use zemdb_core::MAX_MESSAGE_SIZE;
 
 use super::{Command, Message};
+
+/// The version of the protocol between the Workers of the tabs, whose messages carry the bytes of
+/// this codec: it goes up by hand whenever the bytes of any command or message change, so that
+/// two tabs of builds whose codecs differ, during a deploy, send each other nothing more than the
+/// fixed header that names it. Between a page and its Worker, of one build, it does not go.
+pub const TABS_PROTOCOL_VERSION: u32 = 1;
 
 /// The most bytes of a command: twice a message of the protocol, for a row whose values take a
 /// whole message, with the names of its columns. A longer one does not decode.

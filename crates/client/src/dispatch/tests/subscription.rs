@@ -1,6 +1,6 @@
 use super::*;
 use crate::dispatch::{
-    Command, Cut, DispatchConfig, Dispatcher, Message, PageTokens, Platform, Request,
+    Command, Cut, DispatchConfig, Dispatcher, Granted, Message, PageTokens, Platform, Request,
 };
 use crate::{ClientError, ZemdbClient};
 use async_trait::async_trait;
@@ -20,6 +20,7 @@ impl Platform for Closed {
         _: DispatchConfig,
         _: PageTokens,
         _: Cut,
+        _: Granted,
     ) -> Result<ZemdbClient, ClientError> {
         Err(ClientError::Config("No client".to_string()))
     }
@@ -37,12 +38,16 @@ fn noticing() -> (Dispatcher, Arc<Mutex<Vec<Notice>>>) {
     (dispatcher, notices)
 }
 
+fn room() -> RoomId {
+    RoomId::new("room-a").unwrap()
+}
+
 /// Enters a subscription of `tab` to `values` in `shared`, as a watch enters it, and gives its id
 /// and what starts its task.
 fn subscribed(shared: &Arc<Shared>, tab: u64, values: Vec<Outcome>) -> (u64, oneshot::Sender<()>) {
     let subscription = shared.state().next_id();
     let values = futures::stream::iter(values).boxed();
-    let (watcher, start) = entered(shared, tab, subscription, values);
+    let (watcher, start) = entered(shared, tab, room(), subscription, values);
     shared
         .state()
         .subscriptions
@@ -153,6 +158,58 @@ async fn a_subscription_cut_stays_until_its_task_ended_and_its_end_is_waited_for
 }
 
 #[tokio::test]
+async fn a_subscription_closed_ends_as_its_stream_once_its_value_in_flight_is_confirmed() {
+    let (dispatcher, notices) = noticing();
+    let shared = &dispatcher.shared;
+    let close = |subscription| {
+        let mut state = shared.state();
+        state
+            .subscriptions
+            .get_mut(&subscription)
+            .unwrap()
+            .1
+            .close();
+    };
+    let ended = |subscription| Notice::Ended {
+        tab: 1,
+        subscription,
+    };
+    // Without a value in flight, its end comes at once, and the rest of its stream does not.
+    let dropped = Arc::new(AtomicBool::new(false));
+    let subscription = shared.state().next_id();
+    let values = Told(Arc::clone(&dropped)).boxed();
+    let (watcher, start) = entered(shared, 1, room(), subscription, values);
+    shared
+        .state()
+        .subscriptions
+        .insert(subscription, (1, watcher));
+    start.send(()).unwrap();
+    close(subscription);
+    until(|| shared.state().subscriptions.is_empty()).await;
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(*notices.lock().unwrap(), [ended(subscription)]);
+    // With one, once it is confirmed, and the values after it do not come.
+    let values = vec![Ok(Answer::Done), Ok(Answer::Done)];
+    let (subscription, start) = subscribed(shared, 1, values);
+    start.send(()).unwrap();
+    until(|| notices.lock().unwrap().len() == 2).await;
+    close(subscription);
+    idle().await;
+    assert_eq!(notices.lock().unwrap().len(), 2);
+    assert_eq!(shared.state().subscriptions.len(), 1);
+    let confirm = Request::Confirm(subscription);
+    dispatcher.dispatch(Command {
+        tab: 1,
+        id: 0,
+        request: confirm,
+    });
+    until(|| shared.state().subscriptions.is_empty()).await;
+    idle().await;
+    assert_eq!(notices.lock().unwrap().len(), 3);
+    assert_eq!(notices.lock().unwrap()[2], ended(subscription));
+}
+
+#[tokio::test]
 async fn a_subscription_whose_publish_panics_leaves_the_dispatcher() {
     let dispatcher = Dispatcher::new(Closed, |message| {
         if let Message::Notice(Notice::Value { .. }) = message {
@@ -191,7 +248,7 @@ async fn the_end_of_a_subscription_comes_once_it_left_the_dispatcher_and_its_str
         let dropped = Arc::new(AtomicBool::new(false));
         let subscription = shared.state().next_id();
         let values = Told(Arc::clone(&dropped)).boxed();
-        let (watcher, start) = entered(shared, 1, subscription, values);
+        let (watcher, start) = entered(shared, 1, room(), subscription, values);
         shared
             .state()
             .subscriptions
