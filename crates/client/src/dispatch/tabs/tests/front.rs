@@ -162,14 +162,18 @@ fn a_room_opened_twice_is_in_the_registry_once_and_leaves_with_its_close_its_dis
     assert!(test.publish(released(&room_a)).is_empty());
     assert!(test.publish(released(&room("room-c"))).is_empty());
     assert_eq!(test.rooms(), HashSet::from([room_b.clone()]));
-    // Its mode, once it answers well, also of a room that is closed; and a `Shutdown` closes them
-    // all.
+    // Its mode, once it answers well, also of a room that is closed; and a `Shutdown`, whatever it
+    // answers, closes them all.
     let mode = |freshness| Request::Room(room_a.clone(), RoomCall::SetFreshness(freshness));
     let refused = test.send(mode(Freshness::Live)).unwrap();
     test.answer(refused, Err(ClientError::Config("not open".to_string())));
     let manual = test.send(mode(Freshness::Manual));
     assert!(test.front.state().modes.is_empty());
     test.answer(manual.unwrap(), Ok(Answer::Done));
+    let failed = test.send(Request::Shutdown).unwrap();
+    test.answer(failed, Err(ClientError::Storage("disk".to_string())));
+    assert!(test.rooms().is_empty());
+    test.open(&room_b, Ok(Answer::Done));
     let shutdown = test.send(Request::Shutdown).unwrap();
     test.answer(shutdown, Ok(Answer::Done));
     assert!(test.rooms().is_empty());
@@ -304,4 +308,17 @@ async fn a_request_of_a_token_is_kept_as_long_as_the_client_waits_for_its_answer
     assert_eq!(test.send(Request::Token(second, None)), None);
     assert_eq!(test.front.state().tokens.len(), 1);
     assert!(test.front.state().tokens.contains_key(&third));
+    // Without another request that comes, one whose client stopped waiting for it does not go on
+    // either, an hour after it came.
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let page = test.page.lock().unwrap().len();
+    assert_eq!(test.send(Request::Token(third, None)), None);
+    let replies = test.page.lock().unwrap()[page..].to_vec();
+    let done = Message::Reply(Reply {
+        tab: PAGE,
+        id: test.last,
+        result: Ok(Answer::Done),
+    });
+    assert_eq!(replies, [done]);
+    assert!(test.front.state().tokens.is_empty());
 }

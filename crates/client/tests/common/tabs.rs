@@ -1,14 +1,21 @@
 //! The channels and the locks of the Workers of an origin, in memory, as the browser has them for
-//! the protocol between the tabs: a `BroadcastChannel` delivers what one sends to every other
-//! channel of its name open at that moment, in the order each sends it, and the Web Locks grant
-//! the queue of each lock in its order, a request in shared mode only while no agent holds the
-//! lock in exclusive mode, and release the locks of an agent that ends.
+//! the protocol between the tabs, and promising no more than it: a `BroadcastChannel` delivers what
+//! one sends to every other channel of its name open at that moment, in the order of each sender,
+//! but with no order between senders nor with the grant of a lock; the Web Locks grant the queue
+//! of each lock in its order, a request in shared mode only while no agent holds the lock in
+//! exclusive mode, and release the locks of an agent that ends.
+//!
+//! What is sent, and the grant of what is asked for, come from a task of Tokio of the origin, one
+//! at a time, in an order that a generator of the test picks (each sender in its order, and each
+//! lock in its order): a test that fails with one seed of its generator fails again with it. A
+//! channel gives of each message the bytes that the reader of the browser copies of it
+//! ([`tab_message_reads`]).
 
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{oneshot, Notify};
-use zemdb_client::dispatch::{Channel, Channels, Locks, Received};
+use zemdb_client::dispatch::{tab_message_reads, Channel, Channels, Locks, Received};
 use zemdb_client::ClientError;
 
 /// An origin of the browser, whose agents ([`TestTab`]) open channels and take locks.
@@ -16,24 +23,31 @@ pub struct TestBrowser<B> {
     origin: Arc<Mutex<Origin<B>>>,
 }
 
-impl<B> Default for TestBrowser<B> {
-    fn default() -> Self {
-        Self {
-            origin: Arc::new(Mutex::new(Origin {
-                last: 0,
-                ended: HashSet::new(),
-                channels: HashMap::new(),
-                locks: HashMap::new(),
-            })),
-        }
+/// What picks a number below the one it is given: the next delivery or grant, and how long the
+/// origin waits for it.
+pub type Pick = Box<dyn FnMut(u64) -> u64 + Send>;
+
+impl<B: Clone + Send + 'static> TestBrowser<B> {
+    /// An origin whose deliveries and grants `pick` orders, from a task of the runtime of Tokio of
+    /// the test.
+    pub fn new(pick: Pick) -> Self {
+        let queued = Arc::new(Notify::new());
+        let origin = Arc::new(Mutex::new(Origin {
+            last: 0,
+            ended: HashSet::new(),
+            channels: HashMap::new(),
+            locks: HashMap::new(),
+            wires: BTreeMap::new(),
+            grants: BTreeMap::new(),
+            pick,
+            queued: Arc::clone(&queued),
+        }));
+        tokio::spawn(pump(Arc::downgrade(&origin), queued));
+        Self { origin }
     }
 }
 
 impl<B> TestBrowser<B> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// A new agent of the origin: the Worker of a tab.
     pub fn tab(&self) -> TestTab<B> {
         let agent = lock(&self.origin).next_id();
@@ -52,6 +66,19 @@ impl<B> TestBrowser<B> {
             .filter(|open| open.name == name)
             .count()
     }
+
+    /// How many requests wait in the queue of the lock of `name`.
+    pub fn queued(&self, name: &str) -> usize {
+        let origin = lock(&self.origin);
+        origin.locks.get(name).map_or(0, |lock| lock.queue.len())
+    }
+
+    /// Once all that was sent came, and all that was granted was told.
+    pub async fn flush(&self) {
+        while lock(&self.origin).pending() {
+            tokio::task::yield_now().await;
+        }
+    }
 }
 
 struct Origin<B> {
@@ -63,9 +90,19 @@ struct Origin<B> {
     channels: HashMap<u64, Open<B>>,
     /// The locks, by their names.
     locks: HashMap<String, Lock>,
+    /// What was sent and did not come yet, by the ids of its sender and its receiver, each in the
+    /// order of its sender.
+    wires: BTreeMap<(u64, u64), VecDeque<Received<B>>>,
+    /// The grants not told yet, by the names of their locks, each in its order: the agent of each,
+    /// and what tells it.
+    grants: BTreeMap<String, VecDeque<(u64, oneshot::Sender<()>)>>,
+    /// What picks the next delivery or grant, and how long to wait for it.
+    pick: Pick,
+    /// What wakes the task that delivers and grants.
+    queued: Arc<Notify>,
 }
 
-/// A channel open: its name, its agent, what it received and the test did not take yet, and what
+/// A channel open: its name, its agent, what came to it and the test did not take yet, and what
 /// wakes the test that waits for it.
 struct Open<B> {
     name: String,
@@ -96,14 +133,76 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Delivers what was sent, and tells what was granted, one at a time, while the origin is there:
+/// each a few yields of its runtime after the one before, so that the tasks of the test run in
+/// between, in an order that the generator of the origin picks.
+async fn pump<B: Send + 'static>(origin: Weak<Mutex<Origin<B>>>, queued: Arc<Notify>) {
+    loop {
+        let woken = queued.notified();
+        let yields = match origin.upgrade() {
+            None => return,
+            Some(origin) => {
+                let mut origin = lock(&origin);
+                origin.pending().then(|| (origin.pick)(3))
+            }
+        };
+        let Some(yields) = yields else {
+            woken.await;
+            continue;
+        };
+        for _ in 0..yields {
+            tokio::task::yield_now().await;
+        }
+        match origin.upgrade() {
+            None => return,
+            Some(origin) => lock(&origin).step(),
+        }
+    }
+}
+
 impl<B> Origin<B> {
     fn next_id(&mut self) -> u64 {
         self.last += 1;
         self.last
     }
 
+    fn pending(&self) -> bool {
+        !self.wires.is_empty() || !self.grants.is_empty()
+    }
+
+    /// Delivers the next message of one sender to one receiver, if the receiver is still open, or
+    /// tells the next grant of one lock, whichever the generator picks.
+    fn step(&mut self) {
+        let wires = self.wires.len() as u64;
+        let at = (self.pick)(wires + self.grants.len() as u64);
+        if at < wires {
+            let key = *self.wires.keys().nth(at as usize).unwrap();
+            let wire = self.wires.get_mut(&key).unwrap();
+            let message = wire.pop_front().unwrap();
+            if wire.is_empty() {
+                self.wires.remove(&key);
+            }
+            // To a receiver closed meanwhile, it does not come.
+            if let Some(open) = self.channels.get_mut(&key.1) {
+                open.queue.push_back(message);
+                open.arrived.notify_one();
+            }
+        } else {
+            let at = (at - wires) as usize;
+            let name = self.grants.keys().nth(at).unwrap().clone();
+            let grants = self.grants.get_mut(&name).unwrap();
+            let (_, grant) = grants.pop_front().unwrap();
+            if grants.is_empty() {
+                self.grants.remove(&name);
+            }
+            // A request whose agent stopped waiting leaves the queue once it is dropped.
+            let _ = grant.send(());
+        }
+    }
+
     /// Grants the queue of the lock of `name` in its order, up to the first request that waits:
-    /// an exclusive one is held until it is released, and a shared one is released at once.
+    /// an exclusive one is held until it is released, and a shared one is released at once. The
+    /// grant is told later, by the task of the origin.
     fn grant(&mut self, name: &str) {
         let Some(lock) = self.locks.get_mut(name) else {
             return;
@@ -115,8 +214,9 @@ impl<B> Origin<B> {
             if !ask.shared {
                 lock.held = Some((ask.id, ask.agent));
             }
-            // A request whose agent stopped waiting leaves the queue once it is dropped.
-            let _ = ask.grant.send(());
+            let grants = self.grants.entry(name.to_string()).or_default();
+            grants.push_back((ask.agent, ask.grant));
+            self.queued.notify_one();
         }
     }
 
@@ -141,11 +241,15 @@ pub struct TestTab<B> {
 
 impl<B> TestTab<B> {
     /// Ends the agent, as a Worker that terminates: its channels close, its locks are released,
-    /// and its requests leave their queues, without coming.
+    /// and its requests leave their queues, without coming. What it sent still comes.
     pub fn end(&self) {
         let mut origin = lock(&self.origin);
         origin.ended.insert(self.agent);
         origin.channels.retain(|_, open| open.agent != self.agent);
+        for grants in origin.grants.values_mut() {
+            grants.retain(|(agent, _)| *agent != self.agent);
+        }
+        origin.grants.retain(|_, grants| !grants.is_empty());
         let names = origin.locks.keys().cloned().collect::<Vec<_>>();
         for name in names {
             let lock = origin.locks.get_mut(&name).unwrap();
@@ -267,14 +371,19 @@ impl<B: Clone + Send + 'static> Channel<B> for TestChannel<B> {
         let Some(name) = origin.channels.get(&self.id).map(|open| open.name.clone()) else {
             return Err(ClientError::Config("The channel is closed".to_string()));
         };
-        let others = origin.channels.iter_mut();
-        for (_, open) in others.filter(|(id, open)| **id != self.id && open.name == name) {
-            open.queue.push_back(Received {
-                bytes: message.to_vec(),
-                length: message.len() as u64,
+        let length = message.len() as u64;
+        let reads = tab_message_reads(message, length).min(length) as usize;
+        let to = origin.channels.iter();
+        let to = to.filter(|(id, open)| **id != self.id && open.name == name);
+        let to = to.map(|(id, _)| *id).collect::<Vec<_>>();
+        for receiver in to {
+            let wire = origin.wires.entry((self.id, receiver)).or_default();
+            wire.push_back(Received {
+                bytes: message[..reads].to_vec(),
+                length,
                 beside: beside.clone(),
             });
-            open.arrived.notify_one();
+            origin.queued.notify_one();
         }
         Ok(())
     }

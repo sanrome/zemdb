@@ -59,7 +59,9 @@ struct State {
     /// The ids of the subscriptions, by those of the leader.
     of_leader: HashMap<u64, u64>,
     /// The requests of a token, by the ids of the front: the id of the leader, and when it came,
-    /// until the page answers, or as long as the client waits for an answer.
+    /// until the page answers, while the client waits for its answer: once it waited
+    /// `TOKEN_TIMEOUT`, an answer of the page does not go on, and the request leaves once the page
+    /// answers or another request comes.
     tokens: HashMap<u64, (u64, rt::Instant)>,
 }
 
@@ -136,7 +138,8 @@ impl<B> Front<B> {
                 return self.at_once(state, tab, id, confirm);
             }
             Request::Token(request, token) => {
-                let leader = state.tokens.remove(&request);
+                let (leader, now) = (state.tokens.remove(&request), rt::now());
+                let leader = leader.filter(|(_, since)| waits(*since, now));
                 let answer = leader.map(|(leader, _)| Request::Token(leader, token));
                 return self.at_once(state, tab, id, answer);
             }
@@ -208,10 +211,7 @@ impl<B> Front<B> {
                 ..
             }) => {
                 let (own, now) = (state.next_id(), rt::now());
-                let waited = |since: rt::Instant| now.saturating_duration_since(since);
-                state
-                    .tokens
-                    .retain(|_, (_, since)| waited(*since) < TOKEN_TIMEOUT);
+                state.tokens.retain(|_, (_, since)| waits(*since, now));
                 state.tokens.insert(own, (request, now));
                 let (tab, request) = (state.page, own);
                 Message::Notice(Notice::Token {
@@ -251,6 +251,12 @@ impl<B> Front<B> {
             (self.upstream)(own, request);
         }
     }
+}
+
+/// Whether the client still waits, at `now`, for the answer to a request of a token that came at
+/// `since`.
+fn waits(since: rt::Instant, now: rt::Instant) -> bool {
+    now.saturating_duration_since(since) < TOKEN_TIMEOUT
 }
 
 impl State {

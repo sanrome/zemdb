@@ -34,15 +34,29 @@ const ANNOUNCE: u8 = 3;
 const COMMAND: u8 = 4;
 const MESSAGE: u8 = 5;
 
+/// The bytes of the mark, the format and the kind of a message, before its tab.
+const KIND_END: usize = MARK.len() + 2;
+
+/// The bytes of the id of a tab, and of a nonce.
+const ID_BYTES: usize = 16;
+
+/// The bytes of the version of the protocol.
+const VERSION_BYTES: usize = 4;
+
 /// The bytes of the prefix of a message: its mark, its format, its kind and its tab.
-pub const TAB_HEADER_BYTES: usize = 22;
+pub const TAB_HEADER_BYTES: usize = KIND_END + ID_BYTES;
 
 /// The bytes of the prefix of a message of data, with its version.
-const DATA_BYTES: usize = TAB_HEADER_BYTES + 4;
+const DATA_BYTES: usize = TAB_HEADER_BYTES + VERSION_BYTES;
+
+/// What suffices of a command too long to be read: its prefix, its version, and the tab and the id
+/// of the command (a `u64` each), which its `Config` goes to.
+const COMMAND_HEAD_BYTES: usize = DATA_BYTES + 2 * 8;
 
 /// The most bytes of a message of discovery: its prefix, its nonce, its version, and a person and
 /// a server of the most bytes that their lengths say.
-pub const MAX_DISCOVERY_BYTES: usize = TAB_HEADER_BYTES + 16 + 4 + 2 * (2 + u16::MAX as usize);
+const MAX_DISCOVERY_BYTES: usize =
+    TAB_HEADER_BYTES + ID_BYTES + VERSION_BYTES + 2 * (2 + u16::MAX as usize);
 
 /// A message between the Workers of two tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,12 +125,15 @@ pub fn encode_tab_message(message: &TabMessage) -> Result<Vec<u8>, ClientError> 
 /// How many of the first bytes of a message of `length` bytes [`decode_tab_message`] reads, from
 /// its first [`TAB_HEADER_BYTES`] (`head`, or all of a shorter one): all of them, but for one
 /// longer than the most of its kind, of which its prefix suffices (and the version, the tab and
-/// the id of a command), and for one that is not of the protocol, of which its prefix suffices. A
-/// message of the dispatcher has no most, as what a Worker publishes to its page.
+/// the id of a command), and for one that is not of the protocol, of which its prefix suffices.
+/// The most of a message of discovery is 131116 bytes (its fixed fields, and a person and a server
+/// of 65535 bytes each), and that of a command, its prefix and its version and the most of the
+/// codec ([`MAX_COMMAND_BYTES`]); a message of the dispatcher has no most, as what a Worker
+/// publishes to its page.
 pub fn tab_message_reads(head: &[u8], length: u64) -> u64 {
     let (most, enough) = match kind(head) {
         Some(QUESTION | ANSWER | ANNOUNCE) => (MAX_DISCOVERY_BYTES, TAB_HEADER_BYTES),
-        Some(COMMAND) => (DATA_BYTES + MAX_COMMAND_BYTES, DATA_BYTES + 16),
+        Some(COMMAND) => (DATA_BYTES + MAX_COMMAND_BYTES, COMMAND_HEAD_BYTES),
         Some(_) => return length,
         None => (TAB_HEADER_BYTES, TAB_HEADER_BYTES),
     };
@@ -136,12 +153,12 @@ pub fn decode_tab_message(bytes: &[u8], length: u64) -> Result<TabMessage, NotRe
     if bytes.len() as u64 != tab_message_reads(bytes, length) {
         return Err(ignored("not the bytes to read of it"));
     }
-    let Some((&from, rest)) = bytes[6..].split_first_chunk::<16>() else {
+    let Some((&from, rest)) = bytes[KIND_END..].split_first_chunk::<ID_BYTES>() else {
         return Err(ignored("cut in its prefix"));
     };
     let body = match kind {
         COMMAND | MESSAGE => {
-            let Some((version, data)) = rest.split_first_chunk::<4>() else {
+            let Some((version, data)) = rest.split_first_chunk::<VERSION_BYTES>() else {
                 return Err(ignored("cut in its version"));
             };
             let version = u32::from_le_bytes(*version);
@@ -196,8 +213,8 @@ impl Discovery {
     /// What `bytes`, after the prefix, carry: none for bytes cut or left over, or a text that is
     /// not UTF-8.
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let (&nonce, rest) = bytes.split_first_chunk::<16>()?;
-        let (version, mut rest) = rest.split_first_chunk::<4>()?;
+        let (&nonce, rest) = bytes.split_first_chunk::<ID_BYTES>()?;
+        let (version, mut rest) = rest.split_first_chunk::<VERSION_BYTES>()?;
         let (person, server) = (text(&mut rest)?, text(&mut rest)?);
         rest.is_empty().then(|| Self {
             nonce,

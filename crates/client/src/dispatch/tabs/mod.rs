@@ -17,7 +17,7 @@ use zemdb_core::RoomId;
 pub use front::Front;
 pub use message::{
     decode_tab_message, encode_tab_message, tab_message_reads, Body, Discovery, NotRead,
-    TabMessage, MAX_DISCOVERY_BYTES, TAB_HEADER_BYTES,
+    TabMessage, TAB_HEADER_BYTES,
 };
 
 use crate::{ClientConcurrencyBounds, ClientError};
@@ -52,7 +52,7 @@ pub trait Channel<B>: ClientConcurrencyBounds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received<B> {
     /// Its first bytes: all of them, but for one too long to be read whole
-    /// ([`decode_tab_message`] says which bytes it reads).
+    /// ([`tab_message_reads`] says how many to read).
     pub bytes: Vec<u8>,
     /// Its length.
     pub length: u64,
@@ -72,7 +72,8 @@ pub trait Locks: ClientConcurrencyBounds {
     type Held: ClientConcurrencyBounds;
 
     /// The exclusive lock of `name`, once it is granted, which the Worker holds until it drops
-    /// what this gives, or ends.
+    /// what this gives, or ends. Dropped before, its request leaves the queue (in the browser,
+    /// with its `AbortSignal`).
     async fn exclusive(&self, name: &str) -> Result<Self::Held, ClientError>;
 
     /// Ends once the lock of `name` is granted in shared mode, so once no other agent holds it in

@@ -1,8 +1,10 @@
 //! The tabs of a directory, natively: the messages between their Workers, with their fixed header
-//! and their limits, which none reads with a panic nor reserves beyond its length; the front of a
-//! tab, which answers its confirmations, its tokens, its keys and its `Left` itself, and through
-//! which the page of the leader gives what the dispatcher gives, with the ids of the page; and the
-//! channels and the locks in memory, which deliver and grant as those of the browser.
+//! and their limits, which none reads with a panic nor reserves what it declares; the front of a
+//! tab, which answers its confirmations, its tokens, its keys and its `Left` itself, holds no lock
+//! while its page or its leader may call it back, and through which the page of the leader gives
+//! what the dispatcher gives, with the ids of the page; and the channels and the locks in memory,
+//! which deliver and grant as those of the browser, with no order between senders nor with the
+//! grants.
 #![allow(clippy::disallowed_methods)]
 
 mod common;
@@ -13,13 +15,16 @@ mod common;
 mod rng;
 
 use async_trait::async_trait;
-use common::tabs::{TestBrowser, TestChannel};
+use common::tabs::{Pick, TestBrowser, TestChannel};
 use common::*;
 use futures::FutureExt;
 use rng::Rng;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::Path;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::Poll;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::mpsc;
@@ -27,8 +32,8 @@ use zemdb_client::dispatch::{
     decode_tab_message, encode_command, encode_message, encode_tab_message, tab_message_reads,
     Answer, Body, Channel, Channels, Command, Cut, Discovery, DispatchConfig, Dispatcher, Front,
     Granted, Keys, Locks, Message, NotRead, Notice, PageTokens, Platform, Reply, Request, RoomCall,
-    TabMessage, Table, TableCall, Undecodable, Watch, MAX_COMMAND_BYTES, MAX_DISCOVERY_BYTES,
-    TABS_PROTOCOL_VERSION, TAB_HEADER_BYTES,
+    TabMessage, Table, TableCall, Undecodable, Watch, MAX_COMMAND_BYTES, TABS_PROTOCOL_VERSION,
+    TAB_HEADER_BYTES,
 };
 use zemdb_client::{ClientError, FileMetadata, Freshness, Key, Row, Scan, ZemdbClient};
 use zemdb_core::{
@@ -44,6 +49,10 @@ const FROM: [u8; 16] = [
 ];
 
 const NONCE: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+/// The most bytes of a message of discovery: its prefix, its nonce, its version, and a person and
+/// a server of 65535 bytes, each with its length.
+const MAX_DISCOVERY_BYTES: usize = 22 + 16 + 4 + 2 * (2 + 65_535);
 
 fn discovery(nonce: [u8; 16]) -> Discovery {
     Discovery {
@@ -311,6 +320,14 @@ fn a_length_beyond_what_a_message_holds_is_not_read_and_reserves_nothing_of_it()
                 _ => assert!(is_ignored(&read), "{kind} of {length}: {read:?}"),
             }
         }
+        // With more bytes than it says to read, it is not read either: of one longer than the
+        // most of its kind, all of its bytes, and of any, a length short of its bytes.
+        for length in [len - 1, most.unwrap_or(len) + 1] {
+            if tab_message_reads(head, length) < len {
+                let read = decode_tab_message(&bytes, length);
+                assert!(is_ignored(&read), "{kind} of {length} in {len}: {read:?}");
+            }
+        }
     }
     // The lengths that a message of discovery declares, beyond what it holds or short of it.
     let (question, bytes) = examples().remove(0);
@@ -328,6 +345,15 @@ fn a_length_beyond_what_a_message_holds_is_not_read_and_reserves_nothing_of_it()
                 "{question:?} with {declared} at {at}"
             );
         }
+    }
+    // A person or a server that is not UTF-8.
+    for at in [44, 49] {
+        let mut changed = bytes.clone();
+        changed[at] = 0xff;
+        assert!(
+            is_ignored(&decode(&changed)),
+            "{question:?} with 0xff at {at}"
+        );
     }
     // The length of a string of a command and of a message, beyond what they hold, as the codec
     // reads it.
@@ -356,6 +382,35 @@ fn a_length_beyond_what_a_message_holds_is_not_read_and_reserves_nothing_of_it()
     let notice = encode_tab_message(&notice).unwrap();
     assert_eq!(notice[29..36], [6, b'r', b'o', b'o', b'm', b'-', b'a']);
     assert!(is_ignored(&decode(&declaring(notice, 29))));
+}
+
+#[test]
+fn a_command_of_the_most_bytes_is_read_whole_and_one_of_a_byte_more_gives_its_tab_and_its_id() {
+    let command = |len: usize| Command {
+        tab: 3,
+        id: 9,
+        request: Request::Token(1, Some("t".repeat(len))),
+    };
+    let message = |command| TabMessage {
+        from: FROM,
+        body: Body::Command(command),
+    };
+    // The token that fills the most bytes of the codec: the length of one of more than 65535
+    // bytes takes 5.
+    let len = MAX_COMMAND_BYTES - (encode_command(&command(65_536)).len() - 65_536);
+    let most = encode_tab_message(&message(command(len))).unwrap();
+    assert_eq!(most.len(), 26 + MAX_COMMAND_BYTES);
+    assert_eq!(
+        tab_message_reads(&most, most.len() as u64),
+        most.len() as u64
+    );
+    // Compared without printing its 32 MiB.
+    assert!(decode(&most) == Ok(message(command(len))));
+    drop(most);
+    let longer = encode_tab_message(&message(command(len + 1))).unwrap();
+    assert_eq!(tab_message_reads(&longer, longer.len() as u64), 42);
+    let read = decode_tab_message(&longer[..42], longer.len() as u64);
+    assert_eq!(undecodable(read), Some((3, 9)));
 }
 
 #[test]
@@ -859,8 +914,113 @@ fn kinds(transport: &TestTransport) -> Vec<ClientMessageKind> {
     sent.map(|message| message.kind()).collect()
 }
 
-#[tokio::test]
-async fn through_its_front_the_page_of_the_leader_gives_what_the_dispatcher_gives() {
+/// The longest a test whose page or leader calls a front back takes.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs `test` on a runtime of its own, with its clock paused if `paused`, in a thread of its
+/// own, and fails if it does not end within [`LIMIT`]: a lock taken twice in one thread blocks the
+/// thread, and no timer of its runtime fires.
+fn bounded<F: Future<Output = ()>>(paused: bool, test: impl FnOnce() -> F + Send + 'static) {
+    let (ended, end) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().start_paused(paused).build().unwrap();
+        runtime.block_on(test());
+        // Once the test failed for its time, nothing waits for it.
+        ended.send(()).unwrap_or_default();
+    });
+    match end.recv_timeout(LIMIT) {
+        Ok(()) => thread.join().unwrap(),
+        Err(RecvTimeoutError::Disconnected) => match thread.join() {
+            Err(panicked) => std::panic::resume_unwind(panicked),
+            Ok(()) => panic!("The test ended without telling it"),
+        },
+        Err(RecvTimeoutError::Timeout) => panic!("The test did not end within {LIMIT:?}"),
+    }
+}
+
+#[test]
+fn a_front_holds_no_lock_while_it_publishes_or_sends_on_so_either_may_call_it_back() {
+    bounded(false, || async {
+        let (client_id, room_id) = (
+            ClientId::new("ana#7").unwrap(),
+            RoomId::new("room-a").unwrap(),
+        );
+        let (published, sent) = (Arc::<Mutex<Vec<Message>>>::default(), Sent::default());
+        let front = Arc::new_cyclic(|front: &Weak<Front<u32>>| {
+            // The page answers a request of a token, and sends a command once that answer is
+            // answered, from inside what it receives.
+            let (of_page, logged) = (Weak::clone(front), Arc::clone(&published));
+            let room = room_id.clone();
+            let publish = move |message: Message| {
+                logged.lock().unwrap().push(message.clone());
+                let (id, request) = match message {
+                    Message::Notice(Notice::Token { request, .. }) => {
+                        (101, Request::Token(request, Some("t".to_string())))
+                    }
+                    Message::Reply(Reply { id: 101, .. }) => {
+                        (102, Request::RemoveKey(room.clone()))
+                    }
+                    _ => return,
+                };
+                let command = Command {
+                    tab: TAB,
+                    id,
+                    request,
+                };
+                of_page.upgrade().unwrap().take(command, 0);
+            };
+            // The leader answers each command from inside it, and asks for a token first.
+            let (of_leader, recorded) = (Weak::clone(front), Arc::clone(&sent));
+            let upstream = move |own, request: Request| {
+                recorded.lock().unwrap().push((own, request.clone()));
+                let front = of_leader.upgrade().unwrap();
+                if request == Request::ClientId {
+                    front.publish(Message::Notice(Notice::Token {
+                        tab: LEADER,
+                        request: 9,
+                        client_id: client_id.clone(),
+                        room_id: room_id.clone(),
+                    }));
+                }
+                let answer = match request {
+                    Request::ClientId => Answer::ClientId(client_id.clone()),
+                    _ => Answer::Done,
+                };
+                front.publish(reply_to(own, Ok(answer)));
+            };
+            Front::new(Arc::new(TestKeys::default()), publish, upstream)
+        });
+        let command = Command {
+            tab: TAB,
+            id: 100,
+            request: Request::ClientId,
+        };
+        front.take(command, 0);
+        let published = published.lock().unwrap();
+        let replies = published.iter().map(|message| match message {
+            Message::Reply(reply) => Some((reply.tab, reply.id, reply.result.is_ok())),
+            Message::Notice(_) => None,
+        });
+        let replied = |id| Some((TAB, id, true));
+        let wanted = [None, replied(101), replied(102), replied(100)];
+        assert_eq!(replies.collect::<Vec<_>>(), wanted);
+        let sent = sent.lock().unwrap();
+        let sent = sent.iter().map(|(_, request)| request.clone());
+        let token = Request::Token(9, Some("t".to_string()));
+        assert_eq!(sent.collect::<Vec<_>>(), [Request::ClientId, token]);
+    });
+}
+
+#[test]
+fn through_its_front_the_page_of_the_leader_gives_what_the_dispatcher_gives() {
+    bounded(
+        false,
+        the_page_of_the_leader_gives_what_the_dispatcher_gives,
+    );
+}
+
+async fn the_page_of_the_leader_gives_what_the_dispatcher_gives() {
     // Two servers alike: one for the dispatcher, and one for the leader.
     let (server, room_id) = notes().await;
     let (twin, _) = notes().await;
@@ -973,8 +1133,16 @@ async fn through_its_front_the_page_of_the_leader_gives_what_the_dispatcher_give
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn through_its_front_the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
+#[test]
+fn through_its_front_the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
+    bounded(
+        true,
+        the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens,
+    );
+}
+
+/// With the clock paused.
+async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
     let (server, room_id) = notes().await;
     let dir = tempdir().unwrap();
     let transport = server.transport();
@@ -1090,158 +1258,326 @@ async fn through_its_front_the_page_of_the_leader_has_its_own_ids_of_subscriptio
 // ---------------------------------------------------------------------------------------------
 // The channels and the locks in memory
 
+/// The seeds of the channels and the locks in memory that their tests go through.
+const SEEDS: std::ops::Range<u64> = 0..64;
+
+/// Runs `test` with each seed of [`SEEDS`], each in a task of its own, and fails with the seed
+/// that makes it fail, to run it again with it.
+async fn with_each_seed<F: Future<Output = ()> + Send + 'static>(test: impl Fn(u64) -> F) {
+    for seed in SEEDS {
+        if let Err(failed) = tokio::spawn(test(seed)).await {
+            panic!("With the seed {seed}: {failed}");
+        }
+    }
+}
+
+/// What orders the deliveries and the grants of an origin, from `seed`.
+fn seeded(seed: u64) -> Pick {
+    let mut rng = Rng::new(seed);
+    Box::new(move |below| rng.below(below))
+}
+
 /// What `future` gives, if it is ready.
-fn ready<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
+fn ready<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
     future.now_or_never()
 }
 
-/// What `channel` received and the test did not take yet, each with what came next to it.
-fn received(channel: &TestChannel<u32>) -> Vec<(Vec<u8>, u32)> {
+/// What `future` gives once all that was sent came and all that was granted was told, if it is
+/// ready then.
+async fn settled<F: Future + Unpin>(
+    browser: &TestBrowser<u32>,
+    future: &mut F,
+) -> Option<F::Output> {
+    if let Some(output) = ready(future) {
+        return Some(output);
+    }
+    browser.flush().await;
+    ready(future)
+}
+
+/// What `channel` received and the test did not take yet, once all that was sent came, each
+/// with what came next to it: of each, the bytes that the reader of the browser copies of it.
+async fn received(browser: &TestBrowser<u32>, channel: &TestChannel<u32>) -> Vec<(Vec<u8>, u32)> {
+    browser.flush().await;
     let mut received = Vec::new();
     while let Some(message) = channel.receive().now_or_never() {
-        assert_eq!(message.length, message.bytes.len() as u64);
+        let reads = tab_message_reads(&message.bytes, message.length).min(message.length);
+        assert_eq!(message.bytes.len() as u64, reads);
         received.push((message.bytes, message.beside));
     }
     received
 }
 
-#[test]
-fn the_channels_in_memory_deliver_in_the_order_of_each_sender_and_only_to_those_open() {
-    let browser = TestBrowser::<u32>::new();
-    let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
-    let (a_x, a_other_x, b_x) = (
-        a.open("x").unwrap(),
-        a.open("x").unwrap(),
-        b.open("x").unwrap(),
-    );
-    let c_y = c.open("y").unwrap();
-    let late;
-    {
-        let closed = c.open("x").unwrap();
-        a_x.send(b"one", 1).unwrap();
-        b_x.send(b"two", 2).unwrap();
-        a_x.send(b"three", 3).unwrap();
-        assert_eq!(browser.channels("x"), 4);
-        drop(closed);
-        assert_eq!(browser.channels("x"), 3);
-        late = c.open("x").unwrap();
-        b_x.send(b"four", 4).unwrap();
+#[tokio::test]
+async fn the_channels_in_memory_deliver_in_the_order_of_each_sender_and_only_to_those_open() {
+    with_each_seed(|seed| async move {
+        let browser = TestBrowser::<u32>::new(seeded(seed));
+        let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
+        let (a_x, a_other_x, b_x) = (
+            a.open("x").unwrap(),
+            a.open("x").unwrap(),
+            b.open("x").unwrap(),
+        );
+        let c_y = c.open("y").unwrap();
+        let late;
+        {
+            let closed = c.open("x").unwrap();
+            a_x.send(b"one", 1).unwrap();
+            b_x.send(b"two", 2).unwrap();
+            a_x.send(b"three", 3).unwrap();
+            assert_eq!(browser.channels("x"), 4);
+            drop(closed);
+            assert_eq!(browser.channels("x"), 3);
+            late = c.open("x").unwrap();
+            b_x.send(b"four", 4).unwrap();
+        }
+        // To every other channel of its name, also of its agent, but not to itself, in the order
+        // of each sender; to a channel open after it, or closed before it came, it does not come.
+        let of_a = vec![(b"one".to_vec(), 1), (b"three".to_vec(), 3)];
+        let of_b = vec![(b"two".to_vec(), 2), (b"four".to_vec(), 4)];
+        assert_eq!(received(&browser, &a_x).await, of_b);
+        let other = received(&browser, &a_other_x).await;
+        assert_eq!(other.len(), 4);
+        let of = |key: u32| {
+            let of = other
+                .iter()
+                .filter(move |(_, beside)| beside % 2 == key % 2);
+            of.cloned().collect::<Vec<_>>()
+        };
+        assert_eq!((of(1), of(2)), (of_a.clone(), of_b));
+        assert_eq!(received(&browser, &b_x).await, of_a);
+        assert!(received(&browser, &c_y).await.is_empty());
+        assert_eq!(received(&browser, &late).await, [(b"four".to_vec(), 4)]);
+        // Many of each sender, in their order.
+        for at in 0..200u32 {
+            let sender = if at % 3 == 0 { &a_x } else { &b_x };
+            sender.send(&at.to_le_bytes(), at).unwrap();
+        }
+        let by_late = received(&browser, &late).await;
+        assert_eq!(by_late.len(), 200);
+        for key in [0, 1] {
+            let of = by_late
+                .iter()
+                .filter(|(_, at)| u32::from(at % 3 != 0) == key);
+            let order = of.map(|(_, at)| *at).collect::<Vec<_>>();
+            let mut sorted = order.clone();
+            sorted.sort();
+            assert_eq!(order, sorted);
+        }
+        for channel in [&a_x, &a_other_x, &b_x] {
+            received(&browser, channel).await;
+        }
+        // A tab that ends closes its channels, of every name: they receive nothing more, and
+        // send nothing. What it sent before still comes.
+        let (a_z, b_z) = (a.open("z").unwrap(), b.open("z").unwrap());
+        a_z.send(b"five", 5).unwrap();
+        a.end();
+        b_x.send(b"six", 6).unwrap();
+        b_z.send(b"seven", 7).unwrap();
+        for channel in [&a_x, &a_other_x, &a_z] {
+            assert!(received(&browser, channel).await.is_empty());
+        }
+        assert_eq!(received(&browser, &late).await, [(b"six".to_vec(), 6)]);
+        assert_eq!(received(&browser, &b_z).await, [(b"five".to_vec(), 5)]);
+        assert!(a_x.send(b"eight", 8).is_err() && a_z.send(b"eight", 8).is_err());
+        assert!(a.open("x").is_err());
+        assert_eq!((browser.channels("x"), browser.channels("z")), (2, 1));
+        assert!(received(&browser, &b_x).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_channels_in_memory_reorder_the_messages_of_two_senders_but_never_those_of_one() {
+    let mut orders = HashSet::new();
+    for seed in SEEDS {
+        let browser = TestBrowser::<u32>::new(seeded(seed));
+        let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
+        let (a_x, b_x) = (a.open("x").unwrap(), b.open("x").unwrap());
+        let c_x = c.open("x").unwrap();
+        a_x.send(b"a1", 1).unwrap();
+        b_x.send(b"b1", 2).unwrap();
+        a_x.send(b"a2", 3).unwrap();
+        let order = received(&browser, &c_x).await;
+        let order = order.into_iter().map(|(_, beside)| beside);
+        let order = order.collect::<Vec<_>>();
+        let of_a = order.iter().filter(|beside| *beside % 2 == 1);
+        assert_eq!(of_a.collect::<Vec<_>>(), [&1, &3], "With the seed {seed}");
+        orders.insert(order);
     }
-    // To every other channel of its name, also of its agent, but not to itself, in the order of
-    // each sender; to a channel open after it, or closed before it, it does not come.
-    let of_a = vec![(b"one".to_vec(), 1), (b"three".to_vec(), 3)];
-    assert_eq!(
-        received(&a_x),
-        [(b"two".to_vec(), 2), (b"four".to_vec(), 4)]
-    );
-    let other = received(&a_other_x);
-    assert_eq!(other.len(), 4);
-    let of = |key: u32| {
-        other
-            .iter()
-            .filter(move |(_, beside)| beside % 2 == key % 2)
+    // The message of `b` before those of `a`, between them, and after them.
+    assert_eq!(orders.len(), 3, "{orders:?}");
+}
+
+#[tokio::test]
+async fn a_message_in_memory_comes_before_or_after_the_grant_of_a_lock_released_once_it_was_sent() {
+    let mut seen = HashSet::new();
+    for seed in SEEDS {
+        let browser = TestBrowser::<u32>::new(seeded(seed));
+        let (a, b) = (browser.tab(), browser.tab());
+        let (a_x, b_x) = (a.open("x").unwrap(), b.open("x").unwrap());
+        let held = settled(&browser, &mut a.exclusive("l")).await;
+        let held = held.unwrap().unwrap();
+        // `b` waits for the lock and for the message, and sees which comes first, or both.
+        let waits = tokio::spawn(async move {
+            let first = {
+                let (mut granted, mut came) = (b.exclusive("l"), b_x.receive());
+                std::future::poll_fn(|context| {
+                    let granted = granted.as_mut().poll(context).is_ready();
+                    let came = came.as_mut().poll(context).is_ready();
+                    match granted || came {
+                        true => Poll::Ready((granted, came)),
+                        false => Poll::Pending,
+                    }
+                })
+                .await
+            };
+            (first, b_x)
+        });
+        while browser.queued("l") == 0 {
+            tokio::task::yield_now().await;
+        }
+        a_x.send(b"sent", 1).unwrap();
+        drop(held);
+        let ((granted, came), b_x) = waits.await.unwrap();
+        seen.insert((granted, came));
+        // It comes once, before the grant, with it or after it.
+        let after = received(&browser, &b_x).await;
+        let wanted = [(b"sent".to_vec(), 1)].into_iter().filter(|_| !came);
+        assert_eq!(after, wanted.collect::<Vec<_>>(), "With the seed {seed}");
+    }
+    // The message first, and the grant first.
+    let (message, grant) = (seen.contains(&(false, true)), seen.contains(&(true, false)));
+    assert!(message && grant, "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_channel_in_memory_gives_of_each_message_the_bytes_that_the_browser_reads_of_it() {
+    let browser = TestBrowser::<u32>::new(seeded(0));
+    let (a, b) = (browser.tab(), browser.tab());
+    let (a_x, b_x) = (a.open("x").unwrap(), b.open("x").unwrap());
+    // A command longer than its most, a message of the dispatcher of that length, a message of
+    // discovery longer than its most, and bytes of another protocol.
+    let command = Command {
+        tab: 3,
+        id: 9,
+        request: Request::Token(1, Some("t".repeat(MAX_COMMAND_BYTES))),
     };
-    assert_eq!(of(1).cloned().collect::<Vec<_>>(), of_a);
-    assert_eq!(of(2).map(|(_, beside)| *beside).collect::<Vec<_>>(), [2, 4]);
-    assert_eq!(received(&b_x), of_a);
-    assert!(received(&c_y).is_empty());
-    assert_eq!(received(&late), [(b"four".to_vec(), 4)]);
-    // Many of each sender, in their order.
-    for at in 0..200u32 {
-        let sender = if at % 3 == 0 { &a_x } else { &b_x };
-        sender.send(&at.to_le_bytes(), at).unwrap();
+    let command = TabMessage {
+        from: FROM,
+        body: Body::Command(command),
+    };
+    let command = encode_tab_message(&command).unwrap();
+    let mut message = command.clone();
+    message[5] = 5;
+    let mut discovery = vec![0; MAX_DISCOVERY_BYTES + 1];
+    discovery[..TAB_HEADER_BYTES].copy_from_slice(&examples()[0].1[..TAB_HEADER_BYTES]);
+    let other = [7; 30];
+    for (sent, beside) in [(&command, 1), (&message, 2), (&discovery, 3)] {
+        a_x.send(sent, beside).unwrap();
     }
-    let by_late = received(&late);
-    assert_eq!(by_late.len(), 200);
-    for key in [0, 1] {
-        let of = by_late
-            .iter()
-            .filter(|(_, at)| u32::from(at % 3 != 0) == key);
-        let order = of.map(|(_, at)| *at).collect::<Vec<_>>();
-        let mut sorted = order.clone();
-        sorted.sort();
-        assert_eq!(order, sorted);
+    a_x.send(&other, 4).unwrap();
+    browser.flush().await;
+    let mut came = Vec::new();
+    while let Some(received) = b_x.receive().now_or_never() {
+        came.push(received);
     }
-    for channel in [&a_x, &a_other_x, &b_x] {
-        received(channel);
-    }
-    // A tab that ends closes its channels: they receive nothing more, and send nothing.
-    a.end();
-    b_x.send(b"five", 5).unwrap();
-    assert!(received(&a_x).is_empty() && received(&a_other_x).is_empty());
-    assert_eq!(received(&late), [(b"five".to_vec(), 5)]);
-    assert!(a_x.send(b"six", 6).is_err());
-    assert!(a.open("x").is_err());
-    assert_eq!(browser.channels("x"), 2);
-    assert!(received(&b_x).is_empty());
+    let lengths = came
+        .iter()
+        .map(|came| (came.bytes.len(), came.length, came.beside));
+    let length = command.len() as u64;
+    let wanted = [
+        (42, length, 1),
+        (command.len(), length, 2),
+        (22, discovery.len() as u64, 3),
+        (22, 30, 4),
+    ];
+    assert_eq!(lengths.collect::<Vec<_>>(), wanted);
+    assert_eq!(came[0].bytes, command[..42]);
+    // What it gives of a command too long is enough for its `Config`.
+    let read = decode_tab_message(&came[0].bytes, came[0].length);
+    assert_eq!(undecodable(read), Some((3, 9)));
 }
 
-#[test]
-fn a_shared_request_in_memory_waits_for_the_exclusive_lock_and_for_the_queue_before_it() {
-    let browser = TestBrowser::<u32>::new();
-    let (a, b, c, d) = (browser.tab(), browser.tab(), browser.tab(), browser.tab());
-    // Without an exclusive one, a shared one comes at once, and is let go: an exclusive one comes.
-    assert_eq!(ready(&mut b.shared("t")), Some(Ok(())));
-    let held = ready(&mut a.exclusive("t")).unwrap().unwrap();
-    // While it is held, a shared one waits, and an exclusive one behind it waits too.
-    let mut shared = b.shared("t");
-    assert_eq!(ready(&mut shared), None);
-    let mut exclusive = c.exclusive("t");
-    assert!(ready(&mut exclusive).is_none());
-    let mut behind = d.shared("t");
-    assert_eq!(ready(&mut behind), None);
-    // Once it is released, the queue in its order: the shared one, the exclusive one, and the
-    // shared one behind it, once that is released.
-    drop(held);
-    assert_eq!(ready(&mut shared), Some(Ok(())));
-    let held = ready(&mut exclusive).unwrap().unwrap();
-    assert_eq!(ready(&mut behind), None);
-    drop(held);
-    assert_eq!(ready(&mut behind), Some(Ok(())));
-    // A request dropped before it came leaves the queue: it never holds the lock.
-    let held = ready(&mut a.exclusive("t")).unwrap().unwrap();
-    let mut dropped = c.exclusive("t");
-    assert!(ready(&mut dropped).is_none());
-    let mut shared = b.shared("t");
-    drop(dropped);
-    assert_eq!(ready(&mut shared), None);
-    drop(held);
-    assert_eq!(ready(&mut shared), Some(Ok(())));
-    assert!(ready(&mut d.exclusive("t")).is_some());
-    // The locks of other names are others.
-    let held = ready(&mut a.exclusive("t")).unwrap().unwrap();
-    assert_eq!(ready(&mut b.shared("u")), Some(Ok(())));
-    drop(held);
+#[tokio::test]
+async fn a_shared_request_in_memory_waits_for_the_exclusive_lock_and_for_the_queue_before_it() {
+    with_each_seed(|seed| async move {
+        let browser = TestBrowser::<u32>::new(seeded(seed));
+        let (a, b, c, d) = (browser.tab(), browser.tab(), browser.tab(), browser.tab());
+        // Without an exclusive one, a shared one comes, and is let go: an exclusive one comes.
+        assert_eq!(settled(&browser, &mut b.shared("t")).await, Some(Ok(())));
+        let held = settled(&browser, &mut a.exclusive("t")).await;
+        let held = held.unwrap().unwrap();
+        // While it is held, a shared one waits, and an exclusive one behind it waits too.
+        let mut shared = b.shared("t");
+        assert_eq!(settled(&browser, &mut shared).await, None);
+        let mut exclusive = c.exclusive("t");
+        assert!(settled(&browser, &mut exclusive).await.is_none());
+        let mut behind = d.shared("t");
+        assert_eq!(settled(&browser, &mut behind).await, None);
+        // Once it is released, the queue in its order: the shared one, the exclusive one, and the
+        // shared one behind it, once that is released.
+        drop(held);
+        assert_eq!(settled(&browser, &mut shared).await, Some(Ok(())));
+        let held = settled(&browser, &mut exclusive).await.unwrap().unwrap();
+        assert_eq!(settled(&browser, &mut behind).await, None);
+        drop(held);
+        assert_eq!(settled(&browser, &mut behind).await, Some(Ok(())));
+        // A request dropped before it came leaves the queue: it never holds the lock.
+        let held = settled(&browser, &mut a.exclusive("t")).await;
+        let held = held.unwrap().unwrap();
+        let mut dropped = c.exclusive("t");
+        assert!(settled(&browser, &mut dropped).await.is_none());
+        let mut shared = b.shared("t");
+        drop(dropped);
+        assert_eq!(settled(&browser, &mut shared).await, None);
+        drop(held);
+        assert_eq!(settled(&browser, &mut shared).await, Some(Ok(())));
+        assert!(settled(&browser, &mut d.exclusive("t")).await.is_some());
+        // The locks of other names are others.
+        let held = settled(&browser, &mut a.exclusive("t")).await;
+        let held = held.unwrap().unwrap();
+        assert_eq!(settled(&browser, &mut b.shared("u")).await, Some(Ok(())));
+        drop(held);
+    })
+    .await;
 }
 
-#[test]
-fn the_locks_in_memory_of_a_tab_that_ends_are_released_and_its_requests_leave_their_queues() {
-    let browser = TestBrowser::<u32>::new();
-    let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
-    let first = ready(&mut a.exclusive("t1")).unwrap().unwrap();
-    let second = ready(&mut a.exclusive("t2")).unwrap().unwrap();
-    let of_b = ready(&mut b.exclusive("t3")).unwrap().unwrap();
-    let mut waiting = a.exclusive("t3");
-    assert!(ready(&mut waiting).is_none());
-    let (mut on_first, mut on_second) = (c.shared("t1"), c.shared("t2"));
-    let mut on_third = c.exclusive("t3");
-    assert!(ready(&mut on_first).is_none() && ready(&mut on_second).is_none());
-    // Once it ends, its locks come to those that wait, and its request leaves the queue, without
-    // coming.
-    a.end();
-    assert_eq!(ready(&mut on_first), Some(Ok(())));
-    assert_eq!(ready(&mut on_second), Some(Ok(())));
-    assert!(matches!(
-        ready(&mut waiting),
-        Some(Err(ClientError::Config(_)))
-    ));
-    assert!(ready(&mut on_third).is_none());
-    drop(of_b);
-    let of_c = ready(&mut on_third).unwrap().unwrap();
-    // What it held, dropped once it ended, releases nothing of another.
-    drop((first, second));
-    assert!(ready(&mut b.exclusive("t3")).is_none());
-    drop(of_c);
-    // An agent that ended asks for nothing more.
-    assert!(matches!(ready(&mut a.shared("t1")), Some(Err(_))));
+#[tokio::test]
+async fn the_locks_in_memory_of_a_tab_that_ends_are_released_and_its_requests_leave_their_queues() {
+    with_each_seed(|seed| async move {
+        let browser = TestBrowser::<u32>::new(seeded(seed));
+        let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
+        let first = settled(&browser, &mut a.exclusive("t1")).await;
+        let second = settled(&browser, &mut a.exclusive("t2")).await;
+        let of_b = settled(&browser, &mut b.exclusive("t3")).await;
+        let (first, second) = (first.unwrap().unwrap(), second.unwrap().unwrap());
+        let of_b = of_b.unwrap().unwrap();
+        let mut waiting = a.exclusive("t3");
+        assert!(settled(&browser, &mut waiting).await.is_none());
+        let (mut on_first, mut on_second) = (c.shared("t1"), c.shared("t2"));
+        let mut on_third = c.exclusive("t3");
+        assert!(settled(&browser, &mut on_first).await.is_none());
+        assert!(settled(&browser, &mut on_second).await.is_none());
+        assert!(settled(&browser, &mut on_third).await.is_none());
+        // Once it ends, its locks come to those that wait, and its request leaves the queue,
+        // without coming.
+        a.end();
+        assert_eq!(settled(&browser, &mut on_first).await, Some(Ok(())));
+        assert_eq!(settled(&browser, &mut on_second).await, Some(Ok(())));
+        assert!(matches!(
+            settled(&browser, &mut waiting).await,
+            Some(Err(ClientError::Config(_)))
+        ));
+        assert!(settled(&browser, &mut on_third).await.is_none());
+        drop(of_b);
+        let of_c = settled(&browser, &mut on_third).await.unwrap().unwrap();
+        // What it held, dropped once it ended, releases nothing of another.
+        drop((first, second));
+        assert!(settled(&browser, &mut b.exclusive("t3")).await.is_none());
+        drop(of_c);
+        // An agent that ended asks for nothing more.
+        assert!(matches!(ready(&mut a.shared("t1")), Some(Err(_))));
+    })
+    .await;
 }
