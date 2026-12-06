@@ -34,8 +34,9 @@ pub use command::{
     Watch,
 };
 pub use tabs::{
-    decode_tab_message, encode_tab_message, tab_message_reads, Body, Channel, Channels, Discovery,
-    Front, Keys, Locks, NotRead, Received, TabMessage, TAB_HEADER_BYTES,
+    decode_tab_message, encode_tab_message, tab_message_reads, tab_name, Body, Channel, Channels,
+    Discovery, Entered, Found, Front, Hub, Keys, Locks, NotRead, Received, Search, TabMessage,
+    TAB_HEADER_BYTES,
 };
 pub use token::PageTokens;
 #[cfg(target_arch = "wasm32")]

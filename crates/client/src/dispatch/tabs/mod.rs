@@ -1,7 +1,8 @@
 //! The tabs of a directory of the client, which use one client through the tab that holds the
 //! directory: the messages between their Workers ([`encode_tab_message`], [`decode_tab_message`]),
 //! the channels and the locks they go through ([`Channels`], [`Locks`]), the keys of the engine of
-//! a Worker ([`Keys`]), and the front of a tab ([`Front`]), which speaks with its page.
+//! a Worker ([`Keys`]), the front of a tab ([`Front`]), which speaks with its page, the leader,
+//! whose hub serves the other tabs ([`Hub`]), and the search of a tab for it ([`Search`]).
 //!
 //! None of it depends on the browser: in the browser the channels are `BroadcastChannel`s and the
 //! locks are Web Locks, and natively the tests run them in memory, so the protocol runs and is
@@ -9,16 +10,20 @@
 //! of a key, is a parameter of the traits (`B`): a `JsValue` there.
 
 mod front;
+mod hub;
 mod message;
+mod search;
 
 use async_trait::async_trait;
 use zemdb_core::RoomId;
 
 pub use front::Front;
+pub use hub::{tab_name, Entered, Hub};
 pub use message::{
     decode_tab_message, encode_tab_message, tab_message_reads, Body, Discovery, NotRead,
     TabMessage, TAB_HEADER_BYTES,
 };
+pub use search::{Found, Search};
 
 use crate::{ClientConcurrencyBounds, ClientError};
 
@@ -44,7 +49,8 @@ pub trait Channel<B>: ClientConcurrencyBounds {
     /// message and what goes next to it, which crosses by structured clone).
     fn send(&self, message: &[u8], beside: B) -> Result<(), ClientError>;
 
-    /// The next message that comes, once it comes.
+    /// The next message that comes, once it comes. Dropped before, it takes nothing: the message
+    /// comes to the next call.
     async fn receive(&self) -> Received<B>;
 }
 
