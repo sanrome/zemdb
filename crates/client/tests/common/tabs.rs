@@ -6,21 +6,32 @@
 //! exclusive mode, and release the locks of an agent that ends.
 //!
 //! What is sent, and the grant of what is asked for, come from a task of Tokio of the origin, one
-//! at a time, in an order that a generator of the test picks (each sender in its order, and each
-//! lock in its order): a test that fails with one seed of its generator fails again with it. A
-//! channel gives of each message the bytes that the reader of the browser copies of it
-//! ([`tab_message_reads`]).
+//! at a time, in an order that a generator of the test picks: what each sender sends, in its
+//! order; and the grants of each lock, in the order of its queue, but those in shared mode that
+//! come one after the other in any order among them (each goes to an agent of its own), and the
+//! one in exclusive mode behind them after all of them. A channel gives of each message the bytes
+//! that the reader of the browser copies of it ([`tab_message_reads`]).
+//!
+//! A test that fails with one seed of its generator fails again with it as long as it runs on a
+//! runtime of one thread (`current_thread`, as `#[tokio::test]`), without real I/O nor the real
+//! clock deciding what runs, and creates its origin within that runtime: [`TestBrowser::new`]
+//! spawns the task of the origin there. The requests enter the queue of a lock in the order of
+//! their calls (the first poll of each), which the generator does not pick: two tabs that ask for
+//! a lock one after the other get it in that order with every seed.
 
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{oneshot, Notify};
+use tokio::task::JoinHandle;
 use zemdb_client::dispatch::{tab_message_reads, Channel, Channels, Locks, Received};
 use zemdb_client::ClientError;
 
 /// An origin of the browser, whose agents ([`TestTab`]) open channels and take locks.
 pub struct TestBrowser<B> {
     origin: Arc<Mutex<Origin<B>>>,
+    /// The task of the origin, until [`TestBrowser::flush`] finds that it ended.
+    pump: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// What picks a number below the one it is given: the next delivery or grant, and how long the
@@ -42,8 +53,11 @@ impl<B: Clone + Send + 'static> TestBrowser<B> {
             pick,
             queued: Arc::clone(&queued),
         }));
-        tokio::spawn(pump(Arc::downgrade(&origin), queued));
-        Self { origin }
+        let pump = tokio::spawn(pump(Arc::downgrade(&origin), queued));
+        Self {
+            origin,
+            pump: Mutex::new(Some(pump)),
+        }
     }
 }
 
@@ -73,9 +87,28 @@ impl<B> TestBrowser<B> {
         origin.locks.get(name).map_or(0, |lock| lock.queue.len())
     }
 
-    /// Once all that was sent came, and all that was granted was told.
+    /// Once all that was sent came, and all that was granted was told: with nothing left to come,
+    /// a test may assert that nothing more comes. It is not quiescence: the tasks that the last of
+    /// it woke may not have run yet, and what they send next is not sent yet, so a test that
+    /// waits for an effect waits for it (what a channel receives, a lock). It fails with the panic
+    /// of the task of the origin, if that ended.
     pub async fn flush(&self) {
         while lock(&self.origin).pending() {
+            let ended = {
+                let mut pump = lock(&self.pump);
+                match pump.as_ref().is_some_and(JoinHandle::is_finished) {
+                    true => pump.take(),
+                    false => None,
+                }
+            };
+            if let Some(ended) = ended {
+                match ended.await {
+                    Err(failed) if failed.is_panic() => {
+                        std::panic::resume_unwind(failed.into_panic())
+                    }
+                    _ => panic!("The task of the origin ended with what it did not deliver"),
+                }
+            }
             tokio::task::yield_now().await;
         }
     }
@@ -93,9 +126,8 @@ struct Origin<B> {
     /// What was sent and did not come yet, by the ids of its sender and its receiver, each in the
     /// order of its sender.
     wires: BTreeMap<(u64, u64), VecDeque<Received<B>>>,
-    /// The grants not told yet, by the names of their locks, each in its order: the agent of each,
-    /// and what tells it.
-    grants: BTreeMap<String, VecDeque<(u64, oneshot::Sender<()>)>>,
+    /// The grants not told yet, by the names of their locks, each in the order of its queue.
+    grants: BTreeMap<String, VecDeque<Granted>>,
     /// What picks the next delivery or grant, and how long to wait for it.
     pick: Pick,
     /// What wakes the task that delivers and grants.
@@ -117,6 +149,14 @@ struct Open<B> {
 struct Lock {
     held: Option<(u64, u64)>,
     queue: VecDeque<Ask>,
+}
+
+/// Grants of a lock not told yet, which are told in any order among them, once those before them
+/// were: shared ones that came one after the other, or an exclusive one alone. Of each, its agent,
+/// and what tells it.
+struct Granted {
+    shared: bool,
+    grants: Vec<(u64, oneshot::Sender<()>)>,
 }
 
 /// A request of a lock that waits, with its agent, its mode, and what tells it that it came.
@@ -171,12 +211,17 @@ impl<B> Origin<B> {
     }
 
     /// Delivers the next message of one sender to one receiver, if the receiver is still open, or
-    /// tells the next grant of one lock, whichever the generator picks.
+    /// tells one of the next grants of one lock, whichever the generator picks: nothing, if what
+    /// was pending left meanwhile (with an agent that ended).
     fn step(&mut self) {
-        let wires = self.wires.len() as u64;
-        let at = (self.pick)(wires + self.grants.len() as u64);
+        if !self.pending() {
+            return;
+        }
+        let wires = self.wires.len();
+        let next = self.grants.values().map(|granted| granted[0].grants.len());
+        let at = (self.pick)((wires + next.sum::<usize>()) as u64) as usize;
         if at < wires {
-            let key = *self.wires.keys().nth(at as usize).unwrap();
+            let key = *self.wires.keys().nth(at).unwrap();
             let wire = self.wires.get_mut(&key).unwrap();
             let message = wire.pop_front().unwrap();
             if wire.is_empty() {
@@ -188,11 +233,22 @@ impl<B> Origin<B> {
                 open.arrived.notify_one();
             }
         } else {
-            let at = (at - wires) as usize;
-            let name = self.grants.keys().nth(at).unwrap().clone();
-            let grants = self.grants.get_mut(&name).unwrap();
-            let (_, grant) = grants.pop_front().unwrap();
-            if grants.is_empty() {
+            let mut at = at - wires;
+            let name = self.grants.iter().find_map(|(name, granted)| {
+                let next = granted[0].grants.len();
+                if at < next {
+                    return Some(name.clone());
+                }
+                at -= next;
+                None
+            });
+            let name = name.unwrap();
+            let granted = self.grants.get_mut(&name).unwrap();
+            let (_, grant) = granted[0].grants.remove(at);
+            if granted[0].grants.is_empty() {
+                granted.pop_front();
+            }
+            if granted.is_empty() {
                 self.grants.remove(&name);
             }
             // A request whose agent stopped waiting leaves the queue once it is dropped.
@@ -202,7 +258,8 @@ impl<B> Origin<B> {
 
     /// Grants the queue of the lock of `name` in its order, up to the first request that waits:
     /// an exclusive one is held until it is released, and a shared one is released at once. The
-    /// grant is told later, by the task of the origin.
+    /// grant is told later, by the task of the origin: those in shared mode that come one after the
+    /// other, in any order among them.
     fn grant(&mut self, name: &str) {
         let Some(lock) = self.locks.get_mut(name) else {
             return;
@@ -214,8 +271,14 @@ impl<B> Origin<B> {
             if !ask.shared {
                 lock.held = Some((ask.id, ask.agent));
             }
-            let grants = self.grants.entry(name.to_string()).or_default();
-            grants.push_back((ask.agent, ask.grant));
+            let granted = self.grants.entry(name.to_string()).or_default();
+            match granted.back_mut() {
+                Some(last) if last.shared && ask.shared => last.grants.push((ask.agent, ask.grant)),
+                _ => granted.push_back(Granted {
+                    shared: ask.shared,
+                    grants: vec![(ask.agent, ask.grant)],
+                }),
+            }
             self.queued.notify_one();
         }
     }
@@ -246,10 +309,13 @@ impl<B> TestTab<B> {
         let mut origin = lock(&self.origin);
         origin.ended.insert(self.agent);
         origin.channels.retain(|_, open| open.agent != self.agent);
-        for grants in origin.grants.values_mut() {
-            grants.retain(|(agent, _)| *agent != self.agent);
+        for granted in origin.grants.values_mut() {
+            for granted in granted.iter_mut() {
+                granted.grants.retain(|(agent, _)| *agent != self.agent);
+            }
+            granted.retain(|granted| !granted.grants.is_empty());
         }
-        origin.grants.retain(|_, grants| !grants.is_empty());
+        origin.grants.retain(|_, granted| !granted.is_empty());
         let names = origin.locks.keys().cloned().collect::<Vec<_>>();
         for name in names {
             let lock = origin.locks.get_mut(&name).unwrap();

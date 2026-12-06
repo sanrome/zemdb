@@ -22,6 +22,7 @@ use rng::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
@@ -1261,14 +1262,26 @@ async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
 /// The seeds of the channels and the locks in memory that their tests go through.
 const SEEDS: std::ops::Range<u64> = 0..64;
 
-/// Runs `test` with each seed of [`SEEDS`], each in a task of its own, and fails with the seed
-/// that makes it fail, to run it again with it.
-async fn with_each_seed<F: Future<Output = ()> + Send + 'static>(test: impl Fn(u64) -> F) {
+/// The longest a test of the channels and the locks in memory takes with one seed.
+const PER_SEED: Duration = Duration::from_secs(30);
+
+/// Runs `test` with each seed of [`SEEDS`], each in a task of its own and for at most
+/// [`PER_SEED`], and gives what each gave: it fails with the seed that makes it fail or hang, to
+/// run it again with it.
+async fn with_each_seed<F>(test: impl Fn(u64) -> F) -> Vec<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut gave = Vec::new();
     for seed in SEEDS {
-        if let Err(failed) = tokio::spawn(test(seed)).await {
-            panic!("With the seed {seed}: {failed}");
+        match tokio::time::timeout(PER_SEED, tokio::spawn(test(seed))).await {
+            Ok(Ok(output)) => gave.push(output),
+            Ok(Err(failed)) => panic!("With the seed {seed}: {failed}"),
+            Err(_) => panic!("With the seed {seed}: it did not end within {PER_SEED:?}"),
         }
     }
+    gave
 }
 
 /// What orders the deliveries and the grants of an origin, from `seed`.
@@ -1389,8 +1402,7 @@ async fn the_channels_in_memory_deliver_in_the_order_of_each_sender_and_only_to_
 
 #[tokio::test]
 async fn the_channels_in_memory_reorder_the_messages_of_two_senders_but_never_those_of_one() {
-    let mut orders = HashSet::new();
-    for seed in SEEDS {
+    let orders = with_each_seed(|seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
         let (a_x, b_x) = (a.open("x").unwrap(), b.open("x").unwrap());
@@ -1402,17 +1414,18 @@ async fn the_channels_in_memory_reorder_the_messages_of_two_senders_but_never_th
         let order = order.into_iter().map(|(_, beside)| beside);
         let order = order.collect::<Vec<_>>();
         let of_a = order.iter().filter(|beside| *beside % 2 == 1);
-        assert_eq!(of_a.collect::<Vec<_>>(), [&1, &3], "With the seed {seed}");
-        orders.insert(order);
-    }
+        assert_eq!(of_a.collect::<Vec<_>>(), [&1, &3]);
+        order
+    })
+    .await;
     // The message of `b` before those of `a`, between them, and after them.
+    let orders = orders.into_iter().collect::<HashSet<_>>();
     assert_eq!(orders.len(), 3, "{orders:?}");
 }
 
 #[tokio::test]
 async fn a_message_in_memory_comes_before_or_after_the_grant_of_a_lock_released_once_it_was_sent() {
-    let mut seen = HashSet::new();
-    for seed in SEEDS {
+    let seen = with_each_seed(|seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b) = (browser.tab(), browser.tab());
         let (a_x, b_x) = (a.open("x").unwrap(), b.open("x").unwrap());
@@ -1440,15 +1453,103 @@ async fn a_message_in_memory_comes_before_or_after_the_grant_of_a_lock_released_
         a_x.send(b"sent", 1).unwrap();
         drop(held);
         let ((granted, came), b_x) = waits.await.unwrap();
-        seen.insert((granted, came));
         // It comes once, before the grant, with it or after it.
         let after = received(&browser, &b_x).await;
         let wanted = [(b"sent".to_vec(), 1)].into_iter().filter(|_| !came);
-        assert_eq!(after, wanted.collect::<Vec<_>>(), "With the seed {seed}");
-    }
+        assert_eq!(after, wanted.collect::<Vec<_>>());
+        (granted, came)
+    })
+    .await;
     // The message first, and the grant first.
     let (message, grant) = (seen.contains(&(false, true)), seen.contains(&(true, false)));
     assert!(message && grant, "{seen:?}");
+}
+
+#[tokio::test]
+async fn the_shared_grants_in_memory_given_together_come_in_any_order_before_the_exclusive_one() {
+    let orders = with_each_seed(|seed| async move {
+        let browser = TestBrowser::<u32>::new(seeded(seed));
+        let (a, b, c, d) = (browser.tab(), browser.tab(), browser.tab(), browser.tab());
+        let held = settled(&browser, &mut a.exclusive("l")).await;
+        let held = held.unwrap().unwrap();
+        // `b` and `c` wait in shared mode, and `d` in exclusive mode behind them.
+        let mut waiting: Vec<Pin<Box<dyn Future<Output = bool> + Send + '_>>> = vec![
+            Box::pin(b.shared("l").map(|granted| granted.is_ok())),
+            Box::pin(c.shared("l").map(|granted| granted.is_ok())),
+            Box::pin(d.exclusive("l").map(|granted| granted.is_ok())),
+        ];
+        for asked in &mut waiting {
+            assert!(settled(&browser, asked).await.is_none());
+        }
+        assert_eq!(browser.queued("l"), 3);
+        // Once it is released, which are told first: polled together each time, those told
+        // between two polls come together.
+        drop(held);
+        let (mut left, mut order) = (vec![0, 1, 2], Vec::new());
+        std::future::poll_fn(|context| {
+            let mut told = Vec::new();
+            for at in left.iter().copied() {
+                if let Poll::Ready(granted) = waiting[at].as_mut().poll(context) {
+                    assert!(granted);
+                    told.push(at);
+                }
+            }
+            left.retain(|at| !told.contains(at));
+            if !told.is_empty() {
+                order.push(told);
+            }
+            match left.is_empty() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        })
+        .await;
+        // When each was told: the exclusive one, never before the shared ones.
+        let when = |at: usize| order.iter().position(|told| told.contains(&at)).unwrap();
+        assert!(when(2) >= when(0).max(when(1)), "{order:?}");
+        (when(0), when(1))
+    })
+    .await;
+    // `b` first, and `c` first.
+    let b_first = orders.iter().any(|(b, c)| b < c);
+    let c_first = orders.iter().any(|(b, c)| c < b);
+    assert!(b_first && c_first, "{orders:?}");
+}
+
+#[tokio::test]
+async fn a_tab_in_memory_that_ends_before_its_grant_is_told_never_gets_it_and_the_origin_goes_on() {
+    let untold = with_each_seed(|seed| async move {
+        let browser = TestBrowser::<u32>::new(seeded(seed));
+        let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
+        let (b_x, c_x) = (b.open("x").unwrap(), c.open("x").unwrap());
+        // The lock is granted at once and told later: `a` ends while the origin waits to tell
+        // it, or once it was told.
+        let mut asked = a.exclusive("l");
+        assert!(ready(&mut asked).is_none());
+        tokio::task::yield_now().await;
+        let told = ready(&mut asked);
+        a.end();
+        // More yields than the origin waits for the next: it steps with nothing left to tell.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        if told.is_none() {
+            let ended = settled(&browser, &mut asked).await;
+            assert!(matches!(ended, Some(Err(ClientError::Config(_)))));
+        }
+        // What is sent afterwards comes, and the lock is free for another.
+        b_x.send(b"after", 1).unwrap();
+        assert_eq!(received(&browser, &c_x).await, [(b"after".to_vec(), 1)]);
+        let held = settled(&browser, &mut b.exclusive("l")).await;
+        assert!(held.is_some_and(|held| held.is_ok()));
+        told.is_none()
+    })
+    .await;
+    // It ended before its grant was told with some seeds, and after it with others.
+    assert!(
+        untold.contains(&true) && untold.contains(&false),
+        "{untold:?}"
+    );
 }
 
 #[tokio::test]
