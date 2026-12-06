@@ -21,8 +21,8 @@ use zemdb_storage::files::OpfsFiles;
 use zemdb_storage::{DiskStorageEngine, DiskStorageOptions};
 
 use super::{
-    codec, Answer, Cut, DispatchConfig, Dispatcher, Message, PageTokens, Platform, Reply, Request,
-    Undecodable,
+    codec, Answer, Cut, DispatchConfig, Dispatcher, Granted, Message, PageTokens, Platform, Reply,
+    Request, Undecodable,
 };
 use crate::{
     ClientError, FetchTransport, FetchTransportConfig, FileMetadata, WebCryptoEngine, ZemdbClient,
@@ -205,8 +205,9 @@ fn transferable(bytes: &[u8]) -> ArrayBuffer {
 
 /// The platform of the Worker: the disk engine and the metadata over the Origin Private File
 /// System in the directory of the configuration, the metadata waiting for the lock of their
-/// directory if the configuration says so, the transport over `fetch` with its URL and its
-/// options, the tokens of the pages and the engine whose keys the pages give.
+/// directory if the configuration shares it, and telling once they have it, the transport over
+/// `fetch` with its URL and its options, the tokens of the pages and the engine whose keys the
+/// pages give.
 struct Browser {
     crypto: Arc<WebCryptoEngine>,
 }
@@ -218,6 +219,7 @@ impl Platform for Browser {
         config: DispatchConfig,
         tokens: PageTokens,
         cut: Cut,
+        granted: Granted,
     ) -> Result<ZemdbClient, ClientError> {
         let dir = Path::new(&config.directory);
         let mut transport = FetchTransportConfig::new(config.server);
@@ -225,7 +227,8 @@ impl Platform for Browser {
         transport.max_streams = config.max_streams;
         let transport = FetchTransport::new(transport)?;
         let storage = DiskStorageEngine::new(DiskStorageOptions::new(dir))?;
-        let metadata = FileMetadata::new(dir).wait(config.wait).stop_waiting(cut);
+        let metadata = FileMetadata::new(dir).wait(config.share).stop_waiting(cut);
+        let metadata = metadata.on_locked(granted);
         let crypto = Some(Arc::clone(&self.crypto) as Arc<dyn CryptoEngine>);
         ZemdbClient::open(config.client, storage, metadata, transport, tokens, crypto).await
     }

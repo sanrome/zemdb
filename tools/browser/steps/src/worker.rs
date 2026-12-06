@@ -200,7 +200,10 @@ impl Inbox {
 
 fn tab_of(notice: &Notice) -> u64 {
     match notice {
-        Notice::Value { tab, .. } | Notice::Ended { tab, .. } | Notice::Token { tab, .. } => *tab,
+        Notice::Value { tab, .. }
+        | Notice::Ended { tab, .. }
+        | Notice::Token { tab, .. }
+        | Notice::Released { tab, .. } => *tab,
     }
 }
 
@@ -456,14 +459,14 @@ async fn create_room(run: &str, name: &str) -> Result<RoomId, JsError> {
 
 /// The configuration of the client of the scenario `name` of the run, over `server`, in `Manual`
 /// with its heartbeat every 59 s, so that nothing of it competes with what the steps look at;
-/// whether its open waits for the directory, `wait`.
-fn config(run: &str, name: &str, server: &str, wait: bool) -> DispatchConfig {
+/// whether its open waits for the directory, `share`.
+fn config(run: &str, name: &str, server: &str, share: bool) -> DispatchConfig {
     let mut client = ClientConfig::new("harness");
     client.freshness = Freshness::Manual;
     client.heartbeat_interval = Duration::from_secs(59);
     DispatchConfig {
         client,
-        wait,
+        share,
         ..DispatchConfig::new("harness", server, &directory(run, name))
     }
 }

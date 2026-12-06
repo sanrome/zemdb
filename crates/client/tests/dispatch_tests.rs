@@ -1,9 +1,13 @@
 //! The dispatcher of the runtime of a browser Worker, in native, over the facade against the
 //! server in process: each command gives what its call of the facade gives, in a task of its
 //! own, with its reply to its tab; the client opens once, and after its shutdown every command on
-//! a room is `RoomClosed`; a tab that left releases its rooms and ends its subscriptions; a
-//! subscription has one value in flight until its tab confirms it; the tokens come from a tab of
-//! the room; and every command, reply and notice goes through `bincode` unchanged.
+//! a room is `RoomClosed`; a room is of the tabs that opened it, each with its close and its mode,
+//! and a discard tells the others; a tab that left releases its rooms and ends its subscriptions;
+//! a subscription, of a room of its tab, has one value in flight until its tab confirms it; the
+//! tokens come from one tab of the room after another; the commands of a tab, or of every tab but
+//! that of the `Open`, may be cut, and the open may stop waiting for its directory, which the
+//! platform tells once it is of the tab; and every command, reply and notice goes through
+//! `bincode` unchanged, with the bytes that the version of the protocol between the tabs names.
 #![allow(clippy::disallowed_methods)]
 
 mod common;
@@ -19,6 +23,7 @@ use rng::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 use std::path::Path;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tempfile::tempdir;
@@ -26,8 +31,8 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use zemdb_client::dispatch::{
     decode_command, decode_message, encode_command, encode_message, Answer, Command, Cut,
-    DispatchConfig, Dispatcher, Message, Notice, PageTokens, Platform, Reply, Request, RoomCall,
-    Table, TableCall, Undecodable, Watch, MAX_COMMAND_BYTES,
+    DispatchConfig, Dispatcher, Granted, Message, Notice, PageTokens, Platform, Reply, Request,
+    RoomCall, Table, TableCall, Undecodable, Watch, MAX_COMMAND_BYTES, TABS_PROTOCOL_VERSION,
 };
 use zemdb_client::{
     ClientConfig, ClientError, Direction, FileMetadata, Freshness, Key, Rejection, RoomHandle,
@@ -64,6 +69,9 @@ struct TestPlatform {
     /// Whether an open that waits stops waiting once its cut ends, as a store that waits for
     /// its directory in the queue of its lock: it then fails with `InUse`, and opens nothing.
     stops: bool,
+    /// Whether an open tells that the directory is of the tab once it came, before it opens the
+    /// client, as the store tells it once it has the lock of its directory.
+    tells: bool,
 }
 
 impl TestPlatform {
@@ -75,6 +83,7 @@ impl TestPlatform {
             engine: Arc::default(),
             gate: Arc::default(),
             stops: false,
+            tells: true,
         }
     }
 
@@ -104,6 +113,7 @@ impl Platform for TestPlatform {
         config: DispatchConfig,
         tokens: PageTokens,
         cut: Cut,
+        granted: Granted,
     ) -> Result<ZemdbClient, ClientError> {
         // The directory, if it came, before the cut, as the store takes its lock.
         tokio::select! {
@@ -112,6 +122,9 @@ impl Platform for TestPlatform {
             () = cut.ended(), if self.stops => {
                 return Err(ClientError::InUse("the open stopped waiting".to_string()));
             }
+        }
+        if self.tells {
+            granted.tell();
         }
         let dir = Path::new(&config.directory);
         let storage = TestEngine::new(DiskStorageEngine::new(options(dir))?);
@@ -996,8 +1009,31 @@ async fn each_reply_goes_to_its_tab_and_a_tab_that_left_closes_only_the_rooms_no
     assert!(!is_open(&mut page, &b).await);
     assert!(!is_open(&mut page, &c).await);
 
-    // A room that a tab closed or discarded, and another opened again, is only of the one that
-    // opened it again: it closes once that one leaves, whichever leaves first.
+    // A room of two tabs: the close of one leaves it open for the other, which reads it, and the
+    // close of the other closes it; that of a tab that does not hold it is `RoomClosed`, and
+    // closes nothing.
+    for tab in [one, two] {
+        assert_eq!(
+            page.call(tab, on_room(&a, RoomCall::Open)).await,
+            Ok(Answer::Done)
+        );
+    }
+    let close = || on_room(&a, RoomCall::Close);
+    assert_eq!(page.call(one, close()).await, Ok(Answer::Done));
+    assert!(is_open(&mut page, &a).await);
+    let read_a = page.call(two, read(&a)).await;
+    assert_eq!(read_a, Ok(Answer::Row(Some(note(1, "bob", "Hello")))));
+    for tab in [one, three] {
+        let closed = page.call(tab, close()).await;
+        assert_eq!(closed, Err(ClientError::RoomClosed(a.clone())));
+        assert!(is_open(&mut page, &a).await);
+    }
+    assert_eq!(page.call(two, close()).await, Ok(Answer::Done));
+    assert!(!is_open(&mut page, &a).await);
+
+    // A room that its only tab closed, or that a tab discarded, and another opened again, is
+    // only of the one that opened it again: it closes once that one leaves, whichever leaves
+    // first.
     for ended in [RoomCall::Close, RoomCall::Discard] {
         for first in [one, two] {
             let calls = [(one, RoomCall::Open), (one, ended), (two, RoomCall::Open)];
@@ -1117,6 +1153,30 @@ async fn the_calls_that_open_close_or_discard_a_room_run_in_the_order_they_were_
             assert_eq!(opened, Ok(Answer::Done));
             assert_eq!(page.call(2, Request::Left).await, Ok(Answer::Done));
             assert!(!is_open(&mut page, &room_id).await, "{ended:?}");
+            // An open of two tabs and a close or a discard of the first, sent together: a close
+            // leaves the room open, of the second, which closes it, and a discard closes it for
+            // both, and tells the second.
+            let ids = [
+                page.send(1, on_room(&room_id, RoomCall::Open)),
+                page.send(2, on_room(&room_id, RoomCall::Open)),
+                page.send(1, on_room(&room_id, ended)),
+            ];
+            for id in ids {
+                assert_eq!(page.reply(id).await.result, Ok(Answer::Done), "{ended:?}");
+            }
+            let open = is_open(&mut page, &room_id).await;
+            assert_eq!(open, ended == RoomCall::Close, "{ended:?}");
+            if open {
+                let closed = page.call(2, on_room(&room_id, RoomCall::Close)).await;
+                assert_eq!(closed, Ok(Answer::Done));
+                assert!(!is_open(&mut page, &room_id).await);
+            } else {
+                let released = Notice::Released {
+                    tab: 2,
+                    room_id: room_id.clone(),
+                };
+                assert_eq!(page.notice().await, released);
+            }
             // An open and the notice that its tab left, sent together: the room opens, and
             // then closes.
             let ids = [
@@ -1129,6 +1189,60 @@ async fn the_calls_that_open_close_or_discard_a_room_run_in_the_order_they_were_
             assert!(!is_open(&mut page, &room_id).await, "{ended:?}");
         }
     }
+}
+
+/// A discard tells each other tab that held the room, and not the tab that discarded it nor one
+/// that did not hold it, before the replies to the calls of the room dispatched after it.
+#[tokio::test]
+async fn a_discard_tells_each_other_tab_of_the_room_before_the_replies_to_the_next_calls_of_it() {
+    let (server, room_id) = notes().await;
+    let dir = tempdir().unwrap();
+    let (mut page, _, _) = opened(&server, dir.path()).await;
+    for tab in [1, 2, 3, 4] {
+        open_room(&mut page, tab, &room_id).await;
+    }
+    // Tab 4 closed it, and tab 5 never opened it.
+    let closed = page.call(4, on_room(&room_id, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
+    // Tab 1 discards it; right after, tab 4 closes it, and tab 5 opens it.
+    let ids = [
+        page.send(1, on_room(&room_id, RoomCall::Discard)),
+        page.send(4, on_room(&room_id, RoomCall::Close)),
+        page.send(5, on_room(&room_id, RoomCall::Open)),
+    ];
+    let not_held = Err(ClientError::RoomClosed(room_id.clone()));
+    for (id, result) in ids
+        .into_iter()
+        .zip([Ok(Answer::Done), not_held, Ok(Answer::Done)])
+    {
+        assert_eq!(page.reply(id).await.result, result);
+    }
+    let released = |tab| Notice::Released {
+        tab,
+        room_id: room_id.clone(),
+    };
+    let mut notices = vec![page.notice().await, page.notice().await];
+    notices.sort_by_key(|notice| match notice {
+        Notice::Released { tab, .. } => *tab,
+        notice => panic!("{notice:?}"),
+    });
+    assert_eq!(notices, [released(2), released(3)]);
+    assert!(page.no_notice().await);
+    for tab in [2, 3] {
+        for id in ids {
+            assert!(page.logged_notice(&released(tab)) < page.logged_reply(id));
+        }
+    }
+    // The room is of tab 5 alone: the close of each other tab is `RoomClosed`, and its own closes
+    // it.
+    for tab in [1, 2, 3, 4] {
+        let closed = page.call(tab, on_room(&room_id, RoomCall::Close)).await;
+        assert_eq!(closed, Err(ClientError::RoomClosed(room_id.clone())));
+    }
+    assert!(is_open(&mut page, &room_id).await);
+    let closed = page.call(5, on_room(&room_id, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
+    assert!(!is_open(&mut page, &room_id).await);
 }
 
 /// The status of `room_id`, as another tab asks for it.
@@ -1417,6 +1531,7 @@ impl Platform for PanicsOnce {
         config: DispatchConfig,
         tokens: PageTokens,
         cut: Cut,
+        granted: Granted,
     ) -> Result<ZemdbClient, ClientError> {
         if !self
             .panicked
@@ -1424,7 +1539,7 @@ impl Platform for PanicsOnce {
         {
             panic!("The platform panics");
         }
-        self.inner.open(config, tokens, cut).await
+        self.inner.open(config, tokens, cut, granted).await
     }
 }
 
@@ -1615,6 +1730,8 @@ async fn an_unwatch_or_a_left_ends_a_subscription_without_a_value_in_flight() {
     let bob = Answer::Rows(vec![note(1, "bob", "Hello")]);
     let mut subscriptions = Vec::new();
     for tab in [1, 2] {
+        let opened = page.call(tab, on_room(&room_id, RoomCall::Open)).await;
+        assert_eq!(opened, Ok(Answer::Done));
         let subscription = subscribe(&mut page, tab, &room_id, Watch::Rows(Scan::new())).await;
         let value = value_of(tab, subscription, bob.clone());
         assert_eq!(page.notice().await, value);
@@ -1710,6 +1827,8 @@ async fn a_watch_gives_what_the_facade_gives_for_a_room_or_a_table_it_cannot_rea
     assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
     assert_eq!(page.call(TAB, all()).await, closed);
     open_room(&mut page, TAB, &room_id).await;
+    // From a tab that does not hold the room, also open, `RoomClosed`.
+    assert_eq!(page.call(2, all()).await, closed);
     // A table that the schema does not have is `InvalidOperation`, and a key that the schema
     // does not take is a read that fails: a value of the subscription.
     let nope = Table {
@@ -1734,6 +1853,106 @@ async fn a_watch_gives_what_the_facade_gives_for_a_room_or_a_table_it_cannot_rea
         panic!("{notice:?}");
     };
     assert_eq!(subscription, wrong);
+    assert_eq!(watches(&mut page, &room_id).await, 1);
+}
+
+/// A room of two tabs: the close of one leaves it open for the other, which goes on reading and
+/// writing in it, and ends only the subscriptions of the first in that room, each with its end,
+/// the one with its value in flight once it is confirmed; the close of a tab that does not hold it
+/// is `RoomClosed`, and closes nothing; and the `Left` of its last tab closes it.
+#[tokio::test]
+async fn the_close_of_a_tab_ends_its_subscriptions_of_the_room_which_stays_open_for_the_others() {
+    let server = TestServer::new();
+    let [a, b] = [
+        notes_in(&server, "room-a").await,
+        notes_in(&server, "room-b").await,
+    ];
+    let dir = tempdir().unwrap();
+    let (mut page, _, _) = opened(&server, dir.path()).await;
+    for (tab, room_id) in [(1, &a), (2, &a), (1, &b)] {
+        open_room(&mut page, tab, room_id).await;
+    }
+    let bob = note(1, "bob", "Hello");
+    // Tab 1 watches A twice, once with its value confirmed and once with it in flight, and B
+    // once; tab 2 watches A.
+    let confirmed = subscribe(&mut page, 1, &a, Watch::Row(key(1, "bob"))).await;
+    let value = value_of(1, confirmed, Answer::Row(Some(bob.clone())));
+    assert_eq!(page.notice().await, value);
+    confirm(&mut page, 1, confirmed).await;
+    let in_flight = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new())).await;
+    let value = value_of(1, in_flight, Answer::Rows(vec![bob.clone()]));
+    assert_eq!(page.notice().await, value);
+    let of_b = subscribe(&mut page, 1, &b, Watch::Rows(Scan::new())).await;
+    let value = value_of(1, of_b, Answer::Rows(vec![bob.clone()]));
+    assert_eq!(page.notice().await, value);
+    confirm(&mut page, 1, of_b).await;
+    let of_two = subscribe(&mut page, 2, &a, Watch::Rows(Scan::new())).await;
+    let value = value_of(2, of_two, Answer::Rows(vec![bob.clone()]));
+    assert_eq!(page.notice().await, value);
+    confirm(&mut page, 2, of_two).await;
+    assert_eq!(watches(&mut page, &a).await, 3);
+
+    // Tab 1 closes A: its subscriptions of A end, the one with its value in flight once it is
+    // confirmed, and A stays open, of tab 2.
+    let closed = page.call(1, on_room(&a, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
+    assert_eq!(page.notice().await, ended(1, confirmed));
+    assert!(page.no_notice().await);
+    confirm(&mut page, 1, in_flight).await;
+    assert_eq!(page.notice().await, ended(1, in_flight));
+    assert!(is_open(&mut page, &a).await);
+    assert_eq!(watches(&mut page, &a).await, 1);
+    // Tab 2 reads A and writes in it, and its subscription takes the change; that of tab 1 in B
+    // goes on.
+    let read = page.call(2, on_notes(&a, TableCall::Get(key(1, "bob"))));
+    assert_eq!(read.await, Ok(Answer::Row(Some(bob.clone()))));
+    let world = insert(&mut page, 2, &a, 2, "World").await;
+    let value = value_of(2, of_two, Answer::Rows(vec![bob.clone(), world]));
+    assert_eq!(page.notice().await, value);
+    let again = insert(&mut page, 1, &b, 3, "Again").await;
+    let value = value_of(1, of_b, Answer::Rows(vec![bob.clone(), again]));
+    assert_eq!(page.notice().await, value);
+    assert!(page.no_notice().await);
+    // Its close again, and that of a tab that never held A, are `RoomClosed`, and close nothing.
+    for tab in [1, 3] {
+        let closed = page.call(tab, on_room(&a, RoomCall::Close)).await;
+        assert_eq!(closed, Err(ClientError::RoomClosed(a.clone())));
+    }
+    assert!(is_open(&mut page, &a).await);
+    // The `Left` of tab 2, the last tab of A, closes it; B stays open, of tab 1.
+    assert_eq!(page.call(2, Request::Left).await, Ok(Answer::Done));
+    assert!(!is_open(&mut page, &a).await);
+    assert!(is_open(&mut page, &b).await);
+    assert!(page.no_notice().await);
+}
+
+/// A `Watch` of a tab that does not hold its room, because it never opened it, it closed it, or it
+/// left, is `RoomClosed`, with no subscription: the status of the room counts none, and no value
+/// comes.
+#[tokio::test]
+async fn a_watch_of_a_tab_that_does_not_hold_its_room_is_room_closed_without_a_subscription() {
+    let (server, room_id) = notes().await;
+    let dir = tempdir().unwrap();
+    let (mut page, _, _) = opened(&server, dir.path()).await;
+    for tab in [TAB, 1, 2] {
+        open_room(&mut page, tab, &room_id).await;
+    }
+    let closed = page.call(1, on_room(&room_id, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
+    assert_eq!(page.call(2, Request::Left).await, Ok(Answer::Done));
+    // Tab 3 never opened it, tab 1 closed it, and tab 2 left.
+    for tab in [3, 1, 2] {
+        for what in [Watch::Rows(Scan::new()), Watch::Row(key(1, "bob"))] {
+            let watched = page.call(tab, watch(&room_id, what)).await;
+            let closed = Err(ClientError::RoomClosed(room_id.clone()));
+            assert_eq!(watched, closed, "{tab}");
+        }
+    }
+    assert_eq!(watches(&mut page, &room_id).await, 0);
+    assert!(page.no_notice().await);
+    // The tab that holds it subscribes.
+    let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
+    assert_eq!(subscription_of(&page.notice().await), all);
     assert_eq!(watches(&mut page, &room_id).await, 1);
 }
 
@@ -1775,14 +1994,26 @@ async fn a_discard_on_request_ends_the_subscriptions_of_its_room() {
     let value = value_of(TAB, one, Answer::Row(Some(world.clone())));
     assert_eq!(page.notice().await, value);
     confirm(&mut page, TAB, one).await;
+    let opened = page.call(2, on_room(&room_id, RoomCall::Open)).await;
+    assert_eq!(opened, Ok(Answer::Done));
     let two = subscribe(&mut page, 2, &room_id, Watch::Rows(Scan::new())).await;
     let value = value_of(2, two, Answer::Rows(vec![bob.clone(), world]));
     assert_eq!(page.notice().await, value);
     // Another tab discards the room: each subscription ends, the one with its value in flight
-    // once it is confirmed.
+    // once it is confirmed, and each tab that held the room is told.
     let discarded = page.call(3, on_room(&room_id, RoomCall::Discard)).await;
     assert_eq!(discarded, Ok(Answer::Done));
-    assert_eq!(page.notice().await, ended(TAB, one));
+    let released = |tab| Notice::Released {
+        tab,
+        room_id: room_id.clone(),
+    };
+    let mut notices = Vec::new();
+    while notices.len() < 3 {
+        notices.push(page.notice().await);
+    }
+    for notice in [ended(TAB, one), released(TAB), released(2)] {
+        assert!(notices.contains(&notice), "{notices:?}");
+    }
     assert!(page.no_notice().await);
     confirm(&mut page, 2, two).await;
     assert_eq!(page.notice().await, ended(2, two));
@@ -1811,9 +2042,10 @@ async fn each_value_goes_to_the_tab_of_its_subscription_and_a_tab_that_left_ends
     let dir = tempdir().unwrap();
     let (mut page, _, _) = opened(&server, dir.path()).await;
     let (one, two, three) = (1, 2, 3);
-    open_room(&mut page, one, &room_id).await;
-    open_room(&mut page, two, &room_id).await;
-    // Tabs 1 and 2 watch the same row, and tab 3, which did not open the room, every row.
+    for tab in [one, two, three] {
+        open_room(&mut page, tab, &room_id).await;
+    }
+    // Tabs 1 and 2 watch the same row, and tab 3 every row.
     let ana = Watch::Row(key(2, "ana"));
     let first = subscribe(&mut page, one, &room_id, ana.clone()).await;
     assert_eq!(page.notice().await, value_of(one, first, Answer::Row(None)));
@@ -1860,7 +2092,7 @@ async fn each_value_goes_to_the_tab_of_its_subscription_and_a_tab_that_left_ends
     assert_eq!(watches(&mut page, &room_id).await, 3);
 
     // Tab 1 leaves: its subscription ends, and those of the others do not. The room stays open:
-    // tab 2 opened it too.
+    // tabs 2 and 3 opened it too.
     assert_eq!(page.call(one, Request::Left).await, Ok(Answer::Done));
     assert_eq!(watches(&mut page, &room_id).await, 2);
     confirm(&mut page, one, first).await;
@@ -1868,8 +2100,8 @@ async fn each_value_goes_to_the_tab_of_its_subscription_and_a_tab_that_left_ends
     let bye = note(2, "ana", "Bye");
     let value = value_of(two, second, Answer::Row(Some(bye.clone())));
     assert_eq!(page.notice().await, value);
-    // Tab 3 leaves, with its value in flight: its subscription ends too, though it did not open
-    // the room.
+    // Tab 3 leaves, with its value in flight: its subscription ends too, and the room stays open,
+    // of tab 2.
     assert_eq!(page.call(three, Request::Left).await, Ok(Answer::Done));
     assert_eq!(watches(&mut page, &room_id).await, 1);
     confirm(&mut page, three, third).await;
@@ -1895,6 +2127,13 @@ async fn in_periodic_the_worker_is_live_while_the_room_has_a_subscription_of_the
         status_of(page, room_id).await.worker.unwrap().freshness
     }
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Periodic);
+    // Tabs 1 and 2 open the room too, without asking for a mode: with that of the configuration,
+    // `Manual`, it stays in `Periodic`, the freshest.
+    for tab in [1, 2] {
+        let opened = page.call(tab, on_room(&room_id, RoomCall::Open)).await;
+        assert_eq!(opened, Ok(Answer::Done));
+    }
+    assert_eq!(mode(&mut page, &room_id).await, Freshness::Periodic);
     // The first subscription asks the worker for `Live`; ending one of two leaves it in `Live`,
     // and ending the last, with the tab that left, asks for `Periodic`.
     let first = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new())).await;
@@ -1906,16 +2145,178 @@ async fn in_periodic_the_worker_is_live_while_the_room_has_a_subscription_of_the
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Live);
     assert_eq!(page.call(2, Request::Left).await, Ok(Answer::Done));
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Periodic);
-    // One that ends with its room, which opens again in `Periodic`.
+    // One that ends once its tab closes the room, which stays open, of the tab that opened it
+    // first, and which, closed by it, opens again in `Periodic`.
     let third = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new())).await;
     assert_eq!(subscription_of(&page.notice().await), third);
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Live);
     confirm(&mut page, 1, third).await;
-    let closed = page.call(TAB, on_room(&room_id, RoomCall::Close)).await;
+    let closed = page.call(1, on_room(&room_id, RoomCall::Close)).await;
     assert_eq!(closed, Ok(Answer::Done));
     assert_eq!(page.notice().await, ended(1, third));
+    assert_eq!(mode(&mut page, &room_id).await, Freshness::Periodic);
+    let closed = page.call(TAB, on_room(&room_id, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
     open_room(&mut page, TAB, &room_id).await;
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Periodic);
+}
+
+/// The mode of the worker of `room_id`, as its status tells.
+async fn mode_of(page: &mut Page, room_id: &RoomId) -> Freshness {
+    status_of(page, room_id).await.worker.unwrap().freshness
+}
+
+/// Asks from `tab` for `freshness` for `room_id`.
+async fn ask_for(page: &mut Page, tab: u64, room_id: &RoomId, freshness: Freshness) {
+    let asked = page.call(tab, on_room(room_id, RoomCall::SetFreshness(freshness)));
+    assert_eq!(asked.await, Ok(Answer::Done));
+}
+
+/// A page whose dispatcher opened the client of ana over `dir` in `freshness`, through a transport
+/// to `server`.
+async fn opened_in(server: &TestServer, dir: &Path, freshness: Freshness) -> Page {
+    let platform = TestPlatform::new(&server.transport());
+    let mut page = Page::new(&platform);
+    let mut config = config(dir);
+    config.client.freshness = freshness;
+    let opened = page.call(TAB, Request::Open(Box::new(config))).await;
+    assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
+    page
+}
+
+/// A room runs in the freshest of the modes of the tabs that hold it, each the one it asked for,
+/// or else that of the configuration: with a watch, a tab in `periodic` makes it `live`; a request
+/// of a tab that does not hold the room counts once it opens it, also as its first tab, and the
+/// room opens in it; and a tab that closes the room, or leaves, counts no more.
+#[tokio::test]
+async fn a_room_runs_in_the_freshest_mode_of_its_tabs_each_the_one_it_asked_for_or_the_default() {
+    use Freshness::{Live, Manual, Periodic};
+    let server = TestServer::new();
+    let [a, b] = [
+        notes_in(&server, "room-a").await,
+        notes_in(&server, "room-b").await,
+    ];
+    let dir = tempdir().unwrap();
+    let mut page = opened_in(&server, dir.path(), Periodic).await;
+    // Two tabs ask for `manual` and for `live`, in either order: `live`, and once the tab of
+    // `live` closes the room, or leaves, the `manual` of the other. Without a request, each counts
+    // with the `periodic` of the configuration.
+    for first in [Manual, Live] {
+        for leaves in [false, true] {
+            for tab in [1, 2] {
+                open_room(&mut page, tab, &a).await;
+            }
+            assert_eq!(mode_of(&mut page, &a).await, Periodic);
+            let second = if first == Manual { Live } else { Manual };
+            ask_for(&mut page, 1, &a, first).await;
+            let with_the_other = if first == Live { Live } else { Periodic };
+            assert_eq!(mode_of(&mut page, &a).await, with_the_other);
+            ask_for(&mut page, 2, &a, second).await;
+            assert_eq!(mode_of(&mut page, &a).await, Live);
+            let live = if first == Live { 1 } else { 2 };
+            let ends = match leaves {
+                true => Request::Left,
+                false => on_room(&a, RoomCall::Close),
+            };
+            assert_eq!(page.call(live, ends).await, Ok(Answer::Done));
+            assert_eq!(mode_of(&mut page, &a).await, Manual, "{first:?}, {leaves}");
+            for tab in [1, 2] {
+                assert_eq!(page.call(tab, Request::Left).await, Ok(Answer::Done));
+            }
+            assert!(!is_open(&mut page, &a).await);
+        }
+    }
+    // The request of a tab that does not hold the room does not count, until it opens it.
+    open_room(&mut page, 1, &a).await;
+    ask_for(&mut page, 1, &a, Manual).await;
+    ask_for(&mut page, 2, &a, Live).await;
+    assert_eq!(mode_of(&mut page, &a).await, Manual);
+    open_room(&mut page, 2, &a).await;
+    assert_eq!(mode_of(&mut page, &a).await, Live);
+    // The request for a room that is closed counts once its tab opens it: the room opens in it.
+    ask_for(&mut page, 3, &b, Manual).await;
+    open_room(&mut page, 3, &b).await;
+    assert_eq!(mode_of(&mut page, &b).await, Manual);
+    // Of a tab without a request, with a watch, and of one that asks for `manual`: `live`, while
+    // the watch lasts, and then `periodic`.
+    open_room(&mut page, 4, &b).await;
+    assert_eq!(mode_of(&mut page, &b).await, Periodic);
+    let watching = subscribe(&mut page, 4, &b, Watch::Rows(Scan::new())).await;
+    assert_eq!(subscription_of(&page.notice().await), watching);
+    assert_eq!(mode_of(&mut page, &b).await, Live);
+    unwatch(&mut page, 4, watching).await;
+    assert_eq!(mode_of(&mut page, &b).await, Periodic);
+    // Once tab 4 closes it, the `manual` of tab 3.
+    let closed = page.call(4, on_room(&b, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
+    assert_eq!(mode_of(&mut page, &b).await, Manual);
+}
+
+/// With many tabs that ask for modes at once, from several threads, the room ends in the freshest
+/// of the last modes they asked for, also once the tab of that one closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_many_tabs_that_ask_at_once_a_room_ends_in_the_freshest_of_their_last_modes() {
+    use Freshness::{Live, Manual, Periodic};
+    const TABS: u64 = 12;
+    let modes = [Manual, Periodic, Live];
+    let rank = |mode: &Freshness| modes.iter().position(|of| of == mode);
+    let (server, room_id) = notes().await;
+    let dir = tempdir().unwrap();
+    let (mut page, _, _) = opened(&server, dir.path()).await;
+    let mut rng = Rng::new(0x6d0d_e5ee);
+    for round in 0..6_usize {
+        for tab in 1..=TABS {
+            open_room(&mut page, tab, &room_id).await;
+        }
+        // One tab asks for the freshest of its round, at once; the others, many modes at random,
+        // and last, one below it, while the first may be done.
+        let top = round % modes.len();
+        let of = 1 + rng.below(TABS);
+        let asks = Vec::from_iter((1..=TABS).map(|tab| match tab == of {
+            true => (tab, vec![modes[top]]),
+            false => {
+                let mut asks = Vec::from_iter((0..40).map(|_| modes[rng.below(3) as usize]));
+                let below = match top {
+                    0 => 0,
+                    top => rng.below(top as u64) as usize,
+                };
+                asks.push(modes[below]);
+                (tab, asks)
+            }
+        }));
+        let tasks = asks.iter().map(|(tab, asks)| {
+            let (tab, asks) = (*tab, asks.clone());
+            let (dispatcher, room_id) = (Arc::clone(&page.dispatcher), room_id.clone());
+            tokio::spawn(async move {
+                for (at, freshness) in asks.into_iter().enumerate() {
+                    // Ids of their own, apart from those of the page.
+                    let id = 1_000_000 * (round as u64 + 1) + 1_000 * tab + at as u64;
+                    let request = on_room(&room_id, RoomCall::SetFreshness(freshness));
+                    dispatcher
+                        .get()
+                        .unwrap()
+                        .dispatch(Command { tab, id, request });
+                    tokio::task::yield_now().await;
+                }
+            })
+        });
+        for task in Vec::from_iter(tasks) {
+            task.await.unwrap();
+        }
+        assert_eq!(mode_of(&mut page, &room_id).await, modes[top], "{round}");
+        // Once the tab of the freshest closes the room, the freshest of the others.
+        let closed = page.call(of, on_room(&room_id, RoomCall::Close)).await;
+        assert_eq!(closed, Ok(Answer::Done));
+        let others = asks.iter().filter(|(tab, _)| *tab != of);
+        let lasts = others.map(|(_, asks)| *asks.last().unwrap());
+        let expected = lasts.max_by_key(rank).unwrap();
+        assert_eq!(mode_of(&mut page, &room_id).await, expected, "{round}");
+        // Each leaves, so that the next round starts without requests.
+        for tab in 1..=TABS {
+            assert_eq!(page.call(tab, Request::Left).await, Ok(Answer::Done));
+        }
+        assert!(!is_open(&mut page, &room_id).await);
+    }
 }
 
 #[tokio::test]
@@ -2035,6 +2436,8 @@ async fn a_slow_page_gets_the_reply_to_a_watch_first_and_nothing_after_its_unwat
         (8, vec![Some(Request::Left), None]),
     ];
     for (tab, endings) in rounds {
+        let opened = page.call(tab, on_room(&room_id, RoomCall::Open)).await;
+        assert_eq!(opened, Ok(Answer::Done));
         // The first value comes once the page took the reply.
         let id = page.send(tab, watch(&room_id, Watch::Rows(Scan::new())));
         let subscription = subscription(page.reply(id).await.result);
@@ -2088,6 +2491,8 @@ async fn a_page_that_unwatches_from_inside_the_reply_to_its_watch_ends_the_subsc
     let opened = page.call(TAB, open(dir.path())).await;
     assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
     open_room(&mut page, TAB, &room_id).await;
+    let opened = page.call(2, on_room(&room_id, RoomCall::Open)).await;
+    assert_eq!(opened, Ok(Answer::Done));
     subscribe(&mut page, 2, &room_id, Watch::Rows(Scan::new())).await;
     assert_eq!(page.reply(1000).await.result, Ok(Answer::Done));
     insert(&mut page, TAB, &room_id, 2, "World").await;
@@ -2207,18 +2612,40 @@ async fn a_request_of_a_token_goes_to_the_tab_that_opens_its_room_or_else_to_one
         answer(&mut page, tab, request, &given).await;
         assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
     }
-    // A renewal out of an open goes to the first of the tabs that opened the room: tab 2 opens A
-    // again with a token that expired, which becomes its token, and its write is refused for it.
+    // A renewal out of an open goes to the tab of the room whose last command came last: tab 2
+    // opens A again with a token that expired, which becomes its token, and a write of tab 1 is
+    // refused for it; tab 2 reads A meanwhile.
     let opening = page.send(2, on_room(&a, RoomCall::Open));
     let (asked_tab, request, _) = asked(&mut page, &client_id).await;
     assert_eq!(asked_tab, 2);
     answer(&mut page, 2, request, &expired(&client_id, &a)).await;
     assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+    let mut refused = transport.hold_next_reply(ClientMessageKind::Commit);
     let row = TableCall::Insert(new_note(2, "World"));
-    let writing = page.send(2, on_notes(&a, row));
+    let writing = page.send(1, on_notes(&a, row));
+    refused.replied().await;
+    let read = page
+        .call(2, on_notes(&a, TableCall::Get(key(2, "ana"))))
+        .await;
+    assert_eq!(read, Ok(Answer::Row(None)));
+    refused.release();
     let (asked_tab, request, asked_for) = asked(&mut page, &client_id).await;
-    assert_eq!((asked_tab, asked_for), (1, a.clone()));
-    answer(&mut page, 1, request, &token(&client_id, &a)).await;
+    assert_eq!((asked_tab, asked_for), (2, a.clone()));
+    answer(&mut page, 2, request, &expired(&client_id, &a)).await;
+    let written = page.reply(writing).await.result;
+    assert!(written.is_err(), "{written:?}");
+    // Before it, the tab of the open of the client, once it holds the room, also with the last
+    // command of another tab after its own.
+    let opening = page.send(TAB, on_room(&a, RoomCall::Open));
+    let (asked_tab, request, _) = asked(&mut page, &client_id).await;
+    assert_eq!(asked_tab, TAB);
+    answer(&mut page, TAB, request, &expired(&client_id, &a)).await;
+    assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+    let row = TableCall::Insert(new_note(2, "World"));
+    let writing = page.send(1, on_notes(&a, row));
+    let (asked_tab, request, asked_for) = asked(&mut page, &client_id).await;
+    assert_eq!((asked_tab, asked_for), (TAB, a.clone()));
+    answer(&mut page, TAB, request, &token(&client_id, &a)).await;
     let written = page.reply(writing).await.result;
     assert_eq!(written, Ok(Answer::Key(key(2, "ana"))));
 
@@ -2249,7 +2676,7 @@ async fn a_request_of_a_token_goes_to_the_tab_that_opens_its_room_or_else_to_one
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_tab_that_left_ends_the_requests_of_a_token_to_it_and_gets_no_more() {
+async fn a_tab_that_left_passes_the_requests_of_a_token_to_it_to_another_tab_and_gets_no_more() {
     let server = TestServer::new();
     let [a, e] = [
         notes_in(&server, "room-a").await,
@@ -2263,9 +2690,9 @@ async fn a_tab_that_left_ends_the_requests_of_a_token_to_it_and_gets_no_more() {
         answer(&mut page, tab, request, &token(&client_id, &a)).await;
         assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
     }
-    // Tab 1 opens E, whose request waits, and leaves: the request ends at once, and the open goes
-    // on without a token; its registration, refused for it, has no tab left to ask, and E,
-    // without metadata, does not open.
+    // Tab 1 opens E, whose request waits, and leaves: with no other tab of E to ask, the request
+    // ends at once, and the open goes on without a token; its registration, refused for it, has
+    // no tab left to ask, and E, without metadata, does not open.
     let start = Instant::now();
     let opening = page.send(1, on_room(&e, RoomCall::Open));
     let (asked_tab, _, asked_for) = asked(&mut page, &client_id).await;
@@ -2298,8 +2725,27 @@ async fn a_tab_that_left_ends_the_requests_of_a_token_to_it_and_gets_no_more() {
     let opening = page.send(1, on_room(&a, RoomCall::Open));
     let (asked_tab, request, _) = asked(&mut page, &client_id).await;
     assert_eq!(asked_tab, 1);
-    answer(&mut page, 1, request, &token(&client_id, &a)).await;
+    answer(&mut page, 1, request, &expired(&client_id, &a)).await;
     assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+    // A request of A to tab 1, which leaves, goes at once to tab 2, which still holds A: the
+    // renewal of a write of tab 1, refused for the token that expired.
+    let start = Instant::now();
+    let row = TableCall::Insert(new_note(3, "Again"));
+    let writing = page.send(1, on_notes(&a, row));
+    let (asked_tab, _, _) = asked(&mut page, &client_id).await;
+    assert_eq!(asked_tab, 1);
+    let left = page.send(1, Request::Left);
+    let (asked_tab, request, asked_for) = asked(&mut page, &client_id).await;
+    assert_eq!((asked_tab, asked_for), (2, a.clone()));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    answer(&mut page, 2, request, &token(&client_id, &a)).await;
+    assert_eq!(page.reply(left).await.result, Ok(Answer::Done));
+    let written = page.reply(writing).await.result;
+    assert_eq!(written, Ok(Answer::Key(key(3, "ana"))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2365,6 +2811,384 @@ async fn a_request_of_a_token_during_the_shutdown_goes_to_a_tab_of_its_room() {
     assert_eq!(page.reply(shutdown).await.result, Ok(Answer::Done));
     let written = page.reply(writing).await.result;
     assert!(written.is_err(), "{written:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cuts
+
+/// What came to `tab` of what the page took, in order: the replies to it and the notices to it.
+fn to_tab(page: &Page, tab: u64) -> Vec<Message> {
+    let to = |message: &&Message| match message {
+        Message::Reply(reply) => reply.tab == tab,
+        Message::Notice(
+            Notice::Value { tab: to, .. }
+            | Notice::Ended { tab: to, .. }
+            | Notice::Token { tab: to, .. }
+            | Notice::Released { tab: to, .. },
+        ) => *to == tab,
+    };
+    page.log.iter().filter(to).cloned().collect()
+}
+
+/// How many of `messages` are notices, and whether one is the reply to any of `ids`.
+fn notices_and_replies(messages: &[Message], ids: &[u64]) -> (usize, bool) {
+    let notices = messages.iter().filter(|m| matches!(m, Message::Notice(_)));
+    let replied = |m: &Message| matches!(m, Message::Reply(reply) if ids.contains(&reply.id));
+    (notices.count(), messages.iter().any(replied))
+}
+
+/// Opens `room_id` from `tab`, which answers the request of a token of its open.
+async fn open_asking(page: &mut Page, client_id: &ClientId, tab: u64, room_id: &RoomId) {
+    let opening = page.send(tab, on_room(room_id, RoomCall::Open));
+    let (asked_tab, request, asked_for) = asked(page, client_id).await;
+    assert_eq!((asked_tab, &asked_for), (tab, room_id));
+    answer(page, tab, request, &token(client_id, room_id)).await;
+    assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+}
+
+/// The cut of a tab, with commands of it in flight (an open that waits for its turn, a write whose
+/// commit has no reply yet, a subscription with its value in flight, and a request of a token): it
+/// ends once their tasks ended, and none replies; afterwards the transport sees no attempt of its
+/// write, its open does not run, and no request of a token goes to the tab, whose request goes to
+/// another tab at once; the commands of the other tabs go on; and no command of the tab runs
+/// until its `Left`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_of_a_tab_ends_its_commands_without_replies_and_leaves_those_of_the_others() {
+    let server = TestServer::new();
+    let [a, b] = [
+        notes_in(&server, "room-a").await,
+        notes_in(&server, "room-b").await,
+    ];
+    let dir = tempdir().unwrap();
+    let (mut page, transport, client_id) = asking(&server, dir.path()).await;
+    page.wait = Duration::from_secs(30);
+    for tab in [1, 2] {
+        open_asking(&mut page, &client_id, tab, &a).await;
+    }
+    // Of tab 1, a subscription with its value in flight; of tab 2, one whose value it confirmed.
+    let watching = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new())).await;
+    assert_eq!(subscription_of(&page.notice().await), watching);
+    let of_two = subscribe(&mut page, 2, &a, Watch::Row(key(9, "ana"))).await;
+    assert_eq!(page.notice().await, value_of(2, of_two, Answer::Row(None)));
+    confirm(&mut page, 2, of_two).await;
+    // A write of tab 1, whose commit reached the server, without its reply.
+    let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
+    let writing = page.send(1, on_notes(&a, TableCall::Insert(new_note(2, "World"))));
+    held.replied().await;
+    let (cut_write, _) = *commits(&transport).last().unwrap();
+    // Tab 2 opens A again with a token that expired, and writes: its commit is refused for it,
+    // with the refusal held.
+    let opening = page.send(2, on_room(&a, RoomCall::Open));
+    let (asked_tab, request, _) = asked(&mut page, &client_id).await;
+    assert_eq!(asked_tab, 2);
+    answer(&mut page, 2, request, &expired(&client_id, &a)).await;
+    assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+    let mut refused = transport.hold_next_reply(ClientMessageKind::Commit);
+    let renewed = page.send(2, on_notes(&a, TableCall::Insert(new_note(3, "Again"))));
+    refused.replied().await;
+    // Tab 2 opens B, and does not answer its request yet; tab 1 opens B after it, and waits for
+    // its turn.
+    let opening_b = page.send(2, on_room(&b, RoomCall::Open));
+    let (asked_tab, request_b, asked_for) = asked(&mut page, &client_id).await;
+    assert_eq!((asked_tab, asked_for), (2, b.clone()));
+    let waiting = page.send(1, on_room(&b, RoomCall::Open));
+    // The renewal of the write of tab 2 asks tab 1, whose command came last.
+    refused.release();
+    let (asked_tab, _, asked_for) = asked(&mut page, &client_id).await;
+    assert_eq!((asked_tab, asked_for), (1, a.clone()));
+    let asked_at = Instant::now();
+
+    // The cut ends once the tasks of tab 1 ended: its subscription is gone.
+    let cut = page.dispatcher.get().unwrap().cut(1);
+    let cut = tokio::time::timeout(Duration::from_secs(10), cut).await;
+    cut.expect("the cut did not end");
+    assert_eq!(watches(&mut page, &a).await, 1);
+    // Its request goes at once to tab 2, which holds A, and the write of tab 2 goes on.
+    let (asked_tab, request, asked_for) = asked(&mut page, &client_id).await;
+    assert_eq!((asked_tab, asked_for), (2, a.clone()));
+    let waited = asked_at.elapsed();
+    assert!(waited < Duration::from_secs(4), "{waited:?}");
+    answer(&mut page, 2, request, &token(&client_id, &a)).await;
+    let written = page.reply(renewed).await.result;
+    assert_eq!(written, Ok(Answer::Key(key(3, "ana"))));
+    // The open of B of tab 2 goes on, and that of tab 1, cut while it waited for its turn, does
+    // not run: B is of tab 2 alone.
+    answer(&mut page, 2, request_b, &token(&client_id, &b)).await;
+    assert_eq!(page.reply(opening_b).await.result, Ok(Answer::Done));
+    let closed = page.call(2, on_room(&b, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
+    assert!(!is_open(&mut page, &b).await);
+    // The write of tab 1 was cut with its commit in flight: nothing more of it goes out.
+    drop(held);
+    // The subscription of tab 2 goes on.
+    let nine = insert(&mut page, 2, &a, 9, "Nine").await;
+    let value = value_of(2, of_two, Answer::Row(Some(nine)));
+    assert_eq!(page.notice().await, value);
+    let attempts = commits(&transport)
+        .into_iter()
+        .filter(|(id, _)| *id == cut_write);
+    assert_eq!(attempts.count(), 1);
+
+    // No command of tab 1 runs until its `Left`; nothing came to it after the cut: of the
+    // notices, its request of a token for A, the first value of its subscription and the request
+    // of the renewal.
+    let confirming = page.send(1, Request::Confirm(watching));
+    let reading = page.send(1, on_notes(&a, TableCall::Get(key(1, "bob"))));
+    page.settle(Duration::from_millis(300)).await;
+    let ids = [writing, waiting, confirming, reading];
+    let to_one = to_tab(&page, 1);
+    assert_eq!(notices_and_replies(&to_one, &ids), (3, false), "{to_one:?}");
+    // Its `Left` replies, and leaves A to tab 2; then its commands run again.
+    assert_eq!(page.call(1, Request::Left).await, Ok(Answer::Done));
+    assert!(is_open(&mut page, &a).await);
+    let read = page
+        .call(1, on_notes(&a, TableCall::Get(key(1, "bob"))))
+        .await;
+    assert!(read.is_ok(), "{read:?}");
+}
+
+/// The cut of every tab but that of the `Open`, as the shutdown of the tab that leads does first:
+/// it cuts also what began (an open that waits for its token), and ends once their tasks ended;
+/// the tab of the `Open` goes on, no request of a token goes to the other tabs, and its `Shutdown`
+/// replies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_of_the_other_tabs_ends_also_what_began_and_leaves_the_tab_of_the_open_going_on() {
+    let server = TestServer::new();
+    let [a, c, d] = [
+        notes_in(&server, "room-a").await,
+        notes_in(&server, "room-c").await,
+        notes_in(&server, "room-d").await,
+    ];
+    let dir = tempdir().unwrap();
+    let (mut page, transport, client_id) = asking(&server, dir.path()).await;
+    page.wait = Duration::from_secs(30);
+    for (tab, room_id) in [(1, &a), (2, &a), (TAB, &c)] {
+        open_asking(&mut page, &client_id, tab, room_id).await;
+    }
+    // Of tab 1, a subscription of A with its value in flight; of the tab of the `Open`, one of C
+    // whose value it confirmed.
+    let watching = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new())).await;
+    assert_eq!(subscription_of(&page.notice().await), watching);
+    let of_open = subscribe(&mut page, TAB, &c, Watch::Row(key(9, "ana"))).await;
+    assert_eq!(
+        page.notice().await,
+        value_of(TAB, of_open, Answer::Row(None))
+    );
+    confirm(&mut page, TAB, of_open).await;
+    // A write of the tab of the `Open` in C, and one of tab 2 in A, whose commits reached the
+    // server, without their replies.
+    let mut held_open = transport.hold_next_reply(ClientMessageKind::Commit);
+    let writing_open = page.send(TAB, on_notes(&c, TableCall::Insert(new_note(2, "World"))));
+    held_open.replied().await;
+    let mut held_two = transport.hold_next_reply(ClientMessageKind::Commit);
+    let writing_two = page.send(2, on_notes(&a, TableCall::Insert(new_note(2, "World"))));
+    held_two.replied().await;
+    let (cut_write, _) = *commits(&transport).last().unwrap();
+    // Tab 2 opens A again with a token that expired.
+    let opening = page.send(2, on_room(&a, RoomCall::Open));
+    let (asked_tab, request, _) = asked(&mut page, &client_id).await;
+    assert_eq!(asked_tab, 2);
+    answer(&mut page, 2, request, &expired(&client_id, &a)).await;
+    assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+    // Tab 1 opens D, which began: it waits for the token it asked tab 1 for; tab 2 opens D after
+    // it, and waits for its turn.
+    let opening_d = page.send(1, on_room(&d, RoomCall::Open));
+    let (asked_tab, _, asked_for) = asked(&mut page, &client_id).await;
+    assert_eq!((asked_tab, asked_for), (1, d.clone()));
+    let waiting = page.send(2, on_room(&d, RoomCall::Open));
+
+    // The cut ends once their tasks ended, the open that began too.
+    let cut = page.dispatcher.get().unwrap().cut_others();
+    let cut = tokio::time::timeout(Duration::from_secs(10), cut).await;
+    cut.expect("the cut did not end");
+    // As the status that the tab of the `Open` asks for tells, since the commands of the others
+    // do not run.
+    let status = page.call(TAB, on_room(&a, RoomCall::Status)).await;
+    assert!(matches!(
+        status,
+        Ok(Answer::Status(RoomStatus { watches: 0, .. }))
+    ));
+    // The tab of the `Open` goes on: its write ends, and it opens D, which no other tab holds.
+    held_open.release();
+    let written = page.reply(writing_open).await.result;
+    assert_eq!(written, Ok(Answer::Key(key(2, "ana"))));
+    drop(held_two);
+    open_asking(&mut page, &client_id, TAB, &d).await;
+    let closed = page.call(TAB, on_room(&d, RoomCall::Close)).await;
+    assert_eq!(closed, Ok(Answer::Done));
+    let status = page.call(TAB, on_room(&d, RoomCall::Status)).await;
+    assert_eq!(status, Err(ClientError::RoomClosed(d.clone())));
+    // A request of a token for A, which only the other tabs hold, goes to no tab: a write of the
+    // tab of the `Open` in A, refused for the token that expired, fails.
+    let row = TableCall::Insert(new_note(3, "Again"));
+    let written = page.call(TAB, on_notes(&a, row)).await;
+    assert!(written.is_err(), "{written:?}");
+    // Its subscription goes on.
+    let nine = insert(&mut page, TAB, &c, 9, "Nine").await;
+    let value = value_of(TAB, of_open, Answer::Row(Some(nine)));
+    assert_eq!(page.notice().await, value);
+
+    // Nothing more of the write of tab 2 went out, no command of the other tabs runs, and nothing
+    // came to them after the cut: of the notices, their requests of a token from before it, and
+    // the first value of the subscription of tab 1.
+    let status = page.send(2, on_room(&a, RoomCall::Status));
+    page.settle(Duration::from_millis(300)).await;
+    let attempts = commits(&transport)
+        .into_iter()
+        .filter(|(id, _)| *id == cut_write);
+    assert_eq!(attempts.count(), 1);
+    for (tab, ids, notices) in [
+        (1, vec![opening_d], 3),
+        (2, vec![writing_two, waiting, status], 2),
+    ] {
+        let to = to_tab(&page, tab);
+        assert_eq!(notices_and_replies(&to, &ids), (notices, false), "{to:?}");
+    }
+    // Their `Left` replies, and the `Shutdown` of the tab of the `Open`.
+    assert_eq!(page.call(1, Request::Left).await, Ok(Answer::Done));
+    assert_eq!(page.call(TAB, Request::Shutdown).await, Ok(Answer::Done));
+}
+
+/// The cut of a tab waits for its discard, or its open of a room, that began, which ends and
+/// replies: a discard that waits for the last acknowledgement of the worker of the room, of
+/// another tab too, which leaves the room discarded for both, and not open without its worker; and
+/// an open whose registration has no reply yet, of a room that no other tab holds, which the
+/// `Left` of the tab closes.
+#[tokio::test]
+async fn a_cut_of_a_tab_waits_for_its_discard_or_its_open_that_began_which_end_and_reply() {
+    let server = TestServer::new();
+    let [a, b] = [
+        notes_in(&server, "room-a").await,
+        notes_in(&server, "room-b").await,
+    ];
+    let dir = tempdir().unwrap();
+    let (mut page, _, transport) = opened(&server, dir.path()).await;
+    open_room(&mut page, 2, &a).await;
+    written(&mut page, 1, &a).await;
+    let mut held = transport.hold_next_reply(ClientMessageKind::Ack);
+    let discard = page.send(1, on_room(&a, RoomCall::Discard));
+    held.replied().await;
+    let cut = tokio::spawn(page.dispatcher.get().unwrap().cut(1));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!cut.is_finished(), "the cut did not wait for the discard");
+    held.release();
+    let cut = tokio::time::timeout(Duration::from_secs(10), cut).await;
+    cut.expect("the cut did not end").unwrap();
+    assert_eq!(page.reply(discard).await.result, Ok(Answer::Done));
+    let released = Notice::Released {
+        tab: 2,
+        room_id: a.clone(),
+    };
+    assert_eq!(page.notice().await, released);
+    // Neither holds A, which is closed; opened again by tab 2, it runs with its worker.
+    let closed = page.call(2, on_room(&a, RoomCall::Close)).await;
+    assert_eq!(closed, Err(ClientError::RoomClosed(a.clone())));
+    assert!(!is_open(&mut page, &a).await);
+    open_room(&mut page, 2, &a).await;
+    let worker = status_of(&mut page, &a).await.worker;
+    assert!(
+        worker.as_ref().is_some_and(|worker| worker.running),
+        "{worker:?}"
+    );
+
+    let mut held = transport.hold_next_reply(ClientMessageKind::RegisterClient);
+    let opening = page.send(3, on_room(&b, RoomCall::Open));
+    held.replied().await;
+    let cut = tokio::spawn(page.dispatcher.get().unwrap().cut(3));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!cut.is_finished(), "the cut did not wait for the open");
+    held.release();
+    let cut = tokio::time::timeout(Duration::from_secs(10), cut).await;
+    cut.expect("the cut did not end").unwrap();
+    assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
+    assert!(is_open(&mut page, &b).await);
+    assert_eq!(page.call(3, Request::Left).await, Ok(Answer::Done));
+    assert!(!is_open(&mut page, &b).await);
+    assert_eq!(page.call(1, Request::Left).await, Ok(Answer::Done));
+}
+
+/// The cut of the wait of the `Open` in the queue of its lock, without a shutdown: the open fails
+/// with `InUse`, and leaves nothing, and another open opens afterwards; and with the lock that
+/// comes in the poll of the cut, the open opens.
+#[tokio::test]
+async fn an_open_that_stops_waiting_for_its_lock_is_in_use_and_another_open_opens_after_it() {
+    let (server, room_id) = notes().await;
+    let dir = tempdir().unwrap();
+    let mut platform = TestPlatform::new(&server.transport());
+    platform.stops = true;
+    let mut page = Page::new(&platform);
+    let gate = platform.gate.lock().await;
+    let opening = page.send(TAB, open(dir.path()));
+    assert!(page.quiet().await);
+    page.dispatcher.get().unwrap().stop_waiting();
+    let opened = page.reply(opening).await.result;
+    assert!(matches!(opened, Err(ClientError::InUse(_))), "{opened:?}");
+    // Nothing of it is left: no client, and every command is as before an open.
+    assert!(platform.opened.lock().unwrap().is_none());
+    let not_open = ClientError::Config("the client is not open yet".to_string());
+    assert_eq!(page.call(TAB, Request::ClientId).await, Err(not_open));
+    for request in on_room_commands(&room_id) {
+        let closed = Err(ClientError::RoomClosed(room_id.clone()));
+        assert_eq!(page.call(TAB, request.clone()).await, closed, "{request:?}");
+    }
+    // Another open, once the directory is free, opens.
+    drop(gate);
+    let opened = page.call(TAB, open(dir.path())).await;
+    assert_eq!(opened, Ok(Answer::ClientId(platform.opened().client_id())));
+    open_room(&mut page, TAB, &room_id).await;
+
+    // The lock comes in the poll of the cut: the open opens.
+    let other = tempdir().unwrap();
+    let mut page = Page::new(&platform);
+    let gate = platform.gate.lock().await;
+    let opening = page.send(TAB, open(other.path()));
+    assert!(page.quiet().await);
+    drop(gate);
+    page.dispatcher.get().unwrap().stop_waiting();
+    let opened = page.reply(opening).await.result;
+    assert_eq!(opened, Ok(Answer::ClientId(platform.opened().client_id())));
+    open_room(&mut page, TAB, &room_id).await;
+}
+
+/// The platform tells that the directory is of the tab once it came, before it opens the client,
+/// and the dispatcher gives it: not before an open, nor while the open waits, nor once an open
+/// ended without it (one that stopped waiting, or that of a platform that does not tell it).
+#[tokio::test]
+async fn the_dispatcher_tells_that_the_directory_is_of_its_tab_once_its_platform_tells_it() {
+    let (server, _) = notes().await;
+    let dir = tempdir().unwrap();
+    let mut platform = TestPlatform::new(&server.transport());
+    platform.stops = true;
+    let mut page = Page::new(&platform);
+    let dispatcher = Arc::clone(&page.dispatcher);
+    let granted = || dispatcher.get().unwrap().granted();
+    let a_while = Duration::from_millis(100);
+    assert!(!granted().await);
+    // An open that stops waiting for its directory fails without it.
+    let gate = platform.gate.lock().await;
+    let opening = page.send(TAB, open(dir.path()));
+    let mut told = pin!(granted());
+    assert!(tokio::time::timeout(a_while, told.as_mut()).await.is_err());
+    dispatcher.get().unwrap().stop_waiting();
+    assert!(!told.await);
+    let opened = page.reply(opening).await.result;
+    assert!(matches!(opened, Err(ClientError::InUse(_))), "{opened:?}");
+    assert!(!granted().await);
+    // The next one, once its directory came.
+    let opening = page.send(TAB, open(dir.path()));
+    let mut told = pin!(granted());
+    assert!(tokio::time::timeout(a_while, told.as_mut()).await.is_err());
+    drop(gate);
+    assert!(told.await);
+    let opened = page.reply(opening).await.result;
+    assert_eq!(opened, Ok(Answer::ClientId(platform.opened().client_id())));
+    assert!(granted().await);
+    // A platform that does not tell it, as the store in native.
+    let other = tempdir().unwrap();
+    let mut silent = TestPlatform::new(&server.transport());
+    silent.tells = false;
+    let page = opened_with(&silent, other.path()).await;
+    assert!(!page.dispatcher.get().unwrap().granted().await);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2474,7 +3298,7 @@ fn dispatch_config(rng: &mut Rng) -> DispatchConfig {
         directory: text(rng),
         idle_timeout: duration(rng),
         max_streams: rng.next_u64() as u32,
-        wait: rng.chance(50),
+        share: rng.chance(50),
     }
 }
 
@@ -2614,6 +3438,10 @@ fn notices(rng: &mut Rng) -> Vec<Notice> {
         tab: rng.next_u64(),
         request: rng.next_u64(),
         client_id: client_id(rng),
+        room_id: room_id(rng),
+    });
+    notices.push(Notice::Released {
+        tab: rng.next_u64(),
         room_id: room_id(rng),
     });
     notices
@@ -3100,4 +3928,393 @@ fn the_values_at_random_hold_the_edges_of_each_type() {
         assert!(values.contains(&Value::Int(int)));
         assert!(values.contains(&Value::Timestamp(int)));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The version of the protocol between the tabs
+
+/// `examples`, one of each variant of their type, in the order of `variant`, which names each
+/// variant in a `match` without a wildcard: a new variant does not compile without its number, nor
+/// passes without its example.
+fn each<T>(examples: Vec<T>, variant: fn(&T) -> usize) -> Vec<T> {
+    let numbers = Vec::from_iter(examples.iter().map(variant));
+    assert_eq!(numbers, Vec::from_iter(0..examples.len()));
+    examples
+}
+
+fn every_value() -> Vec<Value> {
+    let examples = vec![
+        Value::Null,
+        Value::Int(-1),
+        Value::Float(-0.5),
+        Value::Timestamp(i64::MIN),
+        Value::from("ñ"),
+        Value::Bool(true),
+        Value::Bytes(vec![0, 255].into()),
+        Value::Uuid([7; 16]),
+    ];
+    each(examples, |value| match value {
+        Value::Null => 0,
+        Value::Int(_) => 1,
+        Value::Float(_) => 2,
+        Value::Timestamp(_) => 3,
+        Value::String(_) => 4,
+        Value::Bool(_) => 5,
+        Value::Bytes(_) => 6,
+        Value::Uuid(_) => 7,
+    })
+}
+
+/// A row with a column of each value.
+fn every_column() -> Row {
+    let values = every_value().into_iter().enumerate();
+    values
+        .map(|(column, value)| (format!("c{column}"), value))
+        .collect()
+}
+
+fn every_freshness() -> Vec<Freshness> {
+    let examples = vec![Freshness::Live, Freshness::Periodic, Freshness::Manual];
+    each(examples, |freshness| match freshness {
+        Freshness::Live => 0,
+        Freshness::Periodic => 1,
+        Freshness::Manual => 2,
+    })
+}
+
+/// Two scans, between them with each bound, each direction, and each field with and without a
+/// value.
+fn every_scan() -> Vec<Scan> {
+    let directions = each(
+        vec![Direction::Forward, Direction::Backward],
+        |direction| match direction {
+            Direction::Forward => 0,
+            Direction::Backward => 1,
+        },
+    );
+    let bounds = each(
+        vec![
+            Bound::Included(key(1, "ana")),
+            Bound::Excluded(key(2, "bob")),
+            Bound::Unbounded,
+        ],
+        |bound| match bound {
+            Bound::Included(_) => 0,
+            Bound::Excluded(_) => 1,
+            Bound::Unbounded => 2,
+        },
+    );
+    vec![
+        Scan {
+            start: bounds[0].clone(),
+            end: bounds[1].clone(),
+            direction: directions[0],
+            limit: Some(3),
+            columns: Some(vec!["text".to_string()]),
+        },
+        Scan {
+            start: bounds[2].clone(),
+            end: bounds[2].clone(),
+            direction: directions[1],
+            limit: None,
+            columns: None,
+        },
+    ]
+}
+
+/// A configuration with a value of its own in each field.
+fn every_config() -> DispatchConfig {
+    let second = |seconds| Duration::new(seconds, 7);
+    let client = ClientConfig {
+        person: "ana".to_string(),
+        write_timeout: second(1),
+        backoff_base: second(2),
+        backoff_max: second(3),
+        max_snapshot_bytes: 4,
+        precheck: false,
+        freshness: Freshness::Live,
+        heartbeat_interval: second(5),
+        retry_base: second(6),
+        retry_max: second(7),
+        events_retry: second(8),
+    };
+    DispatchConfig {
+        client,
+        server: "/zemdb".to_string(),
+        directory: "d".to_string(),
+        idle_timeout: second(9),
+        max_streams: 10,
+        share: true,
+    }
+}
+
+fn every_request() -> Vec<Request> {
+    let room_id = RoomId::new("room-a").unwrap();
+    let table = notes_of(&room_id);
+    let scans = every_scan();
+    let room_calls = vec![
+        RoomCall::Open,
+        RoomCall::Close,
+        RoomCall::Discard,
+        RoomCall::Status,
+        RoomCall::Sync,
+        RoomCall::SetFreshness(Freshness::Live),
+    ];
+    let mut room_calls = each(room_calls, |call| match call {
+        RoomCall::Open => 0,
+        RoomCall::Close => 1,
+        RoomCall::Discard => 2,
+        RoomCall::Status => 3,
+        RoomCall::Sync => 4,
+        RoomCall::SetFreshness(_) => 5,
+    });
+    room_calls.extend(every_freshness().into_iter().map(RoomCall::SetFreshness));
+    let table_calls = vec![
+        TableCall::Get(key(1, "ana")),
+        TableCall::Scan(scans[0].clone()),
+        TableCall::Insert(every_column()),
+        TableCall::Update(key(1, "ana"), every_column()),
+        TableCall::Delete(key(1, "ana")),
+    ];
+    let table_calls = each(table_calls, |call| match call {
+        TableCall::Get(_) => 0,
+        TableCall::Scan(_) => 1,
+        TableCall::Insert(_) => 2,
+        TableCall::Update(..) => 3,
+        TableCall::Delete(_) => 4,
+    });
+    let watches = vec![Watch::Row(key(1, "ana")), Watch::Rows(scans[1].clone())];
+    let watches = each(watches, |watch| match watch {
+        Watch::Row(_) => 0,
+        Watch::Rows(_) => 1,
+    });
+    let requests = vec![
+        Request::Open(Box::new(every_config())),
+        Request::ClientId,
+        Request::Shutdown,
+        Request::Room(room_id.clone(), RoomCall::Open),
+        Request::Table(table.clone(), TableCall::Get(key(1, "ana"))),
+        Request::Watch(table.clone(), Watch::Row(key(1, "ana"))),
+        Request::Unwatch(11),
+        Request::Confirm(12),
+        Request::Token(13, Some("v1.token".to_string())),
+        Request::Left,
+        Request::Key(room_id.clone()),
+        Request::RemoveKey(room_id.clone()),
+    ];
+    let mut requests = each(requests, |request| match request {
+        Request::Open(_) => 0,
+        Request::ClientId => 1,
+        Request::Shutdown => 2,
+        Request::Room(..) => 3,
+        Request::Table(..) => 4,
+        Request::Watch(..) => 5,
+        Request::Unwatch(_) => 6,
+        Request::Confirm(_) => 7,
+        Request::Token(..) => 8,
+        Request::Left => 9,
+        Request::Key(_) => 10,
+        Request::RemoveKey(_) => 11,
+    });
+    requests.push(Request::Token(14, None));
+    requests.extend(room_calls.into_iter().map(|call| on_room(&room_id, call)));
+    requests.extend(table_calls.into_iter().map(|call| on_notes(&room_id, call)));
+    requests.extend(
+        watches
+            .into_iter()
+            .map(|watch| Request::Watch(table.clone(), watch)),
+    );
+    requests
+}
+
+fn every_violation() -> Vec<Violation> {
+    let constraint = || "notes_text".to_string();
+    let violations = vec![
+        Violation::Unique {
+            constraint: constraint(),
+        },
+        Violation::ForeignKey {
+            constraint: constraint(),
+        },
+        Violation::Restrict {
+            constraint: constraint(),
+        },
+        Violation::Duplicate,
+        Violation::NotOwner,
+    ];
+    each(violations, |violation| match violation {
+        Violation::Unique { .. } => 0,
+        Violation::ForeignKey { .. } => 1,
+        Violation::Restrict { .. } => 2,
+        Violation::Duplicate => 3,
+        Violation::NotOwner => 4,
+    })
+}
+
+fn every_error() -> Vec<ClientError> {
+    let room_id = RoomId::new("room-a").unwrap();
+    let text = || "why".to_string();
+    let rejections = vec![
+        Rejection::Constraint(Violation::Duplicate),
+        Rejection::RowMissing,
+    ];
+    let rejections = each(rejections, |rejection| match rejection {
+        Rejection::Constraint(_) => 0,
+        Rejection::RowMissing => 1,
+    });
+    let errors = vec![
+        ClientError::Config(text()),
+        ClientError::Storage(text()),
+        ClientError::RoomClosed(room_id.clone()),
+        ClientError::Network(text()),
+        ClientError::FailedClosed(room_id.clone()),
+        ClientError::RowMissing,
+        ClientError::OutcomeUnknown,
+        ClientError::Validation(text()),
+        ClientError::ConstraintViolation(Violation::NotOwner),
+        ClientError::InvalidOperation(text()),
+        ClientError::Crypto(text()),
+        ClientError::Decryption(text()),
+        ClientError::PrecheckFailed(Rejection::RowMissing),
+        ClientError::Offline(room_id.clone()),
+        ClientError::InUse(text()),
+    ];
+    let mut errors = each(errors, |error| match error {
+        ClientError::Config(_) => 0,
+        ClientError::Storage(_) => 1,
+        ClientError::RoomClosed(_) => 2,
+        ClientError::Network(_) => 3,
+        ClientError::FailedClosed(_) => 4,
+        ClientError::RowMissing => 5,
+        ClientError::OutcomeUnknown => 6,
+        ClientError::Validation(_) => 7,
+        ClientError::ConstraintViolation(_) => 8,
+        ClientError::InvalidOperation(_) => 9,
+        ClientError::Crypto(_) => 10,
+        ClientError::Decryption(_) => 11,
+        ClientError::PrecheckFailed(_) => 12,
+        ClientError::Offline(_) => 13,
+        ClientError::InUse(_) => 14,
+    });
+    errors.extend(
+        every_violation()
+            .into_iter()
+            .map(ClientError::ConstraintViolation),
+    );
+    errors.extend(rejections.into_iter().map(ClientError::PrecheckFailed));
+    errors
+}
+
+fn every_answer() -> Vec<Answer> {
+    let worker = WorkerStatus {
+        freshness: Freshness::Live,
+        effective: Freshness::Periodic,
+        stream_open: true,
+        running: false,
+        connected: Some(true),
+        last_error: Some(ClientError::Network("down".to_string())),
+    };
+    let status = RoomStatus {
+        head_seq: SequenceNumber::new(1),
+        epoch: 2,
+        registered: true,
+        failed_closed: false,
+        writes_in_flight: 3,
+        retained: 4,
+        worker: Some(worker),
+        watches: 5,
+    };
+    let answers = vec![
+        Answer::Done,
+        Answer::ClientId(ClientId::new("ana#7").unwrap()),
+        Answer::Status(status),
+        Answer::Row(Some(every_column())),
+        Answer::Rows(vec![every_column(), note(1, "bob", "Hello")]),
+        Answer::Key(key(1, "ana")),
+        Answer::Subscription(6),
+    ];
+    let mut answers = each(answers, |answer| match answer {
+        Answer::Done => 0,
+        Answer::ClientId(_) => 1,
+        Answer::Status(_) => 2,
+        Answer::Row(_) => 3,
+        Answer::Rows(_) => 4,
+        Answer::Key(_) => 5,
+        Answer::Subscription(_) => 6,
+    });
+    answers.push(Answer::Row(None));
+    answers
+}
+
+fn every_message() -> Vec<Message> {
+    let room_id = RoomId::new("room-a").unwrap();
+    let notices = vec![
+        Notice::Value {
+            tab: 1,
+            subscription: 2,
+            value: Ok(Answer::Done),
+        },
+        Notice::Ended {
+            tab: 1,
+            subscription: 2,
+        },
+        Notice::Token {
+            tab: 1,
+            request: 3,
+            client_id: ClientId::new("ana#7").unwrap(),
+            room_id: room_id.clone(),
+        },
+        Notice::Released { tab: 1, room_id },
+    ];
+    let notices = each(notices, |notice| match notice {
+        Notice::Value { .. } => 0,
+        Notice::Ended { .. } => 1,
+        Notice::Token { .. } => 2,
+        Notice::Released { .. } => 3,
+    });
+    let results = (every_answer().into_iter().map(Ok)).chain(every_error().into_iter().map(Err));
+    let reply = |result| Reply {
+        tab: 4,
+        id: 5,
+        result,
+    };
+    let messages = vec![
+        Message::Reply(reply(Ok(Answer::Done))),
+        Message::Notice(notices[0].clone()),
+    ];
+    let mut messages = each(messages, |message| match message {
+        Message::Reply(_) => 0,
+        Message::Notice(_) => 1,
+    });
+    messages.extend(results.map(|result| Message::Reply(reply(result))));
+    messages.extend(notices.into_iter().map(Message::Notice));
+    messages
+}
+
+/// The hash (BLAKE3) of the bytes of the examples of the codec, for each version of the protocol
+/// between the tabs, from the first: a change of the bytes is a version of its own.
+const VERSIONS: &[(u32, &str)] = &[(
+    1,
+    "20e7db188e97382ef927a23fba37142341232b07158b5c7e6310934b1ecac093",
+)];
+
+#[test]
+fn the_version_of_the_protocol_between_the_tabs_names_the_bytes_of_the_codec() {
+    let mut bytes = Vec::new();
+    for (id, request) in (1..).zip(every_request()) {
+        bytes.extend(encode_command(&Command {
+            tab: 7,
+            id,
+            request,
+        }));
+    }
+    for message in every_message() {
+        bytes.extend(encode_message(&message));
+    }
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    let versions = Vec::from_iter(VERSIONS.iter().map(|(version, _)| *version));
+    assert_eq!(versions, Vec::from_iter(1..=TABS_PROTOCOL_VERSION));
+    let (_, named) = VERSIONS[VERSIONS.len() - 1];
+    let changed = "the bytes of the codec changed: a new version, with its hash";
+    assert_eq!(hash, named, "{changed}");
 }

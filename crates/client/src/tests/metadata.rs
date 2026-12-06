@@ -6,8 +6,9 @@
 //! from the lock, in which the device id, a save and a removal wait for a taken file, an error
 //! that is not of a taken file is not tried again, and the close waits for the operations that try
 //! again, and for an open that waits for `client.lock`, and not for one that waits in the queue
-//! of the lock; and an open cut while it waits in that queue, or before it asks for the lock, also
-//! without waiting, which fails and touches nothing.
+//! of the lock; an open cut while it waits in that queue, or before it asks for the lock, also
+//! without waiting, which fails and touches nothing; and an open that tells once it has the lock,
+//! and one refused, which does not.
 
 use super::*;
 use crate::directory_lock::lock;
@@ -30,7 +31,7 @@ fn dir() -> String {
 /// Whether the lock of `dir` comes within [`LATE`], once whoever held it released it. It is
 /// released again before this returns.
 async fn freed(dir: &str) -> bool {
-    match rt::timeout(LATE, lock(Path::new(dir), true, None)).await {
+    match rt::timeout(LATE, lock(Path::new(dir), true, None, None)).await {
         Ok(Ok((lock, _))) => {
             lock.release().await;
             true
@@ -41,7 +42,7 @@ async fn freed(dir: &str) -> bool {
 
 /// Whether another holds the lock of `dir`.
 async fn held(dir: &str) -> bool {
-    let taken = lock(Path::new(dir), false, None).await;
+    let taken = lock(Path::new(dir), false, None, None).await;
     matches!(&taken, Err(err) if StoreTaken::is(err))
 }
 
@@ -59,11 +60,38 @@ async fn a_store_holds_the_lock_of_its_directory_from_its_open_to_its_close() {
     assert!(held(&dir).await);
     store.close().await;
     // Released once the close returns: a request that does not wait gets it.
-    let (probe, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (probe, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
     probe.release().await;
 
     assert_eq!(store.open().await.unwrap(), device_id);
     drop(store);
+    assert!(freed(&dir).await);
+}
+
+/// An open tells that the directory is of its store once it has its lock, and one refused for a
+/// directory that another store holds does not.
+#[wasm_bindgen_test]
+async fn an_open_tells_once_it_has_the_lock_of_its_directory_and_one_refused_does_not() {
+    use crate::dispatch::Granted;
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+    let dir = dir();
+    let (holder, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
+    let (tell, mut told) = oneshot::channel();
+    let refused = FileMetadata::new(&dir).on_locked(Granted(tell));
+    let taken = refused.open().await.unwrap_err();
+    assert!(StoreTaken::is(&taken), "{taken:?}");
+    assert_eq!(told.try_recv(), Err(TryRecvError::Closed));
+    let (tell, mut told) = oneshot::channel();
+    let store = FileMetadata::new(&dir).wait(true).on_locked(Granted(tell));
+    let mut opening = pin!(store.open());
+    let early = rt::timeout(Duration::from_millis(200), opening.as_mut()).await;
+    assert!(early.is_err(), "the open did not wait for the lock");
+    assert_eq!(told.try_recv(), Err(TryRecvError::Empty));
+    holder.release().await;
+    let opened = rt::timeout(LATE, opening).await;
+    opened.expect("the open did not come").unwrap();
+    assert_eq!(told.try_recv(), Ok(()));
+    store.close().await;
     assert!(freed(&dir).await);
 }
 
@@ -75,7 +103,7 @@ async fn a_store_that_waited_for_the_lock_releases_it_once_it_closes() {
     assert!(held(&dir).await);
     store.close().await;
     // Its request got the lock as one that waits: it is released once the close returns.
-    let (probe, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (probe, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
     probe.release().await;
 }
 
@@ -89,7 +117,9 @@ async fn an_open_that_fails_releases_the_lock() {
     let failed = FileMetadata::new(&store_dir).open().await.unwrap_err();
     assert!(!StoreTaken::is(&failed), "{failed:?}");
     // Released once the open returns: a request that does not wait gets it.
-    let (probe, _) = lock(Path::new(&store_dir), false, None).await.unwrap();
+    let (probe, _) = lock(Path::new(&store_dir), false, None, None)
+        .await
+        .unwrap();
     probe.release().await;
 }
 
@@ -117,7 +147,7 @@ async fn an_error_that_is_not_of_a_taken_file_is_not_tried_again() {
 #[wasm_bindgen_test]
 async fn the_wait_for_the_handles_counts_from_the_lock() {
     let dir = dir();
-    let (holder, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (holder, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
     let store = FileMetadata::new(&dir).wait(true);
     let mut opening = pin!(store.open());
     let early = rt::timeout(Duration::from_millis(500), opening.as_mut()).await;
@@ -219,7 +249,7 @@ async fn a_close_waits_for_several_operations_that_try_again_and_does_not_hang()
         task.await.unwrap().unwrap();
     }
     // A request that does not wait gets the lock once the close returned.
-    let (probe, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (probe, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
     probe.release().await;
 }
 
@@ -249,7 +279,7 @@ async fn a_close_does_not_wait_for_an_open_that_waits_in_the_queue() {
     );
     assert!(store.taken_wait() > Duration::ZERO);
     store.close().await;
-    let (probe, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (probe, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
     probe.release().await;
 }
 
@@ -271,7 +301,7 @@ async fn a_close_during_an_open_waits_for_it_and_leaves_the_store_closed() {
     assert!(took >= Duration::from_millis(150), "{took:?}");
     open.await.unwrap().unwrap();
     assert_eq!(store.taken_wait(), Duration::ZERO);
-    let (probe, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (probe, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
     probe.release().await;
 }
 
@@ -281,7 +311,7 @@ async fn a_close_during_an_open_waits_for_it_and_leaves_the_store_closed() {
 #[wasm_bindgen_test]
 async fn an_open_cut_while_it_waits_for_the_lock_fails_and_the_next_one_opens() {
     let dir = dir();
-    let (holder, _) = lock(Path::new(&dir), false, None).await.unwrap();
+    let (holder, _) = lock(Path::new(&dir), false, None, None).await.unwrap();
     let (end, cut) = tokio::sync::oneshot::channel();
     let store = FileMetadata::new(&dir)
         .wait(true)

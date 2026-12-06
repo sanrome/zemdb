@@ -16,12 +16,14 @@ impl DirectoryLock {
     pub(crate) async fn release(self) {}
 }
 
-/// The lock of `dir`, natively: nothing, at once, taken at no instant (nothing is waited for).
+/// The lock of `dir`, natively: nothing, at once, taken at no instant (nothing is waited for),
+/// and nothing told.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn lock(
     _dir: &std::path::Path,
     _wait: bool,
     _cut: Option<crate::dispatch::Cut>,
+    _on_locked: Option<crate::dispatch::Granted>,
 ) -> std::io::Result<(DirectoryLock, Option<crate::rt::Instant>)> {
     Ok((DirectoryLock, None))
 }
@@ -44,7 +46,7 @@ mod browser {
     use web_sys::AbortController;
     use zemdb_storage::files::OpfsFiles;
 
-    use crate::dispatch::Cut;
+    use crate::dispatch::{Cut, Granted};
     use crate::fetch_transport::describe;
     use crate::rt;
     use crate::StoreTaken;
@@ -132,7 +134,7 @@ mod browser {
     /// releases it, in the order of the queue of the lock. Once `cut` ends before the lock came,
     /// the request leaves the queue (or releases the lock it got meanwhile), and once it settled,
     /// the error of a taken store: a lock that came first, also in the poll in which `cut` ends,
-    /// is taken.
+    /// is taken, and told to `on_locked`.
     ///
     /// The browser may call the callback of the request until the request settles, also once
     /// this future is dropped: a task keeps the callback until then, and the request settles once
@@ -142,6 +144,7 @@ mod browser {
         dir: &Path,
         wait: bool,
         cut: Option<Cut>,
+        on_locked: Option<Granted>,
     ) -> io::Result<(DirectoryLock, Option<rt::Instant>)> {
         let name = name(dir)?;
         let mut release = None;
@@ -201,7 +204,12 @@ mod browser {
             None => answer.await,
         };
         match answer {
-            Ok(Ok(true)) => Ok((lock, Some(rt::now()))),
+            Ok(Ok(true)) => {
+                if let Some(on_locked) = on_locked {
+                    on_locked.tell();
+                }
+                Ok((lock, Some(rt::now())))
+            }
             Ok(Ok(false)) => {
                 let message = format!("{} is held by another client", dir.display());
                 Err(StoreTaken::error(message))

@@ -25,10 +25,10 @@ pub struct DispatchConfig {
     pub idle_timeout: Duration,
     /// The most event streams the transport keeps open at once, in the browser (2).
     pub max_streams: u32,
-    /// Whether the open, in the browser, waits for the tab that holds the directory to let it go,
-    /// instead of failing at once with `InUse` (off): that of the store of the metadata
-    /// (`FileMetadata::wait`).
-    pub wait: bool,
+    /// Whether the tab enters the directory with the other tabs (off): in the browser, its open
+    /// waits in the queue of the lock of the directory for the tab that holds it to let it go
+    /// (`FileMetadata::wait`), instead of failing at once with `InUse`.
+    pub share: bool,
 }
 
 impl DispatchConfig {
@@ -40,7 +40,7 @@ impl DispatchConfig {
             directory: directory.to_string(),
             idle_timeout: Duration::from_secs(60),
             max_streams: 2,
-            wait: false,
+            share: false,
         }
     }
 }
@@ -73,7 +73,7 @@ pub enum Request {
     Room(RoomId, RoomCall),
     /// A call on a table of a room, by its name.
     Table(Table, TableCall),
-    /// Subscribes the tab to the values of a read of a table, as
+    /// Subscribes the tab to the values of a read of a table of a room that it holds, as
     /// [`TableHandle::watch`](crate::TableHandle::watch) and
     /// [`TableHandle::watch_scan`](crate::TableHandle::watch_scan) read them
     /// ([`Answer::Subscription`], which comes before its first value): each comes as a
@@ -86,8 +86,8 @@ pub enum Request {
     /// The answer of the tab to a [`Notice::Token`], by the id of the request: a token of the
     /// client for the room, or none.
     Token(u64, Option<String>),
-    /// The tab left: its subscriptions and the requests of a token to it end, and the rooms that
-    /// it opened, and no other tab did, close.
+    /// The tab left: its subscriptions end, the requests of a token to it go to another tab, and
+    /// the rooms that it opened, and no other tab holds, close.
     Left,
     /// Gives the room the key that comes next to the message of the command, in place of the one
     /// it had: in the browser, a `CryptoKey` of the page, by structured clone, which the entry
@@ -106,15 +106,16 @@ pub enum Request {
 pub enum RoomCall {
     /// Opens the room, as [`ZemdbClient::room`](crate::ZemdbClient::room) does.
     Open,
-    /// Closes the room.
+    /// Closes the room for the tab: once no other tab holds it, in the client.
     Close,
-    /// Discards the local replica of the room.
+    /// Discards the local replica of the room, for every tab.
     Discard,
     /// The diagnosis of the room ([`Answer::Status`]).
     Status,
     /// Catches the replica up with the server.
     Sync,
-    /// Sets the mode of the room.
+    /// Sets the mode that the tab asks for the room: the room runs in the freshest of those of
+    /// the tabs that hold it.
     SetFreshness(Freshness),
 }
 
@@ -208,12 +209,17 @@ pub enum Notice {
     Ended { tab: u64, subscription: u64 },
     /// The client asks the tab for a token of `client_id` for `room_id`, which the tab answers
     /// with [`Request::Token`] and the id of the request, without waiting for a command of the
-    /// room: the client waits for it as long as for any token provider (60 s). It may come after
-    /// the reply to the [`Request::Left`] of the tab, whose answer then changes nothing.
+    /// room: the client waits for it as long as for any token provider (60 s), and asks another
+    /// tab too if this one does not answer within 5 s. It may come after the reply to the
+    /// [`Request::Left`] of the tab, whose answer then changes nothing.
     Token {
         tab: u64,
         request: u64,
         client_id: ClientId,
         room_id: RoomId,
     },
+    /// Another tab discarded `room_id`, which the tab held: it holds it no more, and its
+    /// subscriptions of the room end. It comes before the reply to the discard, and to any call
+    /// that opens, closes or discards the room dispatched after it.
+    Released { tab: u64, room_id: RoomId },
 }
