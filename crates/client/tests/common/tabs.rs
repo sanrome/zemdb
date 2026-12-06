@@ -8,9 +8,11 @@
 //! What is sent, and the grant of what is asked for, come from a task of Tokio of the origin, one
 //! at a time, in an order that a generator of the test picks: what each sender sends, in its
 //! order; and the grants of each lock, in the order of its queue, but those in shared mode that
-//! come one after the other in any order among them (each goes to an agent of its own), and the
-//! one in exclusive mode behind them after all of them. A channel gives of each message the bytes
-//! that the reader of the browser copies of it ([`tab_message_reads`]).
+//! come one after the other in any order among them, and the one in exclusive mode behind them
+//! after all of them. Two of those in shared mode of one agent may come in either order too, which
+//! the browser tells in their order: it promises less, and the protocol asks for each lock in
+//! shared mode once per agent. A channel gives of each message the bytes that the reader of the
+//! browser copies of it ([`tab_message_reads`]).
 //!
 //! A test that fails with one seed of its generator fails again with it as long as it runs on a
 //! runtime of one thread (`current_thread`, as `#[tokio::test]`), without real I/O nor the real

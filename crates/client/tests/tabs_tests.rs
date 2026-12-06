@@ -21,8 +21,10 @@ use futures::FutureExt;
 use rng::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
@@ -918,25 +920,45 @@ fn kinds(transport: &TestTransport) -> Vec<ClientMessageKind> {
 /// The longest a test whose page or leader calls a front back takes.
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// Runs `test` on a runtime of its own, with its clock paused if `paused`, in a thread of its
-/// own, and fails if it does not end within [`LIMIT`]: a lock taken twice in one thread blocks the
-/// thread, and no timer of its runtime fires.
-fn bounded<F: Future<Output = ()>>(paused: bool, test: impl FnOnce() -> F + Send + 'static) {
+/// What `test` gives, run on a runtime of its own (with its clock paused if `paused`) in a thread
+/// of its own, or `None` if it does not end within `limit` of the real clock: a lock taken twice
+/// in one thread blocks the thread, a task that only yields never lets a paused clock advance, and
+/// neither lets a timer of its runtime fire. A panic of `test` goes on in the caller; a thread
+/// that did not end is left behind.
+fn within<F>(
+    limit: Duration,
+    paused: bool,
+    test: impl FnOnce() -> F + Send + 'static,
+) -> Option<F::Output>
+where
+    F: Future,
+    F::Output: Send + 'static,
+{
     let (ended, end) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         let mut runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = runtime.enable_all().start_paused(paused).build().unwrap();
-        runtime.block_on(test());
-        // Once the test failed for its time, nothing waits for it.
-        ended.send(()).unwrap_or_default();
+        let output = runtime.block_on(test());
+        // Once it failed for its time, nothing waits for it.
+        ended.send(output).unwrap_or_default();
     });
-    match end.recv_timeout(LIMIT) {
-        Ok(()) => thread.join().unwrap(),
+    match end.recv_timeout(limit) {
+        Ok(output) => {
+            thread.join().unwrap();
+            Some(output)
+        }
         Err(RecvTimeoutError::Disconnected) => match thread.join() {
             Err(panicked) => std::panic::resume_unwind(panicked),
             Ok(()) => panic!("The test ended without telling it"),
         },
-        Err(RecvTimeoutError::Timeout) => panic!("The test did not end within {LIMIT:?}"),
+        Err(RecvTimeoutError::Timeout) => None,
+    }
+}
+
+/// Runs `test` as [`within`] does, and fails if it does not end within [`LIMIT`].
+fn bounded<F: Future<Output = ()>>(paused: bool, test: impl FnOnce() -> F + Send + 'static) {
+    if within(LIMIT, paused, test).is_none() {
+        panic!("The test did not end within {LIMIT:?}");
     }
 }
 
@@ -1182,7 +1204,9 @@ async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
     let (to, of_dispatcher) = of_dispatcher.unwrap();
     assert_eq!(to, LEADER);
     assert_ne!(request, of_dispatcher);
-    let given = Request::Token(request, Some(token(&client_id, &room_id)));
+    // The token carries when it expires, in seconds of the real clock: the one given, not another.
+    let given_token = token(&client_id, &room_id);
+    let given = Request::Token(request, Some(given_token.clone()));
     let answering = page.send(given);
     assert_eq!(page.replied(answering), Some(Ok(Answer::Done)));
     assert_eq!(page.reply(opening).await, Ok(Answer::Done));
@@ -1191,13 +1215,7 @@ async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
         .await
         .is_ok());
     let registered = transport.bearers()[0].clone();
-    assert_eq!(
-        registered,
-        (
-            ClientMessageKind::RegisterClient,
-            token(&client_id, &room_id)
-        )
-    );
+    assert_eq!(registered, (ClientMessageKind::RegisterClient, given_token));
 
     // A subscription, with an id of the front, which its values carry and its confirmations and
     // its `Unwatch` take.
@@ -1262,23 +1280,41 @@ async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
 /// The seeds of the channels and the locks in memory that their tests go through.
 const SEEDS: std::ops::Range<u64> = 0..64;
 
-/// The longest a test of the channels and the locks in memory takes with one seed.
+/// The longest a test of the channels and the locks in memory takes with one seed, on the real
+/// clock.
 const PER_SEED: Duration = Duration::from_secs(30);
 
-/// Runs `test` with each seed of [`SEEDS`], each in a task of its own and for at most
-/// [`PER_SEED`], and gives what each gave: it fails with the seed that makes it fail or hang, to
-/// run it again with it.
-async fn with_each_seed<F>(test: impl Fn(u64) -> F) -> Vec<F::Output>
+/// Runs `test` with each seed of [`SEEDS`], each in a task of a runtime of one thread of its own
+/// (with its clock paused if `paused`), and gives what each gave: it fails with the seed that
+/// makes it fail, or that does not end within [`PER_SEED`] of the real clock, to run it again with
+/// it.
+fn with_each_seed<F>(paused: bool, test: impl Fn(u64) -> F) -> Vec<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    with_each_seed_within(PER_SEED, paused, test)
+}
+
+/// Runs `test` as [`with_each_seed`] does, for at most `limit` of the real clock each seed.
+fn with_each_seed_within<F>(
+    limit: Duration,
+    paused: bool,
+    test: impl Fn(u64) -> F,
+) -> Vec<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
     let mut gave = Vec::new();
     for seed in SEEDS {
-        match tokio::time::timeout(PER_SEED, tokio::spawn(test(seed))).await {
-            Ok(Ok(output)) => gave.push(output),
-            Ok(Err(failed)) => panic!("With the seed {seed}: {failed}"),
-            Err(_) => panic!("With the seed {seed}: it did not end within {PER_SEED:?}"),
+        // A task of its runtime, next to the task of its origin.
+        let seeded = test(seed);
+        let run = move || async move { tokio::spawn(seeded).await };
+        match within(limit, paused, run) {
+            Some(Ok(output)) => gave.push(output),
+            Some(Err(failed)) => panic!("With the seed {seed}: {failed}"),
+            None => panic!("With the seed {seed}: it did not end within {limit:?}"),
         }
     }
     gave
@@ -1321,9 +1357,9 @@ async fn received(browser: &TestBrowser<u32>, channel: &TestChannel<u32>) -> Vec
     received
 }
 
-#[tokio::test]
-async fn the_channels_in_memory_deliver_in_the_order_of_each_sender_and_only_to_those_open() {
-    with_each_seed(|seed| async move {
+#[test]
+fn the_channels_in_memory_deliver_in_the_order_of_each_sender_and_only_to_those_open() {
+    with_each_seed(false, |seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
         let (a_x, a_other_x, b_x) = (
@@ -1396,13 +1432,12 @@ async fn the_channels_in_memory_deliver_in_the_order_of_each_sender_and_only_to_
         assert!(a.open("x").is_err());
         assert_eq!((browser.channels("x"), browser.channels("z")), (2, 1));
         assert!(received(&browser, &b_x).await.is_empty());
-    })
-    .await;
+    });
 }
 
-#[tokio::test]
-async fn the_channels_in_memory_reorder_the_messages_of_two_senders_but_never_those_of_one() {
-    let orders = with_each_seed(|seed| async move {
+#[test]
+fn the_channels_in_memory_reorder_the_messages_of_two_senders_but_never_those_of_one() {
+    let orders = with_each_seed(false, |seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
         let (a_x, b_x) = (a.open("x").unwrap(), b.open("x").unwrap());
@@ -1416,16 +1451,15 @@ async fn the_channels_in_memory_reorder_the_messages_of_two_senders_but_never_th
         let of_a = order.iter().filter(|beside| *beside % 2 == 1);
         assert_eq!(of_a.collect::<Vec<_>>(), [&1, &3]);
         order
-    })
-    .await;
+    });
     // The message of `b` before those of `a`, between them, and after them.
     let orders = orders.into_iter().collect::<HashSet<_>>();
     assert_eq!(orders.len(), 3, "{orders:?}");
 }
 
-#[tokio::test]
-async fn a_message_in_memory_comes_before_or_after_the_grant_of_a_lock_released_once_it_was_sent() {
-    let seen = with_each_seed(|seed| async move {
+#[test]
+fn a_message_in_memory_comes_before_or_after_the_grant_of_a_lock_released_once_it_was_sent() {
+    let seen = with_each_seed(false, |seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b) = (browser.tab(), browser.tab());
         let (a_x, b_x) = (a.open("x").unwrap(), b.open("x").unwrap());
@@ -1458,16 +1492,15 @@ async fn a_message_in_memory_comes_before_or_after_the_grant_of_a_lock_released_
         let wanted = [(b"sent".to_vec(), 1)].into_iter().filter(|_| !came);
         assert_eq!(after, wanted.collect::<Vec<_>>());
         (granted, came)
-    })
-    .await;
+    });
     // The message first, and the grant first.
     let (message, grant) = (seen.contains(&(false, true)), seen.contains(&(true, false)));
     assert!(message && grant, "{seen:?}");
 }
 
-#[tokio::test]
-async fn the_shared_grants_in_memory_given_together_come_in_any_order_before_the_exclusive_one() {
-    let orders = with_each_seed(|seed| async move {
+#[test]
+fn the_shared_grants_in_memory_given_together_come_in_any_order_before_the_exclusive_one() {
+    let orders = with_each_seed(false, |seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b, c, d) = (browser.tab(), browser.tab(), browser.tab(), browser.tab());
         let held = settled(&browser, &mut a.exclusive("l")).await;
@@ -1508,17 +1541,16 @@ async fn the_shared_grants_in_memory_given_together_come_in_any_order_before_the
         let when = |at: usize| order.iter().position(|told| told.contains(&at)).unwrap();
         assert!(when(2) >= when(0).max(when(1)), "{order:?}");
         (when(0), when(1))
-    })
-    .await;
+    });
     // `b` first, and `c` first.
     let b_first = orders.iter().any(|(b, c)| b < c);
     let c_first = orders.iter().any(|(b, c)| c < b);
     assert!(b_first && c_first, "{orders:?}");
 }
 
-#[tokio::test]
-async fn a_tab_in_memory_that_ends_before_its_grant_is_told_never_gets_it_and_the_origin_goes_on() {
-    let untold = with_each_seed(|seed| async move {
+#[test]
+fn a_tab_in_memory_that_ends_before_its_grant_is_told_never_gets_it_and_the_origin_goes_on() {
+    let untold = with_each_seed(false, |seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
         let (b_x, c_x) = (b.open("x").unwrap(), c.open("x").unwrap());
@@ -1543,13 +1575,47 @@ async fn a_tab_in_memory_that_ends_before_its_grant_is_told_never_gets_it_and_th
         let held = settled(&browser, &mut b.exclusive("l")).await;
         assert!(held.is_some_and(|held| held.is_ok()));
         told.is_none()
-    })
-    .await;
+    });
     // It ended before its grant was told with some seeds, and after it with others.
     assert!(
         untold.contains(&true) && untold.contains(&false),
         "{untold:?}"
     );
+}
+
+#[test]
+fn each_seed_in_memory_is_bounded_on_the_real_clock_also_with_the_clock_paused() {
+    // A wait longer than the bound on the paused clock takes no time, and does not fail.
+    let waited = with_each_seed(true, |seed| async move {
+        tokio::time::sleep(2 * PER_SEED).await;
+        seed
+    });
+    assert_eq!(waited, SEEDS.collect::<Vec<_>>());
+    // A seed that only yields, which never lets the paused clock advance, and one that blocks its
+    // thread, fail with the seed once the bound passed.
+    let (bound, stop) = (Duration::from_millis(200), Arc::new(AtomicBool::new(false)));
+    let hung = |test: &dyn Fn()| {
+        let failed = std::panic::catch_unwind(AssertUnwindSafe(test)).unwrap_err();
+        *failed.downcast::<String>().unwrap()
+    };
+    let spins = hung(&|| {
+        with_each_seed_within(bound, true, |_| {
+            let stop = Arc::clone(&stop);
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+    });
+    stop.store(true, Ordering::Relaxed);
+    let blocks = hung(&|| {
+        with_each_seed_within(bound, false, |_| async move {
+            std::thread::sleep(2 * bound);
+        });
+    });
+    let failed = format!("With the seed 0: it did not end within {bound:?}");
+    assert_eq!((spins, blocks), (failed.clone(), failed));
 }
 
 #[tokio::test]
@@ -1600,9 +1666,9 @@ async fn a_channel_in_memory_gives_of_each_message_the_bytes_that_the_browser_re
     assert_eq!(undecodable(read), Some((3, 9)));
 }
 
-#[tokio::test]
-async fn a_shared_request_in_memory_waits_for_the_exclusive_lock_and_for_the_queue_before_it() {
-    with_each_seed(|seed| async move {
+#[test]
+fn a_shared_request_in_memory_waits_for_the_exclusive_lock_and_for_the_queue_before_it() {
+    with_each_seed(false, |seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b, c, d) = (browser.tab(), browser.tab(), browser.tab(), browser.tab());
         // Without an exclusive one, a shared one comes, and is let go: an exclusive one comes.
@@ -1640,13 +1706,12 @@ async fn a_shared_request_in_memory_waits_for_the_exclusive_lock_and_for_the_que
         let held = held.unwrap().unwrap();
         assert_eq!(settled(&browser, &mut b.shared("u")).await, Some(Ok(())));
         drop(held);
-    })
-    .await;
+    });
 }
 
-#[tokio::test]
-async fn the_locks_in_memory_of_a_tab_that_ends_are_released_and_its_requests_leave_their_queues() {
-    with_each_seed(|seed| async move {
+#[test]
+fn the_locks_in_memory_of_a_tab_that_ends_are_released_and_its_requests_leave_their_queues() {
+    with_each_seed(false, |seed| async move {
         let browser = TestBrowser::<u32>::new(seeded(seed));
         let (a, b, c) = (browser.tab(), browser.tab(), browser.tab());
         let first = settled(&browser, &mut a.exclusive("t1")).await;
@@ -1679,6 +1744,5 @@ async fn the_locks_in_memory_of_a_tab_that_ends_are_released_and_its_requests_le
         drop(of_c);
         // An agent that ended asks for nothing more.
         assert!(matches!(ready(&mut a.shared("t1")), Some(Err(_))));
-    })
-    .await;
+    });
 }
