@@ -322,6 +322,21 @@ async fn a_call_cut_once_its_turn_came_and_before_it_began_does_not_begin() {
     assert_eq!((second.began(), second.dropped()), (0, 1));
 }
 
+#[test]
+fn a_watch_of_a_tab_cut_once_it_was_dispatched_gets_no_reply_and_no_subscription() {
+    let (dispatcher, replies) = replying();
+    let shared = &dispatcher.shared;
+    // The tab is cut once its watch was dispatched, and before the watch starts.
+    shared.state().cut_tabs.insert(1);
+    let table = Table {
+        room_id: room("room-a"),
+        name: "notes".to_string(),
+    };
+    subscription::start(shared, 1, 10, table, Watch::Rows(crate::Scan::new()));
+    assert!(replies.lock().unwrap().is_empty());
+    assert!(shared.state().subscriptions.is_empty());
+}
+
 /// What a call sees once it is dropped: whether its command is still in the dispatcher, and
 /// whether its end was told.
 struct Sees {
