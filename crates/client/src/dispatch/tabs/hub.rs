@@ -39,8 +39,9 @@ pub struct Entered<W: Locks, C> {
 ///
 /// It answers the questions of the other tabs only once the client of its page is open, which it
 /// announces on the channel of the directory then, each answer through the channel of the tab that
-/// asked, with its nonce. It registers a tab of its version of the protocol as it answers it, once,
-/// with an id of its dispatcher, and asks for the lock of the tab in shared mode: once it comes,
+/// asked, with its nonce: the one it keeps for a tab it registered. It registers a tab of its
+/// version of the protocol as it answers it, once, with an id of its dispatcher and a channel of
+/// its name, and asks for the lock of the tab in shared mode: once it comes,
 /// the tab went away, and its `Left` goes to the dispatcher. It dispatches only the commands of the
 /// tabs it registered, with their ids, but for their keys, which it gives the engine of its Worker
 /// ([`Keys`]) and answers as the entry point of a Worker does, and their `Left`, their farewell: it
@@ -51,9 +52,11 @@ pub struct Entered<W: Locks, C> {
 ///
 /// Its shutdown goes in this order: it takes nothing more of the other tabs, nor sends them
 /// anything, and waits for the end of their commands, cut ([`Dispatcher::cut_others`]); it lets go
-/// of the lock of its tab and of its requests of theirs; and then the `Shutdown` of its page shuts
-/// the client down, whose store lets go of the lock of the directory last. The commands of its page
-/// that come after its `Shutdown` go to the dispatcher after it.
+/// of the lock of its tab, of its requests of theirs, and of its channels; and then the `Shutdown`
+/// of its page shuts the client down, whose store lets go of the lock of the directory last. The
+/// commands of its page that come after its `Shutdown` go to the dispatcher after it. Dropped
+/// without a shutdown, it cuts the commands of the other tabs as well, and lets go of the lock of
+/// its tab once they ended, as a Worker that terminates: for them, nothing of theirs runs after.
 pub struct Hub<B> {
     front: Arc<Front<B>>,
 }
@@ -153,10 +156,10 @@ impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 's
             tokio::select! {
                 biased;
                 event = inbox.recv() => match event {
-                    Some(Event::Page(id, Request::Shutdown)) => break id,
+                    Some(Event::Page(id, Request::Shutdown)) => break Some(id),
                     Some(event) => self.take(event, &directory),
                     // The page and its front are gone.
-                    None => return,
+                    None => break None,
                 },
                 Some(went) = asked.next() => {
                     if let Some((tab, id)) = went {
@@ -168,7 +171,9 @@ impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 's
             }
         };
         self.dispatcher.cut_others().await;
-        drop((held, asked, std::mem::take(&mut self.registered)));
+        let registered = std::mem::take(&mut self.registered);
+        drop((held, asked, registered, own, directory));
+        let Some(shutdown) = shutdown else { return };
         self.dispatch(PAGE, shutdown, Request::Shutdown);
         while let Some(event) = inbox.recv().await {
             match event {
@@ -268,9 +273,10 @@ impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 's
         }
     }
 
-    /// Answers a question of another tab, once the client is open, and registers the tab if it
-    /// is of its version and was not registered: what ends once the lock of the tab comes, with
-    /// the tab and its id in the dispatcher, or with nothing once its request is dropped.
+    /// Answers a question of another tab, once the client is open: through the channel it keeps
+    /// for the tab, if it registered it, and if not, through one it opens, which it keeps if it
+    /// registers the tab, of its version. What ends once the lock of the tab comes, with the tab
+    /// and its id in the dispatcher, or with nothing once its request is dropped.
     fn question(
         &mut self,
         received: &Received<B>,
@@ -291,13 +297,16 @@ impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 's
                 ..said.clone()
             }),
         };
+        let bytes = encode_tab_message(&answer).ok()?;
+        // A channel closed, once the Worker ended, sends nothing.
+        if let Some(registered) = self.registered.get(&from) {
+            drop(registered.channel.send(&bytes, B::default()));
+            return None;
+        }
         let name = tab_name(&from);
         let channel = self.worker.open(&name).ok()?;
-        if let Ok(bytes) = encode_tab_message(&answer) {
-            // A channel closed, once the Worker ended, sends nothing.
-            drop(channel.send(&bytes, B::default()));
-        }
-        if asked.version != TABS_PROTOCOL_VERSION || self.registered.contains_key(&from) {
+        drop(channel.send(&bytes, B::default()));
+        if asked.version != TABS_PROTOCOL_VERSION {
             return None;
         }
         self.last += 1;

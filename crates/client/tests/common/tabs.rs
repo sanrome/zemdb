@@ -89,6 +89,13 @@ impl<B> TestBrowser<B> {
         origin.locks.get(name).map_or(0, |lock| lock.queue.len())
     }
 
+    /// How many messages came to the channels of `name` and wait there, not taken.
+    pub fn waiting(&self, name: &str) -> usize {
+        let origin = lock(&self.origin);
+        let open = origin.channels.values().filter(|open| open.name == name);
+        open.map(|open| open.queue.len()).sum()
+    }
+
     /// Once all that was sent came, and all that was granted was told: with nothing left to come,
     /// a test may assert that nothing more comes. It is not quiescence: the tasks that the last of
     /// it woke may not have run yet, and what they send next is not sent yet, so a test that

@@ -6,8 +6,9 @@
 //! which deliver and grant as those of the browser, with no order between senders nor with the
 //! grants; the hub of the leader, with followers of the tests that speak the messages themselves:
 //! its answers, once its client is open, the tabs it registers and those whose commands it
-//! ignores, the channel of each tab, the farewell of a follower and the shutdown of the leader, in
-//! its order; and the search of a tab for its leader, with its backoff and its compatibility.
+//! ignores, the channel of each tab, the farewell of a follower, the shutdown of the leader, in
+//! its order, and a hub dropped without one; and the search of a tab for its leader, with its
+//! backoff, the announcement of a leader that opens meanwhile, and its compatibility.
 #![allow(clippy::disallowed_methods)]
 
 mod common;
@@ -27,7 +28,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
@@ -2041,6 +2042,21 @@ impl TestFollower {
         self.reply(id).await
     }
 
+    /// Answers its next request of a token, for `room_id`, with a token of `client_id`.
+    async fn give(&mut self, room_id: &RoomId, client_id: &ClientId) {
+        let Notice::Token {
+            request,
+            room_id: asked_for,
+            ..
+        } = self.notice().await
+        else {
+            panic!("No request of a token");
+        };
+        assert_eq!(asked_for, *room_id);
+        let given = self.call(Request::Token(request, Some(token(client_id, room_id))));
+        assert_eq!(given.await, Ok(Answer::Done));
+    }
+
     /// Calls `request` with what came next to it, `beside`.
     async fn call_with(&mut self, request: Request, beside: u32) -> Result<Answer, ClientError> {
         let id = self.send_with(request, beside);
@@ -2109,7 +2125,7 @@ async fn is_open(page: &mut TestPage, room_id: &RoomId) -> bool {
 struct Gated {
     platform: TestPlatform,
     gate: Arc<tokio::sync::Semaphore>,
-    failing: Arc<AtomicUsize>,
+    failing: Arc<Mutex<usize>>,
 }
 
 #[async_trait]
@@ -2122,11 +2138,13 @@ impl Platform for Gated {
         granted: Granted,
     ) -> Result<ZemdbClient, ClientError> {
         self.gate.acquire().await.unwrap().forget();
-        let failing = |failing: usize| failing.checked_sub(1);
-        let failing = self
-            .failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, failing);
-        if failing.is_ok() {
+        let fails = {
+            let mut failing = self.failing.lock().unwrap();
+            let fails = *failing > 0;
+            *failing = failing.saturating_sub(1);
+            fails
+        };
+        if fails {
             return Err(ClientError::Config("The open failed".to_string()));
         }
         self.platform.open(config, tokens, cut, granted).await
@@ -2142,7 +2160,7 @@ fn the_leader_answers_only_with_its_client_open_with_the_nonce_through_the_chann
         let gated = Gated {
             platform: TestPlatform::new(&server.transport(), false),
             gate: Arc::new(tokio::sync::Semaphore::new(0)),
-            failing: Arc::new(AtomicUsize::new(1)),
+            failing: Arc::new(Mutex::new(1)),
         };
         let names = [
             DIRECTORY.to_string(),
@@ -2165,9 +2183,18 @@ fn the_leader_answers_only_with_its_client_open_with_the_nonce_through_the_chann
         quiet(&browser).await;
         assert_eq!(received(&browser, &asking.own).await, []);
 
+        // Another open while one is in flight, of another person, is refused, and does not change
+        // what the leader says.
+        let opening = page.send(open(dir.path()));
+        let directory = dir.path().to_str().unwrap();
+        let of_bob = Request::Open(Box::new(DispatchConfig {
+            client: manual("bob"),
+            ..DispatchConfig::new("bob", SERVER, directory)
+        }));
+        let once = Err(ClientError::Config("the client opens once".to_string()));
+        assert_eq!(page.call(of_bob).await, once);
         // It announces that its client opened, and answers from then on, with the nonce of each
         // question, through the channel of the tab that asked.
-        let opening = page.send(open(dir.path()));
         gated.gate.add_permits(1);
         let opened = page.reply(opening).await;
         assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
@@ -2222,6 +2249,32 @@ fn the_leader_answers_only_with_its_client_open_with_the_nonce_through_the_chann
         quiet(&browser).await;
         assert_eq!(received(&browser, &itself.own).await, []);
         assert_eq!(browser.queued(&tab_name(&LEADING)), 0);
+    });
+}
+
+#[test]
+fn a_tab_registered_that_asks_again_gets_each_answer_through_its_channel_and_the_leader_keeps_none()
+{
+    with_each_seed(false, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, _) = notes().await;
+        let dir = tempdir().unwrap();
+        let platform = TestPlatform::new(&server.transport(), false);
+        let (mut page, _hub, _) = lead(&browser, platform).await;
+        page.call(open(dir.path())).await.unwrap();
+        let asking = TestFollower::new(&browser, 2).await;
+        asking.join([2; 16]).await;
+        // Registered, it asks 20 times more, as a search does every 2 s with a leader that it
+        // cannot follow: each answer comes through its channel, and none is left waiting in
+        // another channel of its name, which the leader keeps for it.
+        for n in 0..20 {
+            asking.ask([n + 30; 16], TABS_PROTOCOL_VERSION);
+            assert_eq!(asking.next().await, answer_with([n + 30; 16]));
+        }
+        quiet(&browser).await;
+        let name = tab_name(&asking.id);
+        assert_eq!(browser.waiting(&name), 0);
+        assert_eq!((browser.channels(&name), browser.queued(&name)), (2, 1));
     });
 }
 
@@ -2339,6 +2392,43 @@ fn a_tab_that_enters_after_the_announcement_finds_the_leader_also_with_another_a
 }
 
 #[test]
+fn a_search_finds_a_leader_that_opens_meanwhile_at_once_by_its_announcement() {
+    with_each_seed(true, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, _) = notes().await;
+        let dir = tempdir().unwrap();
+        let gated = Gated {
+            platform: TestPlatform::new(&server.transport(), false),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            failing: Arc::new(Mutex::new(0)),
+        };
+        let (mut page, _hub, _) = lead(&browser, gated.clone()).await;
+        let opening = page.send(open(dir.path()));
+        // A tab searches while the client of the leader opens: it asks at once, and after 100,
+        // 300 and 700 ms, with no answer.
+        let watching = browser.tab().open(DIRECTORY).unwrap();
+        let tab = enter(&browser, 2).await;
+        let start = tokio::time::Instant::now();
+        let search = searching(tab, PERSON, SERVER);
+        for _ in 0..4 {
+            question(&watching, [2; 16], start).await;
+        }
+        // The client opens: the leader announces it, and the search asks at once and follows its
+        // answer, before its next question, at 1500 ms.
+        gated.gate.add_permits(1);
+        let opened = page.reply(opening).await;
+        assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
+        let (found, _, _) = search.await.unwrap();
+        assert_eq!(found, Ok(Found::Leader(LEADING)));
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            start.elapsed()
+        );
+    });
+}
+
+#[test]
 fn a_tab_sends_nothing_but_its_question_to_a_leader_of_another_version_person_or_server() {
     with_each_seed(true, |seed| async move {
         let browser = TestBrowser::new(seeded(seed));
@@ -2417,24 +2507,32 @@ fn the_hub_ignores_the_commands_of_a_tab_not_registered_or_gone_and_its_left_com
         let browser = TestBrowser::new(seeded(seed));
         let (server, a, c) = two_rooms().await;
         let dir = tempdir().unwrap();
-        let platform = TestPlatform::new(&server.transport(), false);
-        let (mut page, _hub, _) = lead(&browser, platform).await;
+        let platform = TestPlatform::new(&server.transport(), true);
+        let (mut page, _hub, _) = lead(&browser, platform.clone()).await;
         page.call(open(dir.path())).await.unwrap();
+        let client_id = platform.opened().client_id();
         let mut gone = TestFollower::new(&browser, 2).await;
         let mut staying = TestFollower::new(&browser, 3).await;
         gone.join([2; 16]).await;
         staying.join([3; 16]).await;
-        // The tab that goes holds A alone, with a subscription.
+        // The tab that goes holds A alone, with a subscription, and opens C, whose request of a
+        // token it does not answer.
         let room = |room_id: &RoomId, call| Request::Room(room_id.clone(), call);
-        assert_eq!(gone.call(room(&a, RoomCall::Open)).await, Ok(Answer::Done));
+        let opening = gone.send(room(&a, RoomCall::Open));
+        gone.give(&a, &client_id).await;
+        assert_eq!(gone.reply(opening).await, Ok(Answer::Done));
         let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, "bob")));
         let watched = gone.call(watch).await;
         assert!(
             matches!(watched, Ok(Answer::Subscription(_))),
             "{watched:?}"
         );
+        assert!(matches!(gone.notice().await, Notice::Value { .. }));
+        gone.send(room(&c, RoomCall::Open));
+        assert!(matches!(gone.notice().await, Notice::Token { .. }));
         assert!(is_open(&mut page, &a).await);
-        // Its Worker ends: once its lock comes, its `Left` closes A.
+        // Its Worker ends: once its lock comes, its `Left` closes A, and lets its request of a
+        // token go, so that C does not wait for it.
         gone.worker.end();
         while is_open(&mut page, &a).await {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2451,10 +2549,9 @@ fn the_hub_ignores_the_commands_of_a_tab_not_registered_or_gone_and_its_left_com
             let command = command_from(from, 1, room(&c, RoomCall::Open));
             staying.leader.send(&command, 0).unwrap();
         }
-        assert_eq!(
-            staying.call(room(&c, RoomCall::Open)).await,
-            Ok(Answer::Done)
-        );
+        let opening = staying.send(room(&c, RoomCall::Open));
+        staying.give(&c, &client_id).await;
+        assert_eq!(staying.reply(opening).await, Ok(Answer::Done));
         assert_eq!(
             staying.call(room(&c, RoomCall::Close)).await,
             Ok(Answer::Done)
@@ -2642,7 +2739,7 @@ fn a_farewell_after_a_discard_that_began_waits_for_it_and_the_hub_serves_another
         let dir = tempdir().unwrap();
         let transport = server.transport();
         let platform = TestPlatform::new(&transport, false);
-        let (mut page, _hub, _) = lead(&browser, platform.clone()).await;
+        let (mut page, _hub, keys) = lead(&browser, platform.clone()).await;
         page.call(open(dir.path())).await.unwrap();
         let mut leaving = TestFollower::new(&browser, 2).await;
         let mut holding = TestFollower::new(&browser, 3).await;
@@ -2663,6 +2760,10 @@ fn a_farewell_after_a_discard_that_began_waits_for_it_and_the_hub_serves_another
         let discarding = leaving.send(room(RoomCall::Discard));
         held.replied().await;
         let farewell = leaving.send(Request::Left);
+        // What it sends after its farewell, the hub ignores: its key does not reach the engine,
+        // and neither the key nor an open gets a reply.
+        leaving.send_with(Request::Key(a.clone()), 5);
+        leaving.send(open(dir.path()));
         // Meanwhile the hub serves another tab, and the farewell waits for the discard.
         let client_id = Ok(Answer::ClientId(platform.opened().client_id()));
         assert_eq!(third.call(Request::ClientId).await, client_id);
@@ -2682,6 +2783,42 @@ fn a_farewell_after_a_discard_that_began_waits_for_it_and_the_hub_serves_another
         assert!(!is_open(&mut page, &a).await);
         let closed = holding.call(room(RoomCall::Close)).await;
         assert_eq!(closed, Err(ClientError::RoomClosed(a.clone())));
+        assert_eq!(keys.of(&a), None);
+    });
+}
+
+#[test]
+fn a_hub_dropped_without_a_shutdown_cuts_the_commands_of_the_others_before_it_lets_go_of_its_tab() {
+    with_each_seed(false, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, a) = notes().await;
+        let dir = tempdir().unwrap();
+        let transport = server.transport();
+        let platform = TestPlatform::new(&transport, false);
+        let (mut page, hub, _) = lead(&browser, platform).await;
+        page.call(open(dir.path())).await.unwrap();
+        let mut following = TestFollower::new(&browser, 2).await;
+        following.join([2; 16]).await;
+        let opening = Request::Room(a.clone(), RoomCall::Open);
+        assert_eq!(following.call(opening).await, Ok(Answer::Done));
+        // A write of the follower, whose commit has no reply yet, and fails, so that a write that
+        // still ran would send it again.
+        failing_commits(&transport);
+        let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
+        let insert = TableCall::Insert(new_note(2, "World"));
+        following.send(Request::Table(notes_of(&a), insert));
+        held.replied().await;
+        // The hub goes, as the Worker that holds it ends: once the lock of the tab of the leader
+        // comes, the write was cut, and the reply of its commit comes to nothing.
+        let leading = tab_name(&LEADING);
+        let gone = following.worker.shared(&leading);
+        drop(hub.lock().unwrap().take());
+        gone.await.unwrap();
+        drop(held);
+        transport.settled().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        transport.settled().await;
+        assert_eq!(commits(&transport).len(), 1);
     });
 }
 
@@ -2951,10 +3088,13 @@ fn the_shutdown_of_the_leader_closes_its_client_only_once_the_commands_of_the_ot
         acknowledged.release();
         assert_eq!(page.reply(shutdown).await, Ok(Answer::Done));
         assert!(!is_held(dir.path()).await);
-        // And it keeps nothing of the other tab: neither its channel nor a request of its lock.
+        // And it keeps nothing of the other tab: neither its channel nor a request of its lock;
+        // nor its own channels, which nothing reads any more.
         let of_following = tab_name(&following.id);
         assert_eq!(browser.channels(&of_following), 1);
         assert_eq!(browser.queued(&of_following), 0);
+        let open = (browser.channels(&leading), browser.channels(DIRECTORY));
+        assert_eq!(open, (1, 1));
     });
 }
 
