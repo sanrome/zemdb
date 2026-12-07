@@ -4194,6 +4194,48 @@ fn the_10_s_of_an_open_run_only_while_the_tab_has_no_leader_and_go_on_once_its_l
     });
 }
 
+#[test]
+fn the_10_s_without_a_leader_add_up_over_two_leaders_that_go_away() {
+    with_each_seed(true, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, _) = notes().await;
+        let (worker, dir) = (browser.tab(), tempdir().unwrap());
+        let queued = Queued::new(&server.transport(), false);
+        let (mut page, _tab) = page_of_a_tab(&worker, queued.clone());
+        let start = tokio::time::Instant::now();
+        let opening = page.send(open_over(dir.path(), SERVER, true));
+        // A leader enters at 2 s, and another at 7 s; neither answers, and each goes away, at 5 s
+        // and at 30 s. The test measures when the tab found each, and so how long it had one.
+        let mut followed = Duration::ZERO;
+        for (n, enters, leaves) in [(LEADING[0], 2, 5), (2, 7, 30)] {
+            tokio::time::sleep_until(start + Duration::from_secs(enters)).await;
+            let leader = enter(&browser, n).await;
+            let leaving = leader.worker.clone();
+            let got = fake_leader(leader, said([0; 16]), None, "ana#8");
+            while got.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let found = start.elapsed();
+            tokio::time::sleep_until(start + Duration::from_secs(leaves)).await;
+            leaving.end();
+            followed += Duration::from_secs(leaves) - found;
+        }
+        // Without a leader: until it found the first, between them, and after the second; 10 s in
+        // all.
+        let late = Err(ClientError::InUse(
+            "no tab served it within 10 s".to_string(),
+        ));
+        assert_eq!(page.reply(opening).await, late);
+        let (at, due) = (start.elapsed(), Duration::from_secs(10) + followed);
+        assert!(
+            at >= due && at < due + Duration::from_secs(1),
+            "{at:?} {due:?}"
+        );
+        let_go(&browser, &worker).await;
+        assert!(queued.was_cut() && !queued.opened_one());
+    });
+}
+
 /// Once its page got the replies of the `open` and the `close` of `room_id`, which it sent while
 /// its `Open` flew, in that order: both done, and the room ends closed, so a write on it is
 /// `RoomClosed`.
