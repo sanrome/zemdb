@@ -10,6 +10,12 @@ use crate::{rt, ClientError};
 const FIRST_WAIT: Duration = Duration::from_millis(100);
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
 
+/// 128 bits at random: the nonce of a search, and the id of a tab.
+pub(super) fn random() -> [u8; 16] {
+    // Each bit, at random: those that a random UUID fixes are at random in the other.
+    (rt::random_uuid() ^ rt::random_uuid().rotate_left(64)).to_le_bytes()
+}
+
 /// A leader that answered a question of a search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
@@ -39,10 +45,8 @@ impl Search {
     /// The search of the tab `tab`, whose client is of `person` over `server`, as the transport
     /// normalizes it: `Config` for a person or a server of more than 65535 bytes.
     pub fn new(tab: [u8; 16], person: &str, server: &str) -> Result<Self, ClientError> {
-        // Each bit, at random: those that a random UUID fixes are at random in the other.
-        let nonce = (rt::random_uuid() ^ rt::random_uuid().rotate_left(64)).to_le_bytes();
         let asked = Discovery {
-            nonce,
+            nonce: random(),
             version: TABS_PROTOCOL_VERSION,
             person: person.to_string(),
             server: server.to_string(),

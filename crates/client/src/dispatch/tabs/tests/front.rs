@@ -36,7 +36,7 @@ impl Test {
         let front = Front::new(
             Arc::new(AnyKeys),
             move |message| published.lock().unwrap().push(message),
-            move |id, request| upstream.lock().unwrap().push((id, request)),
+            move |id, request, ()| upstream.lock().unwrap().push((id, request)),
         );
         Self {
             front,

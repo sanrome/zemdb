@@ -305,13 +305,36 @@ impl<B> Origin<B> {
     }
 }
 
-/// An agent of an origin: the Worker of a tab, with its channels and its locks.
+/// An agent of an origin: the Worker of a tab, with its channels and its locks. Its clones are the
+/// same agent.
 pub struct TestTab<B> {
     origin: Arc<Mutex<Origin<B>>>,
     agent: u64,
 }
 
+impl<B> Clone for TestTab<B> {
+    fn clone(&self) -> Self {
+        Self {
+            origin: Arc::clone(&self.origin),
+            agent: self.agent,
+        }
+    }
+}
+
 impl<B> TestTab<B> {
+    /// How many channels the agent has open, and how many locks it holds or waits for.
+    pub fn kept(&self) -> (usize, usize) {
+        let origin = lock(&self.origin);
+        let open = origin.channels.values();
+        let channels = open.filter(|open| open.agent == self.agent).count();
+        let locks = origin.locks.values().map(|lock| {
+            let held = lock.held.is_some_and(|(_, agent)| agent == self.agent);
+            let waits = lock.queue.iter().filter(|ask| ask.agent == self.agent);
+            usize::from(held) + waits.count()
+        });
+        (channels, locks.sum())
+    }
+
     /// Ends the agent, as a Worker that terminates: its channels close, its locks are released,
     /// and its requests leave their queues, without coming. What it sent still comes.
     pub fn end(&self) {

@@ -11,10 +11,11 @@ use crate::client::TOKEN_TIMEOUT;
 use crate::rt;
 use crate::{ClientConcurrencyBounds, ClientError, Freshness};
 
-/// What sends the commands of a front on, each with the id that the front gave it.
-trait Upstream: Fn(u64, Request) + ClientConcurrencyBounds {}
+/// What sends the commands of a front on, each with the id that the front gave it and what came
+/// next to it.
+trait Upstream<B>: Fn(u64, Request, B) + ClientConcurrencyBounds {}
 
-impl<T: Fn(u64, Request) + ClientConcurrencyBounds> Upstream for T {}
+impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 
 /// The front of a tab: it takes the commands of its page, gives each an id of its own, with which
 /// it sends it on (to the dispatcher of the leader, directly in the leader, and through its
@@ -26,8 +27,9 @@ impl<T: Fn(u64, Request) + ClientConcurrencyBounds> Upstream for T {}
 /// It answers some commands itself: `Confirm` and `Token` at once (`Done`, as the dispatcher),
 /// and then it sends them on with the ids of the leader, or does nothing more for a subscription
 /// or a request that ended; `Unwatch` of a subscription that ended, also at once; `Key` and
-/// `RemoveKey`, with the keys of the engine of its Worker ([`Keys`]), whose result is the reply;
-/// and `Left`, with `Config`: a tab leaves with its `Shutdown`.
+/// `RemoveKey`, with the keys of the engine of its Worker ([`Keys`]), whose result is the reply,
+/// and then, once the engine took them, it sends them on, with the key next to a `Key`, for a
+/// leader that is another tab; and `Left`, with `Config`: a tab leaves with its `Shutdown`.
 ///
 /// It keeps the registry of the tab, what the leader confirmed to it: the rooms it opened (with a
 /// `room` that answered well), each once, until their `close`, their `discard` (whatever they
@@ -41,7 +43,7 @@ impl<T: Fn(u64, Request) + ClientConcurrencyBounds> Upstream for T {}
 pub struct Front<B> {
     keys: Arc<dyn Keys<B>>,
     publish: Box<dyn Publish>,
-    upstream: Box<dyn Upstream>,
+    upstream: Box<dyn Upstream<B>>,
     state: Mutex<State>,
 }
 
@@ -69,7 +71,7 @@ struct State {
 enum Sent {
     /// One of the page: its tab, its id, and what its reply changes in the registry.
     Page(u64, u64, Change),
-    /// A confirmation, or the answer to a request of a token, whose reply goes nowhere.
+    /// A confirmation, the answer to a request of a token, or a key, whose reply goes nowhere.
     Quiet,
 }
 
@@ -94,14 +96,15 @@ struct Subscription {
     watch: (Table, Watch),
 }
 
-impl<B> Front<B> {
+impl<B: Clone> Front<B> {
     /// The front of a tab, with the keys of the engine of its Worker, which publishes to its page
-    /// with `publish`, and sends its commands on with `upstream`. `publish` and `upstream` are
-    /// `Send + Sync`, except in WebAssembly ([`ClientConcurrencyBounds`]).
+    /// with `publish`, and sends its commands on with `upstream`, each with what came next to it.
+    /// `publish` and `upstream` are `Send + Sync`, except in WebAssembly
+    /// ([`ClientConcurrencyBounds`]).
     pub fn new(
         keys: Arc<dyn Keys<B>>,
         publish: impl Fn(Message) + ClientConcurrencyBounds + 'static,
-        upstream: impl Fn(u64, Request) + ClientConcurrencyBounds + 'static,
+        upstream: impl Fn(u64, Request, B) + ClientConcurrencyBounds + 'static,
     ) -> Self {
         Self {
             keys,
@@ -116,16 +119,20 @@ impl<B> Front<B> {
         let Command { tab, id, request } = command;
         let mut state = self.state();
         state.page = tab;
+        let at = (tab, id);
         let (change, request) = match request {
             Request::Key(room_id) => {
                 drop(state);
-                let set = self.keys.set_key(room_id, beside);
-                return self.reply(tab, id, set.map(|()| Answer::Done));
+                let set = self.keys.set_key(room_id.clone(), beside.clone());
+                let key = set.as_ref().ok().map(|()| Request::Key(room_id));
+                let set = set.map(|()| Answer::Done);
+                return self.at_once(self.state(), at, set, key, beside);
             }
             Request::RemoveKey(room_id) => {
                 drop(state);
                 self.keys.remove_key(&room_id);
-                return self.reply(tab, id, Ok(Answer::Done));
+                let removed = Some(Request::RemoveKey(room_id));
+                return self.at_once(self.state(), at, Ok(Answer::Done), removed, beside);
             }
             Request::Left => {
                 drop(state);
@@ -135,17 +142,17 @@ impl<B> Front<B> {
             Request::Confirm(subscription) => {
                 let leader = state.subscriptions.get(&subscription);
                 let confirm = leader.map(|leader| Request::Confirm(leader.leader));
-                return self.at_once(state, tab, id, confirm);
+                return self.at_once(state, at, Ok(Answer::Done), confirm, beside);
             }
             Request::Token(request, token) => {
                 let (leader, now) = (state.tokens.remove(&request), rt::now());
                 let leader = leader.filter(|(_, since)| waits(*since, now));
                 let answer = leader.map(|(leader, _)| Request::Token(leader, token));
-                return self.at_once(state, tab, id, answer);
+                return self.at_once(state, at, Ok(Answer::Done), answer, beside);
             }
             Request::Unwatch(subscription) => match state.subscriptions.get(&subscription) {
                 Some(of) => (Change::Unwatch(subscription), Request::Unwatch(of.leader)),
-                None => return self.at_once(state, tab, id, None),
+                None => return self.at_once(state, at, Ok(Answer::Done), None, beside),
             },
             Request::Room(room_id, call) => {
                 let change = match call {
@@ -166,7 +173,7 @@ impl<B> Front<B> {
         let own = state.next_id();
         state.sent.insert(own, Sent::Page(tab, id, change));
         drop(state);
-        (self.upstream)(own, request);
+        (self.upstream)(own, request, beside);
     }
 
     /// Publishes to the page what the dispatcher publishes for the tab, with the ids of the page,
@@ -238,17 +245,24 @@ impl<B> Front<B> {
         (self.publish)(Message::Reply(Reply { tab, id, result }));
     }
 
-    /// Answers the command `id` of `tab` with `Done`, and then sends `request` on, if any, with
-    /// an id whose reply goes nowhere.
-    fn at_once(&self, mut state: MutexGuard<State>, tab: u64, id: u64, request: Option<Request>) {
+    /// Answers the command `id` of `tab` with `result`, and then sends `request` on, if any, with
+    /// `beside` next to it, and an id whose reply goes nowhere.
+    fn at_once(
+        &self,
+        mut state: MutexGuard<State>,
+        (tab, id): (u64, u64),
+        result: Outcome,
+        request: Option<Request>,
+        beside: B,
+    ) {
         let own = request.is_some().then(|| state.next_id());
         if let Some(own) = own {
             state.sent.insert(own, Sent::Quiet);
         }
         drop(state);
-        self.reply(tab, id, Ok(Answer::Done));
+        self.reply(tab, id, result);
         if let Some((own, request)) = own.zip(request) {
-            (self.upstream)(own, request);
+            (self.upstream)(own, request, beside);
         }
     }
 }

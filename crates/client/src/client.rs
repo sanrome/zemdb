@@ -842,6 +842,38 @@ fn client_id(person: &str, device_id: u128) -> Result<ClientId, ClientError> {
         .map_err(|err| ClientError::Config(err.to_string()))
 }
 
+/// Checks `config` as the open of a client does, before it touches anything: `Config` for an
+/// invalid person, backoff or configuration of the worker.
+pub(crate) fn check(config: &ClientConfig) -> Result<(), ClientError> {
+    // Every device id makes a valid client id if one does.
+    client_id(&config.person, 0)?;
+    let interval = config.heartbeat_interval;
+    let invalid = [
+        (
+            config.backoff_base.is_zero() || config.backoff_max < config.backoff_base,
+            "The backoff must start above zero, and its longest delay must not be shorter",
+        ),
+        // The server waits as long for a client it designates to start uploading.
+        (
+            interval.is_zero() || interval >= UPLOAD_PAUSE,
+            "The heartbeat interval must be above zero and below 60 s",
+        ),
+        (
+            config.retry_base.is_zero() || config.retry_max < config.retry_base,
+            "The retries of the worker must start above zero, and their longest delay must not \
+             be shorter",
+        ),
+        (
+            config.events_retry.is_zero(),
+            "The retry of the event stream must be above zero",
+        ),
+    ];
+    match invalid.into_iter().find(|(invalid, _)| *invalid) {
+        Some((_, invalid)) => Err(ClientError::Config(invalid.to_string())),
+        None => Ok(()),
+    }
+}
+
 impl Client {
     /// Opens the client of `config.person` over `storage`, `metadata` and `transport`, with
     /// `tokens` for the new tokens of its rooms. It holds `metadata` until
@@ -861,32 +893,7 @@ impl Client {
         transport: impl TransportClient + 'static,
         tokens: impl TokenProvider + 'static,
     ) -> Result<Self, ClientError> {
-        // Every device id makes a valid client id if one does.
-        client_id(&config.person, 0)?;
-        let interval = config.heartbeat_interval;
-        let invalid = [
-            (
-                config.backoff_base.is_zero() || config.backoff_max < config.backoff_base,
-                "The backoff must start above zero, and its longest delay must not be shorter",
-            ),
-            // The server waits as long for a client it designates to start uploading.
-            (
-                interval.is_zero() || interval >= UPLOAD_PAUSE,
-                "The heartbeat interval must be above zero and below 60 s",
-            ),
-            (
-                config.retry_base.is_zero() || config.retry_max < config.retry_base,
-                "The retries of the worker must start above zero, and their longest delay must \
-                 not be shorter",
-            ),
-            (
-                config.events_retry.is_zero(),
-                "The retry of the event stream must be above zero",
-            ),
-        ];
-        if let Some((_, invalid)) = invalid.into_iter().find(|(invalid, _)| *invalid) {
-            return Err(ClientError::Config(invalid.to_string()));
-        }
+        check(&config)?;
         let device_id = metadata
             .open()
             .await
