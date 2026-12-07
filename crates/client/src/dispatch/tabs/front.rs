@@ -28,8 +28,10 @@ impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 /// and then it sends them on with the ids of the leader, or does nothing more for a subscription
 /// or a request that ended; `Unwatch` of a subscription that ended, also at once; `Key` and
 /// `RemoveKey`, with the keys of the engine of its Worker ([`Keys`]), whose result is the reply,
-/// and then, once the engine took them, it sends them on, with the key next to a `Key`, for a
-/// leader that is another tab; and `Left`, with `Config`: a tab leaves with its `Shutdown`.
+/// and then, once the engine took them, it always sends them on, with the key next to a `Key` and
+/// an id whose reply goes nowhere: in a follower, to the engine of its leader, and in the leader,
+/// to its dispatcher, which refuses them unseen; and `Left`, with `Config`: a tab leaves with its
+/// `Shutdown`.
 ///
 /// It keeps the registry of the tab, what the leader confirmed to it: the rooms it opened (with a
 /// `room` that answered well), each once, until their `close`, their `discard` (whatever they

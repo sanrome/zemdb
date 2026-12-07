@@ -10,7 +10,7 @@ use super::super::super::{Answer, Command, DispatchConfig, Message, Platform, Re
 use super::super::super::{MAX_COMMAND_BYTES, TABS_PROTOCOL_VERSION};
 use super::super::search::random;
 use super::super::{decode_tab_message, encode_tab_message, Body, Channel, Channels, Discovery};
-use super::super::{Found, Front, Keys, Locks, Search, TabMessage};
+use super::super::{tab_message_reads, Found, Front, Keys, Locks, NotRead, Search, TabMessage};
 use super::{tab_name, Event, Inbox, Serving, PAGE};
 use crate::client::check;
 use crate::{rt, ClientConcurrencyBounds, ClientError};
@@ -27,27 +27,30 @@ const MOST_WAITING_BYTES: usize = 2 * MAX_COMMAND_BYTES;
 /// Until the `Open` of its page, its commands go to its dispatcher, as in a page alone. The `Open`
 /// enters the directory: it checks the configuration of the client, and with `names`, which the
 /// platform gives, gives the server as the transport normalizes it, in place of the one of the
-/// page, and the name of the channel of the directory (`Config` for a configuration that does
-/// not serve, and the tab does not enter); it takes a new id of 128 bits at random and the lock
-/// of the tab, and opens its channel and that of the directory; and the open of its dispatcher
-/// asks for the directory, in the queue of its lock with `share`. With `share`, the tab searches
-/// for the leader meanwhile ([`Search`]), and the `Open` ends once one of the version of the
-/// protocol, the person and the server of the tab answers its `ClientId`, with the id of the
-/// leader. Once the directory is of the tab, the tab stops following, opens the client, serves
-/// its page and the other tabs ([`Hub`](super::Hub)), and the `Open` ends with its own
-/// `ClientId`. With a leader of another version, person or server, or with neither a leader nor
-/// the directory 10 s after the lock of the tab came, the tab stops waiting in the queue, and the
-/// `Open` ends as the open does: with `InUse`, which says why, unless the directory came
-/// meanwhile. A leader that goes away before it answers leaves the tab searching. An `Open` that
-/// fails leaves the directory: the tab lets go of its lock and its channels, and the page may open
-/// again. Another `Open` is `Config`.
+/// page, and the name of the channel of the directory (`Config` for a configuration that does not
+/// serve, or for a person or a server that a message of discovery does not hold, and the tab does
+/// not enter); it takes a new id of 128 bits at random and the lock of the tab, and opens its
+/// channel and that of the directory; and the open of its dispatcher asks for the directory, in the
+/// queue of its lock with `share`. With `share`, the tab searches for the leader meanwhile
+/// ([`Search`]), and the `Open` ends once one of the version of the protocol, the person and the
+/// server of the tab answers its `ClientId`, with the id of the leader. Once the directory is of
+/// the tab, the tab stops following, opens the client, serves its page and the other tabs
+/// ([`Hub`](super::Hub)), and the `Open` ends with its own `ClientId`. With a leader of another
+/// version, person or server, or once 10 s passed since the lock of the tab came without a leader
+/// nor the directory (they do not run while the tab follows a leader, and go on once it went away),
+/// the tab stops waiting in the queue, and the `Open` ends as the open does: with `InUse`, which
+/// says why, unless the directory came meanwhile. A leader that goes away before it answers leaves
+/// the tab searching. An `Open` that fails leaves the directory: the tab lets go of its lock and
+/// its channels, and the page may open again. Another `Open` is `Config`; a `Shutdown` while the
+/// `Open` is in flight answers it as its open does.
 ///
 /// While the `Open` is in flight, the commands of the page wait, and then go to the leader, or to
-/// the dispatcher once the tab opened the client; with the error of an `Open` that fails; and with
-/// `InUse` past the most that wait (1024 commands, or 64 MiB of their messages). A follower sends
-/// the commands of its page to its leader through the channel of the leader, and what the leader
-/// sends it goes to its front, which gives the page its ids. It asks for the lock of the leader
-/// in shared mode: once that comes, the leader went away.
+/// the dispatcher once the tab opened the client, where one that does not decode is `Config`, as
+/// from another tab; with the error of an `Open` that fails; and with `InUse` past the most that
+/// wait (1024 commands, or 64 MiB of their messages). A follower sends the commands of its page to
+/// its leader through the channel of the leader, which it also reads to drop what the other
+/// followers send there, and what the leader sends it goes to its front, which gives the page its
+/// ids. It asks for the lock of the leader in shared mode: once that comes, the leader went away.
 ///
 /// A follower shuts down at once with the `Shutdown` of its page, and also once its leader went
 /// away or the directory came: its dispatcher shuts down, which cuts its open in the queue of the
@@ -152,9 +155,10 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
     {
         check(&config.client)?;
         let (server, directory) = names(config)?;
-        config.server = server;
-        self.tab = random();
-        let search = Search::new(self.tab, &config.client.person, &config.server)?;
+        // `Config` for a person or a server that a message of discovery does not hold.
+        let tab = random();
+        let search = Search::new(tab, &config.client.person, &server)?;
+        (config.server, self.tab) = (server, tab);
         let name = tab_name(&self.tab);
         let held = self.worker.exclusive(&name).await?;
         Ok((
@@ -185,7 +189,8 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 return Some(self);
             }
         };
-        let (since, share) = (rt::now(), config.share);
+        // The 10 s run only without a leader: what is left of them while the tab follows one.
+        let (mut deadline, mut rest, share) = (rt::now() + WAIT, WAIT, config.share);
         let said = Discovery {
             nonce: [0; 16],
             version: TABS_PROTOCOL_VERSION,
@@ -204,9 +209,10 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         // The leader that the tab follows, with its channel, and what ends once it went away.
         let mut leader: Option<([u8; 16], W::Channel)> = None;
         let mut gone = None;
-        // Why the tab gave up its `Open`, and how the `Open` failed; the `Shutdown` that the tab
-        // takes (that of the page, or 0); and whether it holds the directory.
-        let (mut why, mut failed, mut leave, mut lead) = (None, None, None, false);
+        // Why the tab gave up its `Open`, and how the `Open` failed; how the open failed while a
+        // leader served the tab; the `Shutdown` that the tab takes (that of the page, or 0); and
+        // whether it holds the directory.
+        let (mut why, mut failed, mut lost, mut leave, mut lead) = (None, None, None, None, false);
         loop {
             let searching = share && leader.is_none() && !granted && why.is_none();
             tokio::select! {
@@ -250,15 +256,16 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                                     (_, err) => Some(err),
                                 };
                             }
-                            // A leader serves the tab: the open is out of the queue of the lock.
-                            (Err(_), _) => {}
+                            // A leader serves the tab: the open is out of the queue of the lock,
+                            // and its error is for the `Open` of a page that shuts down first.
+                            (Err(err), _) => lost = Some(err),
                         }
                     }
                     Some(Event::Published(message)) => self.to_page(message),
                     Some(Event::Ended(..)) => {}
                 },
                 () = or_never(gone.as_mut()) => {
-                    (leader, gone) = (None, None);
+                    (leader, gone, deadline) = (None, None, rt::now() + rest);
                     leave = open.is_none().then_some(0);
                 }
                 told = or_never(granting.as_mut()) => {
@@ -269,7 +276,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         (false, _) => {}
                     }
                 }
-                () = or_never(searching.then(|| rt::sleep_until(since + WAIT))) => {
+                () = or_never(searching.then(|| rt::sleep_until(deadline))) => {
                     why = Some("no tab served it within 10 s".to_string());
                     self.dispatcher.stop_waiting();
                 }
@@ -280,7 +287,8 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                             gone = Some(Box::pin(went(Arc::clone(&self.worker), name)));
                             let asked = command(self.tab, o, Request::ClientId);
                             drop(channel.send(&asked, B::default()));
-                            leader = Some((tab, channel));
+                            let left = deadline.saturating_duration_since(rt::now());
+                            (leader, rest) = (Some((tab, channel)), left);
                         }
                     }
                     Ok(Found::Incompatible { why: incompatible, .. }) => {
@@ -311,6 +319,8 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                     self.to_page(message);
                 }
                 _ = or_never((!searching).then(|| directory.receive())) => {}
+                // What the other followers send the leader comes to its channel here too.
+                _ = or_never(leader.as_ref().map(|(_, channel)| channel.receive())) => {}
             }
             let given_up = why.take_if(|_| !opening).map(ClientError::InUse);
             if let Some(err) = failed.take().or(given_up) {
@@ -321,13 +331,17 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 return Some(self);
             }
             if let Some(id) = leave {
+                if let (Some(o), Some(err)) = (open, lost.take()) {
+                    self.answer(o, Err(err));
+                }
                 self.dispatch(PAGE, id, Request::Shutdown);
                 drop((held, own, directory, search, leader, gone, granting));
-                self.after(inbox, decoded(waiting.take())).await;
+                let waited = self.decoded(waiting.take());
+                self.after(inbox, waited).await;
                 return None;
             }
             if lead {
-                for (id, request) in decoded(waiting.take()) {
+                for (id, request) in self.decoded(waiting.take()) {
                     self.dispatch(PAGE, id, request);
                 }
                 drop((search, leader, gone, granting));
@@ -346,6 +360,31 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
             result,
         }));
     }
+
+    /// The commands of `taken`, which waited, each with its id: one that does not decode (longer
+    /// than the most of a command, or with more columns than a table has) is `Config`, as from
+    /// another tab.
+    fn decoded(&self, taken: VecDeque<(u64, Vec<u8>, B)>) -> Vec<(u64, Request)> {
+        let mut requests = Vec::new();
+        for (id, bytes, _) in taken {
+            let length = bytes.len() as u64;
+            let read = &bytes[..tab_message_reads(&bytes, length) as usize];
+            let why = match decode_tab_message(read, length) {
+                Ok(TabMessage {
+                    body: Body::Command(command),
+                    ..
+                }) => {
+                    requests.push((id, command.request));
+                    continue;
+                }
+                Err(NotRead::Command { undecodable, .. }) => undecodable.why,
+                _ => "not a command".to_string(),
+            };
+            let undecodable = format!("The command does not decode: {why}");
+            self.answer(id, Err(ClientError::Config(undecodable)));
+        }
+        requests
+    }
 }
 
 /// The message of the command `request`, of the id `id`, of the tab `from`.
@@ -359,21 +398,10 @@ fn command(from: [u8; 16], id: u64, request: Request) -> Vec<u8> {
         from,
         body: Body::Command(command),
     };
-    // A command always encodes.
-    encode_tab_message(&message).unwrap_or_default()
-}
-
-/// The commands of `taken`, which waited, each with its id.
-fn decoded<B>(taken: VecDeque<(u64, Vec<u8>, B)>) -> Vec<(u64, Request)> {
-    let read =
-        |(id, bytes, _): (u64, Vec<u8>, B)| match decode_tab_message(&bytes, bytes.len() as u64) {
-            Ok(TabMessage {
-                body: Body::Command(command),
-                ..
-            }) => Some((id, command.request)),
-            _ => None,
-        };
-    taken.into_iter().filter_map(read).collect()
+    // Only a message of discovery fails to encode.
+    let encoded = encode_tab_message(&message);
+    debug_assert!(encoded.is_ok(), "a command always encodes");
+    encoded.unwrap_or_default()
 }
 
 /// Ends once the lock of the tab of `name` comes in shared mode, once it went away, or once the
