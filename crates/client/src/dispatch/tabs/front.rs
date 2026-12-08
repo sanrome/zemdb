@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zemdb_core::RoomId;
 
 use super::super::{Answer, Command, Message, Notice, Outcome, Publish, Reply, Request, RoomCall};
-use super::super::{Table, Watch};
+use super::super::{Table, TableCall, Watch};
 use super::Keys;
 use crate::client::TOKEN_TIMEOUT;
 use crate::rt;
@@ -40,6 +40,9 @@ impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 /// it reads, until their `Unwatch` answers or they end. A `Shutdown` that answers closes all of
 /// its rooms.
 ///
+/// It knows what it sent on to the leader and got no reply: once the leader went away, or once the
+/// tab shut down, it ends it (`Front::end`).
+///
 /// It holds no lock while it publishes or sends a command on: either may call it back. In the
 /// leader, the dispatcher publishes what is for the tab of its page with [`Front::publish`].
 pub struct Front<B> {
@@ -71,8 +74,9 @@ struct State {
 
 /// A command sent on.
 enum Sent {
-    /// One of the page: its tab, its id, and what its reply changes in the registry.
-    Page(u64, u64, Change),
+    /// One of the page: its tab, its id, what its reply changes in the registry, and how it ends
+    /// without its reply.
+    Page(u64, u64, Change, Unanswered),
     /// A confirmation, the answer to a request of a token, or a key, whose reply goes nowhere.
     Quiet,
 }
@@ -88,7 +92,21 @@ enum Change {
     Shutdown,
 }
 
-/// A subscription of the page: its id in the leader, and what it reads.
+/// How a command of the page sent on ends without its reply, once the leader went away or the tab
+/// shut down.
+enum Unanswered {
+    /// A write or a discard, which may have run: `OutcomeUnknown`.
+    Unknown,
+    /// An `Unwatch`: `Done`, as its subscription ends with the leader.
+    Done,
+    /// Another command, of the room it names, if any: `RoomClosed` once the tab shut down, as
+    /// after a shutdown, and `InUse` once the leader went away.
+    Of(Option<RoomId>),
+}
+
+/// A subscription of the page: its id in the leader, what it reads, and whether the page has a
+/// value of it to confirm; and, once it ends, the last value that it gives the page before its
+/// end, if any.
 struct Subscription {
     leader: u64,
     #[cfg_attr(
@@ -96,6 +114,8 @@ struct Subscription {
         expect(dead_code, reason = "a new leader restores the subscription with it")
     )]
     watch: (Table, Watch),
+    pending: bool,
+    ending: Option<Option<ClientError>>,
 }
 
 impl<B: Clone> Front<B> {
@@ -122,6 +142,7 @@ impl<B: Clone> Front<B> {
         let mut state = self.state();
         state.page = tab;
         let at = (tab, id);
+        let unanswered = unanswered(&request);
         let (change, request) = match request {
             Request::Key(room_id) => {
                 drop(state);
@@ -142,9 +163,22 @@ impl<B: Clone> Front<B> {
                 return self.reply(tab, id, Err(ClientError::Config(shutdown)));
             }
             Request::Confirm(subscription) => {
-                let leader = state.subscriptions.get(&subscription);
-                let confirm = leader.map(|leader| Request::Confirm(leader.leader));
-                return self.at_once(state, at, Ok(Answer::Done), confirm, beside);
+                let Some(of) = state.subscriptions.get_mut(&subscription) else {
+                    return self.at_once(state, at, Ok(Answer::Done), None, beside);
+                };
+                of.pending = false;
+                if of.ending.is_none() {
+                    let confirm = Some(Request::Confirm(of.leader));
+                    return self.at_once(state, at, Ok(Answer::Done), confirm, beside);
+                }
+                // One that ends gives its next notice, and goes no further.
+                let next = state.step(subscription);
+                drop(state);
+                self.reply(tab, id, Ok(Answer::Done));
+                if let Some(next) = next {
+                    (self.publish)(next);
+                }
+                return;
             }
             Request::Token(request, token) => {
                 let (leader, now) = (state.tokens.remove(&request), rt::now());
@@ -153,8 +187,14 @@ impl<B: Clone> Front<B> {
                 return self.at_once(state, at, Ok(Answer::Done), answer, beside);
             }
             Request::Unwatch(subscription) => match state.subscriptions.get(&subscription) {
-                Some(of) => (Change::Unwatch(subscription), Request::Unwatch(of.leader)),
-                None => return self.at_once(state, at, Ok(Answer::Done), None, beside),
+                Some(of) if of.ending.is_none() => {
+                    (Change::Unwatch(subscription), Request::Unwatch(of.leader))
+                }
+                // One that ends gives nothing more.
+                _ => {
+                    state.subscriptions.remove(&subscription);
+                    return self.at_once(state, at, Ok(Answer::Done), None, beside);
+                }
             },
             Request::Room(room_id, call) => {
                 let change = match call {
@@ -173,7 +213,9 @@ impl<B: Clone> Front<B> {
             request => (Change::Nothing, request),
         };
         let own = state.next_id();
-        state.sent.insert(own, Sent::Page(tab, id, change));
+        state
+            .sent
+            .insert(own, Sent::Page(tab, id, change, unanswered));
         drop(state);
         (self.upstream)(own, request, beside);
     }
@@ -184,7 +226,7 @@ impl<B: Clone> Front<B> {
         let mut state = self.state();
         let message = match message {
             Message::Reply(Reply { id, result, .. }) => {
-                let Some(Sent::Page(tab, id, change)) = state.sent.remove(&id) else {
+                let Some(Sent::Page(tab, id, change, _)) = state.sent.remove(&id) else {
                     return;
                 };
                 let result = state.change(change, result);
@@ -198,6 +240,9 @@ impl<B: Clone> Front<B> {
                 let Some(&subscription) = state.of_leader.get(&subscription) else {
                     return;
                 };
+                if let Some(of) = state.subscriptions.get_mut(&subscription) {
+                    of.pending = true;
+                }
                 let tab = state.page;
                 Message::Notice(Notice::Value {
                     tab,
@@ -239,6 +284,61 @@ impl<B: Clone> Front<B> {
         (self.publish)(message);
     }
 
+    /// Ends what it sent on and got no reply, but the commands that `kept` keeps and a `Shutdown`,
+    /// which the dispatcher of the tab answers, once the leader went away or, with `shutdown`,
+    /// once the tab shut down: each command as [`Unanswered`] says, with what it changes in the
+    /// registry; and each subscription, with its end, once the page confirmed the value it has,
+    /// and, unless the tab shut down, with `InUse` as its last value before. The rooms and the
+    /// requests of a token leave the registry, and what the leader sends afterwards goes nowhere.
+    pub(super) fn end(&self, shutdown: bool, kept: impl Fn(u64) -> bool) {
+        let mut state = self.state();
+        let shutting = |sent: &Sent| matches!(sent, Sent::Page(_, _, Change::Shutdown, _));
+        let mut ended = state
+            .sent
+            .iter()
+            .filter(|(own, sent)| !kept(**own) && !shutting(sent))
+            .map(|(own, _)| *own)
+            .collect::<Vec<_>>();
+        ended.sort_unstable();
+        let mut messages = Vec::new();
+        for own in ended {
+            let Some(Sent::Page(tab, id, change, unanswered)) = state.sent.remove(&own) else {
+                continue;
+            };
+            let result = match (unanswered, shutdown) {
+                (Unanswered::Unknown, _) => Err(ClientError::OutcomeUnknown),
+                (Unanswered::Done, _) => Ok(Answer::Done),
+                (Unanswered::Of(Some(room_id)), true) => Err(ClientError::RoomClosed(room_id)),
+                (Unanswered::Of(_), _) => Err(gone()),
+            };
+            let result = state.change(change, result);
+            messages.push(Message::Reply(Reply { tab, id, result }));
+        }
+        state.rooms.clear();
+        state.of_leader.clear();
+        state.tokens.clear();
+        let (last, mut ending) = ((!shutdown).then(gone), Vec::new());
+        for (own, of) in &mut state.subscriptions {
+            if of.ending.is_none() {
+                of.ending = Some(last.clone());
+                if !of.pending {
+                    ending.push(*own);
+                }
+            }
+        }
+        messages.extend(ending.into_iter().filter_map(|own| state.step(own)));
+        drop(state);
+        for message in messages {
+            (self.publish)(message);
+        }
+    }
+
+    /// Whether it still has the command `own` that it sent on: once it ended it, the tab drops
+    /// it, if it did not take it yet.
+    pub(super) fn holds(&self, own: u64) -> bool {
+        self.state().sent.contains_key(&own)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -269,6 +369,26 @@ impl<B: Clone> Front<B> {
     }
 }
 
+/// How the command `request` of the page ends without its reply.
+fn unanswered(request: &Request) -> Unanswered {
+    match request {
+        Request::Room(_, RoomCall::Discard) => Unanswered::Unknown,
+        Request::Table(_, TableCall::Insert(_) | TableCall::Update(..)) => Unanswered::Unknown,
+        Request::Table(_, TableCall::Delete(_)) => Unanswered::Unknown,
+        Request::Unwatch(_) => Unanswered::Done,
+        Request::Room(room_id, _) => Unanswered::Of(Some(room_id.clone())),
+        Request::Table(table, _) | Request::Watch(table, _) => {
+            Unanswered::Of(Some(table.room_id.clone()))
+        }
+        _ => Unanswered::Of(None),
+    }
+}
+
+/// The error of a command, or the last value of a subscription, of a leader that went away.
+fn gone() -> ClientError {
+    ClientError::InUse("the tab that served it went away".to_string())
+}
+
 /// Whether the client still waits, at `now`, for the answer to a request of a token that came at
 /// `since`.
 fn waits(since: rt::Instant, now: rt::Instant) -> bool {
@@ -291,8 +411,13 @@ impl State {
             (Change::Watch(table, watch), Ok(Answer::Subscription(leader))) => {
                 let (own, leader, watch) = (self.next_id(), *leader, (table, watch));
                 self.of_leader.insert(leader, own);
-                self.subscriptions
-                    .insert(own, Subscription { leader, watch });
+                let subscription = Subscription {
+                    leader,
+                    watch,
+                    pending: false,
+                    ending: None,
+                };
+                self.subscriptions.insert(own, subscription);
                 return Ok(Answer::Subscription(own));
             }
             (Change::Unwatch(own), _) => {
@@ -304,6 +429,30 @@ impl State {
             _ => {}
         }
         result
+    }
+
+    /// The next notice of the subscription `own`, which ends: its last value, which the page
+    /// confirms, or its end, once it leaves the registry.
+    fn step(&mut self, own: u64) -> Option<Message> {
+        let (tab, of) = (self.page, self.subscriptions.get_mut(&own)?);
+        let notice = match of.ending.take()? {
+            Some(last) => {
+                of.ending = Some(None);
+                Notice::Value {
+                    tab,
+                    subscription: own,
+                    value: Err(last),
+                }
+            }
+            None => {
+                self.subscriptions.remove(&own);
+                Notice::Ended {
+                    tab,
+                    subscription: own,
+                }
+            }
+        };
+        Some(Message::Notice(notice))
     }
 }
 

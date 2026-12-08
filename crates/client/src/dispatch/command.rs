@@ -204,8 +204,10 @@ pub enum Notice {
     },
     /// A subscription of the tab ended with its stream, once its value in flight, if any, was
     /// confirmed: its room closed or was discarded, the client shut down, or an error took the
-    /// room out of the client. No notice of a subscription comes once the reply to its
-    /// [`Request::Unwatch`] came, nor once the reply to the [`Request::Left`] of its tab did.
+    /// room out of the client; for the page of a tab that follows a leader, also once the tab shut
+    /// down, or once the leader went away, after a last value `InUse`. No notice of a subscription
+    /// comes once the reply to its [`Request::Unwatch`] came, nor once the reply to the
+    /// [`Request::Left`] of its tab did.
     Ended { tab: u64, subscription: u64 },
     /// The client asks the tab for a token of `client_id` for `room_id`, which the tab answers
     /// with [`Request::Token`] and the id of the request, without waiting for a command of the
