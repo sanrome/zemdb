@@ -100,8 +100,12 @@ pub enum ClientError {
     /// did not touch (another tab of the browser, or natively another client of this process or of
     /// another); or, in the browser, `client.lock` stayed taken for a few seconds after the open
     /// took the lock of the directory, as by a handle that something else holds without that
-    /// lock. Its message says which.
-    #[error("The directory of the client is in use: {0}")]
+    /// lock. With the tabs of a directory (`share`), also an `Open` that no tab served within
+    /// 10 s, or whose leader is of another version of the protocol between the tabs, of another
+    /// person or over another server, and the commands of its page that waited for it; and a
+    /// command of the page past the most that wait for a tab that serves them (1024 commands, or
+    /// 64 MiB). None of them ran. Its message says which.
+    #[error("The directory of the client is in use, or no tab serves it: {0}")]
     InUse(String),
 }
 

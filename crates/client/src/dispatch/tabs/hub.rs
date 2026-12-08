@@ -1,6 +1,8 @@
 //! The hub of the leader: the tab that holds the directory, whose dispatcher serves its page and
 //! the other tabs, which it registers as it answers their questions.
 
+mod follow;
+
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::future::Future;
@@ -12,6 +14,8 @@ use super::super::{Undecodable, TABS_PROTOCOL_VERSION};
 use super::{decode_tab_message, encode_tab_message, Body, Channel, Channels, Discovery, Front};
 use super::{Keys, Locks, NotRead, Received, TabMessage};
 use crate::{rt, ClientConcurrencyBounds, ClientError};
+
+pub use follow::Tab;
 
 /// The id in the dispatcher of the tab of the page of the leader: the other tabs get the next
 /// ones, as the hub registers them.
@@ -62,9 +66,9 @@ pub struct Hub<B> {
 }
 
 /// What the task of a hub takes, but the messages of the channels.
-enum Event {
-    /// A command of the page, with the id that its front gave it.
-    Page(u64, Request),
+enum Event<B> {
+    /// A command of the page, with the id that its front gave it, and what came next to it.
+    Page(u64, Request, B),
     /// What the dispatcher publishes.
     Published(Message),
     /// The commands of a tab that said goodbye ended: the tab, its id in the dispatcher, and the
@@ -88,7 +92,7 @@ struct Serving<B, W: Channels<B>> {
     dispatcher: Dispatcher,
     front: Weak<Front<B>>,
     keys: Arc<dyn Keys<B>>,
-    events: mpsc::WeakUnboundedSender<Event>,
+    events: mpsc::WeakUnboundedSender<Event<B>>,
     /// The first `Open` of the page in flight, with what the hub says once it opens the client;
     /// and what it says once it did.
     opening: Option<(u64, Discovery)>,
@@ -98,7 +102,10 @@ struct Serving<B, W: Channels<B>> {
     last: u64,
 }
 
-impl<B: Default + ClientConcurrencyBounds + 'static> Hub<B> {
+/// What the task of a tab takes from its front and its dispatcher.
+type Inbox<B> = mpsc::UnboundedReceiver<Event<B>>;
+
+impl<B: Clone + Default + ClientConcurrencyBounds + 'static> Hub<B> {
     /// The leader of the tab that `entered` its directory: its dispatcher opens the client with
     /// `platform`, and its front publishes to its page with `publish`, and gives its keys, and
     /// those of the other tabs, to `keys`. Its task runs on the runtime it is called in, until it
@@ -109,30 +116,12 @@ impl<B: Default + ClientConcurrencyBounds + 'static> Hub<B> {
         platform: impl Platform + 'static,
         publish: impl Fn(Message) + ClientConcurrencyBounds + 'static,
     ) -> Self {
-        let (events, inbox) = mpsc::unbounded_channel();
-        let (published, weak) = (events.downgrade(), events.downgrade());
-        let dispatcher = Dispatcher::new(platform, move |message| {
-            if let Some(events) = published.upgrade() {
-                // Once the task ended, nothing takes it.
-                drop(events.send(Event::Published(message)));
-            }
-        });
-        let upstream = move |id, request| drop(events.send(Event::Page(id, request)));
-        let front = Arc::new(Front::new(Arc::clone(&keys), publish, upstream));
-        let serving = Serving {
-            tab: entered.tab,
-            worker: Arc::new(entered.worker),
-            dispatcher,
-            front: Arc::downgrade(&front),
-            keys,
-            events: weak,
-            opening: None,
-            open: None,
-            registered: HashMap::new(),
-            last: PAGE,
-        };
+        let built = Serving::build(entered.tab, entered.worker, keys, platform, publish);
+        let (front, serving, mut inbox) = built;
         let channels = (entered.own, entered.directory);
-        drop(rt::spawn(serving.serve(inbox, channels, entered.held)));
+        drop(rt::spawn(async move {
+            serving.serve(&mut inbox, channels, entered.held).await;
+        }));
         Self { front }
     }
 
@@ -142,12 +131,48 @@ impl<B: Default + ClientConcurrencyBounds + 'static> Hub<B> {
     }
 }
 
-impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 'static>
+impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 'static>
     Serving<B, W>
 {
+    /// The task of the tab `tab`, of `worker`, with its front and its dispatcher, which opens the
+    /// client with `platform`, and what it takes from them.
+    fn build(
+        tab: [u8; 16],
+        worker: W,
+        keys: Arc<dyn Keys<B>>,
+        platform: impl Platform + 'static,
+        publish: impl Fn(Message) + ClientConcurrencyBounds + 'static,
+    ) -> (Arc<Front<B>>, Self, Inbox<B>) {
+        let (events, inbox) = mpsc::unbounded_channel();
+        let (published, weak) = (events.downgrade(), events.downgrade());
+        let dispatcher = Dispatcher::new(platform, move |message| {
+            if let Some(events) = published.upgrade() {
+                // Once the task ended, nothing takes it.
+                drop(events.send(Event::Published(message)));
+            }
+        });
+        let upstream = move |id, request, beside| {
+            drop(events.send(Event::Page(id, request, beside)));
+        };
+        let front = Arc::new(Front::new(Arc::clone(&keys), publish, upstream));
+        let serving = Serving {
+            tab,
+            worker: Arc::new(worker),
+            dispatcher,
+            front: Arc::downgrade(&front),
+            keys,
+            events: weak,
+            opening: None,
+            open: None,
+            registered: HashMap::new(),
+            last: PAGE,
+        };
+        (front, serving, inbox)
+    }
+
     async fn serve(
         mut self,
-        mut inbox: mpsc::UnboundedReceiver<Event>,
+        inbox: &mut Inbox<B>,
         (own, directory): (W::Channel, W::Channel),
         held: W::Held,
     ) {
@@ -156,7 +181,7 @@ impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 's
             tokio::select! {
                 biased;
                 event = inbox.recv() => match event {
-                    Some(Event::Page(id, Request::Shutdown)) => break Some(id),
+                    Some(Event::Page(id, Request::Shutdown, _)) => break Some(id),
                     Some(event) => self.take(event, &directory),
                     // The page and its front are gone.
                     None => break None,
@@ -175,9 +200,19 @@ impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 's
         drop((held, asked, registered, own, directory));
         let Some(shutdown) = shutdown else { return };
         self.dispatch(PAGE, shutdown, Request::Shutdown);
+        self.after(inbox, Vec::new()).await;
+    }
+
+    /// Once the `Shutdown` of the page went to the dispatcher, dispatches `waiting`, the commands
+    /// of the page that waited, and then those that come, and gives the page what the dispatcher
+    /// publishes for it, until the page and its front are gone.
+    async fn after(&self, inbox: &mut Inbox<B>, waiting: Vec<(u64, Request)>) {
+        for (id, request) in waiting {
+            self.dispatch(PAGE, id, request);
+        }
         while let Some(event) = inbox.recv().await {
             match event {
-                Event::Page(id, request) => self.dispatch(PAGE, id, request),
+                Event::Page(id, request, _) => self.dispatch(PAGE, id, request),
                 Event::Published(message) if tab_of(&message) == PAGE => self.to_page(message),
                 _ => {}
             }
@@ -196,9 +231,9 @@ impl<B: Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Locks + 's
 
     /// Takes a command of the page, what the dispatcher publishes, or the end of the commands of
     /// a tab that said goodbye.
-    fn take(&mut self, event: Event, directory: &W::Channel) {
+    fn take(&mut self, event: Event<B>, directory: &W::Channel) {
         match event {
-            Event::Page(id, request) => {
+            Event::Page(id, request, _) => {
                 let first = self.opening.is_none() && self.open.is_none();
                 if let (Request::Open(config), true) = (&request, first) {
                     let (person, server) = (config.client.person.clone(), config.server.clone());

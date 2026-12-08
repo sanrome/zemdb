@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use zemdb_core::RoomId;
 
 pub use front::Front;
-pub use hub::{tab_name, Entered, Hub};
+pub use hub::{tab_name, Entered, Hub, Tab};
 pub use message::{
     decode_tab_message, encode_tab_message, tab_message_reads, Body, Discovery, NotRead,
     TabMessage, TAB_HEADER_BYTES,

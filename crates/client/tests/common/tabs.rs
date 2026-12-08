@@ -49,6 +49,7 @@ impl<B: Clone + Send + 'static> TestBrowser<B> {
             last: 0,
             ended: HashSet::new(),
             channels: HashMap::new(),
+            asked: HashMap::new(),
             locks: HashMap::new(),
             wires: BTreeMap::new(),
             grants: BTreeMap::new(),
@@ -96,6 +97,21 @@ impl<B> TestBrowser<B> {
         open.map(|open| open.queue.len()).sum()
     }
 
+    /// The names of the channels open with messages that came and wait there, not taken, with how
+    /// many of them, in the order of the names.
+    pub fn unread(&self) -> Vec<(String, usize)> {
+        let origin = lock(&self.origin);
+        let mut unread = BTreeMap::new();
+        for open in origin
+            .channels
+            .values()
+            .filter(|open| !open.queue.is_empty())
+        {
+            *unread.entry(open.name.clone()).or_default() += open.queue.len();
+        }
+        unread.into_iter().collect()
+    }
+
     /// Once all that was sent came, and all that was granted was told: with nothing left to come,
     /// a test may assert that nothing more comes. It is not quiescence: the tasks that the last of
     /// it woke may not have run yet, and what they send next is not sent yet, so a test that
@@ -130,6 +146,8 @@ struct Origin<B> {
     ended: HashSet<u64>,
     /// The channels open, by their ids.
     channels: HashMap<u64, Open<B>>,
+    /// How many channels each agent opened, and how many locks it asked for, by its id.
+    asked: HashMap<u64, (usize, usize)>,
     /// The locks, by their names.
     locks: HashMap<String, Lock>,
     /// What was sent and did not come yet, by the ids of its sender and its receiver, each in the
@@ -305,13 +323,42 @@ impl<B> Origin<B> {
     }
 }
 
-/// An agent of an origin: the Worker of a tab, with its channels and its locks.
+/// An agent of an origin: the Worker of a tab, with its channels and its locks. Its clones are the
+/// same agent.
 pub struct TestTab<B> {
     origin: Arc<Mutex<Origin<B>>>,
     agent: u64,
 }
 
+impl<B> Clone for TestTab<B> {
+    fn clone(&self) -> Self {
+        Self {
+            origin: Arc::clone(&self.origin),
+            agent: self.agent,
+        }
+    }
+}
+
 impl<B> TestTab<B> {
+    /// How many channels the agent has open, and how many locks it holds or waits for.
+    pub fn kept(&self) -> (usize, usize) {
+        let origin = lock(&self.origin);
+        let open = origin.channels.values();
+        let channels = open.filter(|open| open.agent == self.agent).count();
+        let locks = origin.locks.values().map(|lock| {
+            let held = lock.held.is_some_and(|(_, agent)| agent == self.agent);
+            let waits = lock.queue.iter().filter(|ask| ask.agent == self.agent);
+            usize::from(held) + waits.count()
+        });
+        (channels, locks.sum())
+    }
+
+    /// How many channels the agent opened, and how many locks it asked for, since it began.
+    pub fn asked(&self) -> (usize, usize) {
+        let origin = lock(&self.origin);
+        origin.asked.get(&self.agent).copied().unwrap_or_default()
+    }
+
     /// Ends the agent, as a Worker that terminates: its channels close, its locks are released,
     /// and its requests leave their queues, without coming. What it sent still comes.
     pub fn end(&self) {
@@ -349,6 +396,7 @@ impl<B> TestTab<B> {
         }
         let (grant, granted) = oneshot::channel();
         let (id, agent) = (origin.next_id(), self.agent);
+        origin.asked.entry(agent).or_default().1 += 1;
         let ask = Ask {
             id,
             agent,
@@ -380,6 +428,7 @@ impl<B: Clone + Send + 'static> Channels<B> for TestTab<B> {
             return Err(ClientError::Config("The Worker ended".to_string()));
         }
         let (id, arrived) = (origin.next_id(), Arc::new(Notify::new()));
+        origin.asked.entry(self.agent).or_default().0 += 1;
         let open = Open {
             name: name.to_string(),
             agent: self.agent,

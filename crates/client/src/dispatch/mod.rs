@@ -35,7 +35,7 @@ pub use command::{
 };
 pub use tabs::{
     decode_tab_message, encode_tab_message, tab_message_reads, tab_name, Body, Channel, Channels,
-    Discovery, Entered, Found, Front, Hub, Keys, Locks, NotRead, Received, Search, TabMessage,
+    Discovery, Entered, Found, Front, Hub, Keys, Locks, NotRead, Received, Search, Tab, TabMessage,
     TAB_HEADER_BYTES,
 };
 pub use token::PageTokens;
