@@ -481,6 +481,8 @@ const LEADER: u64 = 1;
 #[derive(Default)]
 struct TestKeys {
     keys: Mutex<HashMap<RoomId, u32>>,
+    /// How long it takes each key, busy on the thread that gives it, as an engine that derives it.
+    taking: Duration,
 }
 
 impl TestKeys {
@@ -493,6 +495,10 @@ impl Keys<u32> for TestKeys {
     fn set_key(&self, room_id: RoomId, key: u32) -> Result<(), ClientError> {
         if key == 0 {
             return Err(ClientError::Config("Not a key".to_string()));
+        }
+        let taken = std::time::Instant::now() + self.taking;
+        while std::time::Instant::now() < taken {
+            std::hint::spin_loop();
         }
         self.keys.lock().unwrap().insert(room_id, key);
         Ok(())
@@ -736,26 +742,12 @@ async fn the_page_of_a_front_sees_its_own_ids_and_gets_its_confirms_and_tokens_a
 }
 
 #[tokio::test]
-async fn a_front_answers_its_keys_with_the_engine_of_its_worker_and_sends_on_those_it_took() {
+async fn a_front_sends_its_keys_on_with_what_came_next_to_them_and_answers_them_only_once_given() {
     let (mut page, front, keys, sent) = page_of_a_front();
     let room_id = RoomId::new("room-a").unwrap();
-    // A key, which the engine takes, and goes on with it; and one that is not a key, which keeps
-    // the one it had, and does not go on.
-    let setting = page.send_with(Request::Key(room_id.clone()), 7);
-    assert_eq!(page.replied(setting), Some(Ok(Answer::Done)));
-    assert_eq!(keys.of(&room_id), Some(7));
-    let refused = page.send_with(Request::Key(room_id.clone()), 0);
-    let refused = page.replied(refused);
-    assert!(
-        matches!(refused, Some(Err(ClientError::Config(_)))),
-        "{refused:?}"
-    );
-    assert_eq!(keys.of(&room_id), Some(7));
-    for _ in 0..2 {
-        let removing = page.send(Request::RemoveKey(room_id.clone()));
-        assert_eq!(page.replied(removing), Some(Ok(Answer::Done)));
-        assert_eq!(keys.of(&room_id), None);
-    }
+    // Each goes on, with the key next to a `Key`; the tab gives it back once it sent it.
+    page.send_with(Request::Key(room_id.clone()), 7);
+    page.send(Request::RemoveKey(room_id.clone()));
     // A `Left` of the page: a tab leaves with its shutdown, and it does not go on.
     let leaving = page.send(Request::Left);
     let left = page.replied(leaving);
@@ -764,18 +756,50 @@ async fn a_front_answers_its_keys_with_the_engine_of_its_worker_and_sends_on_tho
         "{left:?}"
     );
     let gone = sent.lock().unwrap().clone();
-    let (key, removed) = (Request::Key(room_id.clone()), Request::RemoveKey(room_id));
+    let (key, removed) = (
+        Request::Key(room_id.clone()),
+        Request::RemoveKey(room_id.clone()),
+    );
     let requests = gone
         .iter()
         .map(|(_, request, beside)| (request.clone(), *beside));
-    let expected = [(key, 7), (removed.clone(), 0), (removed, 0)];
-    assert_eq!(requests.collect::<Vec<_>>(), expected);
-    // Their replies go nowhere.
-    for (own, ..) in gone {
-        front.publish(reply_to(own, Ok(Answer::Done)));
-    }
+    assert_eq!(requests.collect::<Vec<_>>(), [(key, 7), (removed, 0)]);
+    assert_eq!(keys.of(&room_id), None);
+    // The page gets no reply of them until the tab answers one that does not go.
     page.came();
     assert!(page.early.is_empty() && page.notices.is_empty());
+    let full = Err(ClientError::InUse("full".to_string()));
+    front.publish(reply_to(gone[0].0, full.clone()));
+    assert_eq!(page.replied(page.last - 2), Some(full));
+    assert_eq!(keys.of(&room_id), None);
+}
+
+#[test]
+fn the_keys_of_the_page_of_the_leader_go_to_the_engine_of_its_worker_which_answers_them() {
+    with_each_seed(false, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, room_id) = notes().await;
+        let platform = TestPlatform::new(&server.transport(), false);
+        let (mut page, _hub, keys) = lead(&browser, platform).await;
+        // A key, which the engine takes; and one that is not a key, which keeps the one it had.
+        let setting = page.send_with(Request::Key(room_id.clone()), 7);
+        assert_eq!(page.reply(setting).await, Ok(Answer::Done));
+        assert_eq!(keys.of(&room_id), Some(7));
+        let refused = page.send_with(Request::Key(room_id.clone()), 0);
+        let refused = page.reply(refused).await;
+        assert!(
+            matches!(refused, Err(ClientError::Config(_))),
+            "{refused:?}"
+        );
+        assert_eq!(keys.of(&room_id), Some(7));
+        for _ in 0..2 {
+            let removing = page.call(Request::RemoveKey(room_id.clone()));
+            assert_eq!(removing.await, Ok(Answer::Done));
+            assert_eq!(keys.of(&room_id), None);
+        }
+        page.came();
+        assert!(page.early.is_empty() && page.notices.is_empty());
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -790,6 +814,10 @@ struct TestPlatform {
     asks_the_page: bool,
     opened: Arc<Mutex<Option<ZemdbClient>>>,
     crypto: Option<Arc<dyn CryptoEngine>>,
+    /// The room that it opens in its client before it gives it, if any.
+    room: Option<RoomId>,
+    /// Whether the heartbeats of its client get their replies (`TestTransport::hush`).
+    heard: bool,
 }
 
 impl TestPlatform {
@@ -799,6 +827,8 @@ impl TestPlatform {
             asks_the_page,
             opened: Arc::default(),
             crypto: None,
+            room: None,
+            heard: false,
         }
     }
 
@@ -806,6 +836,22 @@ impl TestPlatform {
     fn encrypting(self, crypto: impl CryptoEngine + 'static) -> Self {
         let crypto = Some(Arc::new(crypto) as Arc<dyn CryptoEngine>);
         Self { crypto, ..self }
+    }
+
+    /// The platform, which opens `room_id` in its client before it gives it: what comes to the
+    /// dispatcher once the client opened finds the room open.
+    fn opening(self, room_id: &RoomId) -> Self {
+        let room = Some(room_id.clone());
+        Self { room, ..self }
+    }
+
+    /// The platform, whose client gets the replies to its heartbeats: the worker of a room, whose
+    /// heartbeat in flight answers, takes a change of its mode.
+    fn heard(self) -> Self {
+        Self {
+            heard: true,
+            ..self
+        }
     }
 
     fn opened(&self) -> ZemdbClient {
@@ -831,7 +877,12 @@ impl TestPlatform {
             }
         };
         let client = client?;
-        self.transport.hush(&client.client_id());
+        if !self.heard {
+            self.transport.hush(&client.client_id());
+        }
+        if let Some(room_id) = &self.room {
+            client.room(room_id.clone()).await?;
+        }
         *self.opened.lock().unwrap() = Some(client.clone());
         Ok(client)
     }
@@ -1403,8 +1454,22 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    with_seeds_on(SEEDS, limit, runtime, test)
+}
+
+/// Runs `test` as [`with_each_seed_on`] does, with the seeds of `seeds`.
+fn with_seeds_on<F>(
+    seeds: std::ops::Range<u64>,
+    limit: Duration,
+    runtime: Runtime,
+    test: impl Fn(u64) -> F,
+) -> Vec<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
     let mut gave = Vec::new();
-    for seed in SEEDS {
+    for seed in seeds {
         // A task of its runtime, next to the task of its origin.
         let seeded = test(seed);
         let run = move || async move { tokio::spawn(seeded).await };
@@ -1903,7 +1968,18 @@ async fn lead(
     browser: &TestBrowser<u32>,
     platform: impl Platform + 'static,
 ) -> (TestPage, Hubbed, Arc<TestKeys>) {
-    let (hub, keys) = (Hubbed::default(), Arc::new(TestKeys::default()));
+    let keys = Arc::new(TestKeys::default());
+    let (page, hub) = lead_with(browser, &keys, platform).await;
+    (page, hub, keys)
+}
+
+/// As [`lead`], with `keys` as the keys of its Worker.
+async fn lead_with(
+    browser: &TestBrowser<u32>,
+    keys: &Arc<TestKeys>,
+    platform: impl Platform + 'static,
+) -> (TestPage, Hubbed) {
+    let hub = Hubbed::default();
     let sending = Arc::clone(&hub);
     let (page, publish) = TestPage::new(move |command, beside| {
         if let Some(hub) = sending.lock().unwrap().as_ref() {
@@ -1911,9 +1987,9 @@ async fn lead(
         }
     });
     let entered = enter(browser, LEADING[0]).await;
-    let built = Hub::new(entered, Arc::clone(&keys) as _, platform, publish);
+    let built = Hub::new(entered, Arc::clone(keys) as _, platform, publish);
     *hub.lock().unwrap() = Some(built);
-    (page, hub, keys)
+    (page, hub)
 }
 
 /// The bytes of the command `request`, of the id `id`, of the tab `from`.
@@ -2627,6 +2703,50 @@ fn secrets_schema() -> Schema {
     Schema::builder().table(secrets).build()
 }
 
+fn secrets_of(room_id: &RoomId) -> Table {
+    Table {
+        room_id: room_id.clone(),
+        name: "secrets".to_string(),
+    }
+}
+
+/// A `CryptoEngine` with the keys of the engine of a Worker of the tests: its ciphertext is the
+/// key of the room as it is when it encrypts, and then the plaintext, and it decrypts only with
+/// that key. It keeps the key of each encryption, in their order.
+#[derive(Clone, Default)]
+struct Keyed {
+    keys: Arc<TestKeys>,
+    used: Arc<Mutex<Vec<u32>>>,
+}
+
+#[async_trait]
+impl CryptoEngine for Keyed {
+    async fn encrypt(
+        &self,
+        room_id: &RoomId,
+        _: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let no_key = || CryptoError::Encryption("No key".to_string());
+        let key = self.keys.of(room_id).ok_or_else(no_key)?;
+        self.used.lock().unwrap().push(key);
+        Ok([&key.to_le_bytes()[..], plaintext].concat())
+    }
+
+    async fn decrypt(
+        &self,
+        room_id: &RoomId,
+        _: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let key = self.keys.of(room_id).map(u32::to_le_bytes);
+        match (key, sealed.split_at_checked(4)) {
+            (Some(key), Some((of, plaintext))) if of == key => Ok(plaintext.to_vec()),
+            _ => Err(CryptoError::Decryption("Not of its key".to_string())),
+        }
+    }
+}
+
 #[test]
 fn each_reply_and_notice_goes_through_the_channel_of_its_tab_in_its_order_and_none_through_that_of_the_directory(
 ) {
@@ -3287,6 +3407,17 @@ fn keyed_page_of_a_tab(
     worker: &TestTab<u32>,
     platform: impl Platform + 'static,
 ) -> (TestPage, Tabbed, Arc<TestKeys>) {
+    let keys = Arc::new(TestKeys::default());
+    let (page, tab) = page_of_a_tab_with(worker, &keys, platform);
+    (page, tab, keys)
+}
+
+/// As [`page_of_a_tab`], with `keys` as the keys of the engine of its Worker.
+fn page_of_a_tab_with(
+    worker: &TestTab<u32>,
+    keys: &Arc<TestKeys>,
+    platform: impl Platform + 'static,
+) -> (TestPage, Tabbed) {
     let tab = Tabbed::default();
     let sending = Arc::clone(&tab);
     let (page, publish) = TestPage::new(move |command, beside| {
@@ -3294,11 +3425,10 @@ fn keyed_page_of_a_tab(
             tab.take(command, beside);
         }
     });
-    let keys = Arc::new(TestKeys::default());
-    let engine = Arc::clone(&keys) as Arc<dyn Keys<u32>>;
+    let engine = Arc::clone(keys) as Arc<dyn Keys<u32>>;
     let built = Tab::new(worker.clone(), engine, platform, names, publish);
     *tab.lock().unwrap() = Some(built);
-    (page, tab, keys)
+    (page, tab)
 }
 
 /// A platform whose open waits in the queue of the lock of its directory, which another tab
@@ -3396,8 +3526,9 @@ impl Platform for Queued {
 /// A leader of a test that speaks the messages itself, from the tab that `entered`: it answers
 /// each question through the channel of the tab that asked, with `answered` and the nonce of the
 /// question, and each command through the channel of its tab, `delay` after it came (never,
-/// without one), with the client id `answer`. What it gives keeps the requests of the commands
-/// that came, in their order.
+/// without one), with the client id `answer`; but a `Watch`, with a subscription of the id of its
+/// command, and then its value, `Row(None)`. What it gives keeps the requests of the commands that
+/// came, in their order.
 fn fake_leader(
     entered: In,
     answered: Discovery,
@@ -3415,7 +3546,7 @@ fn fake_leader(
                 received = entered.directory.receive() => received,
                 received = entered.own.receive() => received,
             };
-            let (from, body) = match decode_tab_message(&received.bytes, received.length) {
+            let (from, bodies) = match decode_tab_message(&received.bytes, received.length) {
                 Ok(TabMessage {
                     from,
                     body: Body::Question(asked),
@@ -3425,27 +3556,40 @@ fn fake_leader(
                         nonce,
                         ..answered.clone()
                     };
-                    (from, Body::Answer(said))
+                    (from, vec![Body::Answer(said)])
                 }
                 Ok(TabMessage {
                     from,
                     body: Body::Command(command),
                 }) => {
+                    let watch = matches!(command.request, Request::Watch(..));
                     kept.lock().unwrap().push(command.request);
                     let Some(delay) = delay else { continue };
                     tokio::time::sleep(delay).await;
-                    let reply = Reply {
-                        tab: 0,
-                        id: command.id,
-                        result: Ok(Answer::ClientId(answer.clone())),
+                    let (id, mut bodies) = (command.id, Vec::new());
+                    let result = match watch {
+                        true => Ok(Answer::Subscription(id)),
+                        false => Ok(Answer::ClientId(answer.clone())),
                     };
-                    (from, Body::Message(Message::Reply(reply)))
+                    let reply = Reply { tab: 0, id, result };
+                    bodies.push(Body::Message(Message::Reply(reply)));
+                    if watch {
+                        let value = Notice::Value {
+                            tab: 0,
+                            subscription: id,
+                            value: Ok(Answer::Row(None)),
+                        };
+                        bodies.push(Body::Message(Message::Notice(value)));
+                    }
+                    (from, bodies)
                 }
                 _ => continue,
             };
             let to = channels.entry(from);
             let to = to.or_insert_with(|| entered.worker.open(&tab_name(&from)).unwrap());
-            say(to, entered.tab, body);
+            for body in bodies {
+                say(to, entered.tab, body);
+            }
         }
     });
     got
@@ -3762,6 +3906,10 @@ fn without_a_leader_an_open_is_in_use_at_10_s_with_what_waited_unsent_and_the_ta
         let_go(&browser, &worker).await;
         assert!(queued.was_cut() && !queued.opened_one());
         queued.cut.store(false, Ordering::SeqCst);
+        // Its front answers nothing more itself: a mode goes to its dispatcher, with no client.
+        let a = RoomId::new("room-a").unwrap();
+        let mode = Request::Room(a.clone(), RoomCall::SetFreshness(Freshness::Live));
+        assert_eq!(page.call(mode).await, Err(ClientError::RoomClosed(a)));
 
         // The page opens again, with a leader that answers in 15 s: the 10 s do not run while the
         // tab has a leader, and the leader gets only the `ClientId` of the open.
@@ -4040,7 +4188,7 @@ fn a_follower_takes_through_its_channel_only_what_its_leader_sends() {
 fn a_tab_without_share_neither_follows_a_leader_nor_gives_up_and_leads_once_the_directory_comes() {
     with_each_seed(true, |seed| async move {
         let browser = TestBrowser::new(seeded(seed));
-        let (server, _) = notes().await;
+        let (server, room_id) = notes().await;
         let leader = enter(&browser, LEADING[0]).await;
         let got = fake_leader(leader, said([0; 16]), Some(Duration::ZERO), "ana#9");
         let (dir, queued) = (tempdir().unwrap(), Queued::new(&server.transport(), false));
@@ -4053,6 +4201,11 @@ fn a_tab_without_share_neither_follows_a_leader_nor_gives_up_and_leads_once_the_
         assert!(page.early.is_empty(), "{:?}", page.early);
         assert_eq!(*got.lock().unwrap(), []);
         assert!(!queued.was_cut());
+        // Without a leader, its front answers a mode itself, also while the tab does not search.
+        let mode = RoomCall::SetFreshness(Freshness::Live);
+        let moded = page.send(Request::Room(room_id, mode));
+        quiet(&browser).await;
+        assert_eq!(page.replied(moded), Some(Ok(Answer::Done)));
         queued.lock.add_permits(1);
         let opened = page.reply(opening).await;
         let own = queued.platform.opened().client_id();
@@ -4342,15 +4495,24 @@ fn the_keys_of_a_follower_go_to_the_engine_of_its_leader_with_what_came_next_to_
             RoomId::new("room-a").unwrap(),
             RoomId::new("room-b").unwrap(),
         );
-        // A key that waits while the `Open` flies, and one once the tab follows the leader.
-        let waited = page.send_with(Request::Key(a.clone()), 7);
+        // A key while the `Open` flies without a leader, which goes to the engine of the tab at
+        // once, and to the leader with its registry; and one once the tab follows the leader.
+        let given = page.send_with(Request::Key(a.clone()), 7);
         quiet(&browser).await;
+        assert_eq!(page.replied(given), Some(Ok(Answer::Done)));
         gated.gate.add_permits(1);
         let opened = leading.reply(leader).await;
         assert_eq!(page.reply(opening).await, opened);
-        assert_eq!(page.reply(waited).await, Ok(Answer::Done));
         let keyed = page.send_with(Request::Key(b.clone()), 9);
         assert_eq!(page.reply(keyed).await, Ok(Answer::Done));
+        // One that is not a key: its engine refuses it, and so does that of the leader, which
+        // keeps the key it had.
+        let refused = page.send_with(Request::Key(b.clone()), 0);
+        let refused = page.reply(refused).await;
+        assert!(
+            matches!(refused, Err(ClientError::Config(_))),
+            "{refused:?}"
+        );
         assert_eq!(page.call(Request::ClientId).await, opened);
         assert_eq!((keys.of(&a), keys.of(&b)), (Some(7), Some(9)));
         // And the removal of one.
@@ -4642,14 +4804,23 @@ async fn a_leader_that_goes_away(seed: u64) {
     let mut registering = transport.hold_next_reply(ClientMessageKind::RegisterClient);
     let opening = page.send(Request::Room(b.clone(), RoomCall::Open));
     registering.replied().await;
-    // The leader goes away: the write may have run, the open is `InUse`, and the subscription
-    // ends, with `InUse` as its last value.
+    // The leader goes away: the write may have run, and the open is `InUse`; the subscription
+    // lives on, without a leader.
     drop(leader.lock().unwrap().take());
     let gone = Err(ClientError::InUse(
         "the tab that served it went away".to_string(),
     ));
     assert_eq!(page.reply(writing).await, Err(ClientError::OutcomeUnknown));
     assert_eq!(page.reply(opening).await, gone);
+    page.came();
+    assert!(page.notices.is_empty());
+    // The first of the queue gets the directory: it opens its client and leads, with nothing of
+    // its page restored, and what its page sends meanwhile waits for it; the subscription ends,
+    // with `InUse` as its last value.
+    queued.lock.add_permits(1);
+    let led = page.call(Request::ClientId).await;
+    let own = queued.platform.opened().client_id();
+    assert_eq!(led, Ok(Answer::ClientId(own)));
     assert_eq!(page.notice().await, value(gone));
     let confirm = page.call(Request::Confirm(subscription));
     assert_eq!(confirm.await, Ok(Answer::Done));
@@ -4658,12 +4829,6 @@ async fn a_leader_that_goes_away(seed: u64) {
         subscription,
     };
     assert_eq!(page.notice().await, ended);
-    // The first of the queue gets the directory: it opens its client and leads, with nothing of
-    // its page restored, and what its page sends meanwhile waits for it.
-    queued.lock.add_permits(1);
-    let led = page.call(Request::ClientId).await;
-    let own = queued.platform.opened().client_id();
-    assert_eq!(led, Ok(Answer::ClientId(own)));
     let status = || Request::Room(a.clone(), RoomCall::Status);
     let closed = Err(ClientError::RoomClosed(a.clone()));
     assert_eq!(page.call(status()).await, closed);
@@ -4684,7 +4849,7 @@ async fn a_leader_that_goes_away(seed: u64) {
 }
 
 #[test]
-fn once_its_leader_went_away_a_follower_ends_its_write_unknown_the_rest_in_use_and_its_watch_and_the_next_in_the_queue_leads(
+fn once_its_leader_went_away_a_follower_ends_its_write_unknown_the_rest_in_use_and_its_watch_once_the_next_in_the_queue_leads(
 ) {
     with_each_seed(false, a_leader_that_goes_away);
 }
@@ -4708,8 +4873,8 @@ fn what_the_front_ended_once_its_leader_went_away_before_the_tab_took_it_goes_to
         let opened = leader.call(open_over(dir.path(), SERVER, false)).await;
         // A follower whose page, once `holding`, takes the reply of a command that the front
         // answers itself, and then, before the front sends the command on, has the leader go away
-        // and waits until the front ended what it sent the leader: until the last value of its
-        // subscription comes.
+        // and waits until the front ended what it sent the leader: until its write in flight is
+        // `OutcomeUnknown`.
         let (worker, other) = (browser.tab(), tempdir().unwrap());
         let tab = Tabbed::default();
         let sending = Arc::clone(&tab);
@@ -4724,8 +4889,10 @@ fn what_the_front_ended_once_its_leader_went_away_before_the_tab_took_it_goes_to
         let ending = Mutex::new(ending);
         let hooked = move |message: Message| {
             let (last, done) = match &message {
-                Message::Notice(Notice::Value { value, .. }) => (value.is_err(), false),
-                Message::Reply(reply) => (false, reply.result == Ok(Answer::Done)),
+                Message::Reply(reply) => (
+                    reply.result == Err(ClientError::OutcomeUnknown),
+                    reply.result == Ok(Answer::Done),
+                ),
                 Message::Notice(_) => (false, false),
             };
             publish(message);
@@ -4756,12 +4923,24 @@ fn what_the_front_ended_once_its_leader_went_away_before_the_tab_took_it_goes_to
             value,
         };
         assert_eq!(page.notice().await, value(Ok(Answer::Row(None))));
+        // A write whose commit has no reply, in flight.
+        let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
+        let insert = Request::Table(notes_of(&room_id), TableCall::Insert(new_note(2, "Hi")));
+        let writing = page.send(insert);
+        commit.replied().await;
         // Its confirmation, which the front answers and then sends on: the leader went away in
         // between, and the front ended what it sent the leader, but not the confirmation, which
         // the tab drops.
         holding.store(true, Ordering::SeqCst);
         let confirming = page.send(Request::Confirm(subscription));
         assert_eq!(page.reply(confirming).await, Ok(Answer::Done));
+        assert_eq!(page.reply(writing).await, Err(ClientError::OutcomeUnknown));
+        // The next leader gets only what the page sends afterwards; the subscription ends with
+        // it, with `InUse` as its last value.
+        let next = enter(&browser, 2).await;
+        let next_got = fake_leader(next, said([0; 16]), Some(Duration::ZERO), "ana#9");
+        let ana = Ok(Answer::ClientId(ClientId::new("ana#9").unwrap()));
+        assert_eq!(page.call(Request::ClientId).await, ana);
         let gone = Err(ClientError::InUse(
             "the tab that served it went away".to_string(),
         ));
@@ -4773,13 +4952,9 @@ fn what_the_front_ended_once_its_leader_went_away_before_the_tab_took_it_goes_to
             subscription,
         };
         assert_eq!(page.notice().await, ended);
-        // The next leader gets only what the page sends afterwards.
-        let next = enter(&browser, 2).await;
-        let next_got = fake_leader(next, said([0; 16]), Some(Duration::ZERO), "ana#9");
-        let ana = Ok(Answer::ClientId(ClientId::new("ana#9").unwrap()));
-        assert_eq!(page.call(Request::ClientId).await, ana);
         assert_eq!(*next_got.lock().unwrap(), [Request::ClientId]);
         assert!(!queued.opened_one());
+        drop(commit);
     });
 }
 
@@ -4978,7 +5153,8 @@ fn once_its_leader_went_away_a_follower_stays_in_the_queue_past_one_of_another_p
 }
 
 #[test]
-fn once_its_leader_went_away_a_key_that_waits_goes_to_the_engine_of_the_next_leader_with_its_key() {
+fn once_its_leader_went_away_a_key_goes_to_the_registry_at_once_and_to_the_engine_of_the_next_leader(
+) {
     with_each_seed(false, |seed| async move {
         let browser = TestBrowser::new(seeded(seed));
         let (server, room_id) = notes().await;
@@ -4998,21 +5174,142 @@ fn once_its_leader_went_away_a_key_that_waits_goes_to_the_engine_of_the_next_lea
         let (mut page, _tab) = page_of_a_tab(&worker, Queued::new(&transport, false));
         let opening = page.call(open_over(other.path(), SERVER, true));
         assert_eq!(opening.await, opened);
-        // The leader goes away; once the other tab knows it, the key that its page gives waits,
-        // with what came next to it.
+        // The leader goes away; once the other tab knows it, the key that its page gives goes to
+        // its registry at once, with what came next to it.
         drop(leader.lock().unwrap().take());
         while worker.kept() != (2, 1) {
             quiet(&browser).await;
         }
         let keyed = page.send_with(Request::Key(room_id.clone()), 7);
         assert_eq!(page.reply(keyed).await, Ok(Answer::Done));
-        // The first of the queue gets the lock, and leads: the key goes to its engine.
+        // The first of the queue gets the lock, and leads: the key goes to its engine, before
+        // what waited.
         queued.lock.add_permits(1);
         let led = next.call(Request::ClientId).await;
         let own = queued.platform.opened().client_id();
         assert_eq!(led, Ok(Answer::ClientId(own)));
         assert_eq!(page.call(Request::ClientId).await, led);
         assert_eq!(keys.of(&room_id), Some(7));
+    });
+}
+
+/// The leader, and the first of the queue of the lock, with the keys of the engine of its Worker,
+/// which gives the key 7 of the room while it follows the leader; unless `leads`, another tab
+/// follows the leader too. The leader goes away; once the tab of the test (the first of the queue,
+/// with `leads`, or else the other tab) knows it, its page removes the key of the room, which its
+/// front answers at once. The first of the queue gets the lock, and leads, and the other tab
+/// follows it: its engine has the key of the room no more.
+async fn a_removal_without_a_leader(seed: u64, leads: bool) {
+    let browser = TestBrowser::new(seeded(seed));
+    let (server, room_id) = notes().await;
+    let transport = server.transport();
+    let dir = tempdir().unwrap();
+    let platform = TestPlatform::new(&transport, false);
+    let (mut leading, leader) = page_of_a_tab(&browser.tab(), platform);
+    let opened = leading.call(open_over(dir.path(), SERVER, false)).await;
+    let (first, first_dir) = (browser.tab(), tempdir().unwrap());
+    let queued = Queued::new(&transport, false);
+    let (mut next, _next, keys) = keyed_page_of_a_tab(&first, queued.clone());
+    let opening = next.call(open_over(first_dir.path(), SERVER, true));
+    assert_eq!(opening.await, opened);
+    let mut other = None;
+    if !leads {
+        let (worker, dir) = (browser.tab(), tempdir().unwrap());
+        let (mut page, tab) = page_of_a_tab(&worker, Queued::new(&transport, false));
+        assert_eq!(page.call(open_over(dir.path(), SERVER, true)).await, opened);
+        other = Some((page, tab, worker, dir));
+    }
+    let keyed = next.send_with(Request::Key(room_id.clone()), 7);
+    assert_eq!(next.reply(keyed).await, Ok(Answer::Done));
+    assert_eq!(keys.of(&room_id), Some(7));
+    drop(leader.lock().unwrap().take());
+    {
+        let (page, worker) = match &mut other {
+            Some((page, _, worker, _)) => (page, &*worker),
+            None => (&mut next, &first),
+        };
+        while worker.kept() != (2, 1) {
+            quiet(&browser).await;
+        }
+        let removing = page.send(Request::RemoveKey(room_id.clone()));
+        assert_eq!(page.reply(removing).await, Ok(Answer::Done));
+    }
+    queued.lock.add_permits(1);
+    let led = next.call(Request::ClientId).await;
+    let own = queued.platform.opened().client_id();
+    assert_eq!(led, Ok(Answer::ClientId(own)));
+    if let Some((page, ..)) = &mut other {
+        assert_eq!(page.call(Request::ClientId).await, led);
+    }
+    quiet(&browser).await;
+    assert_eq!(keys.of(&room_id), None);
+}
+
+#[test]
+fn once_its_leader_went_away_a_removal_of_a_key_goes_to_the_registry_at_once_and_to_the_engine_of_the_next_leader(
+) {
+    with_each_seed(false, |seed| a_removal_without_a_leader(seed, false));
+}
+
+#[test]
+fn once_its_leader_went_away_a_removal_of_a_key_goes_to_the_engine_of_the_tab_which_leads_without_it(
+) {
+    with_each_seed(false, |seed| a_removal_without_a_leader(seed, true));
+}
+
+#[test]
+fn once_its_leader_went_away_a_removal_of_a_key_goes_to_the_next_leader_before_a_write_of_its_room_that_waited(
+) {
+    with_each_seed(false, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let server = TestServer::new();
+        let s = server.create_room_with("room-s", "secrets", secrets_schema());
+        let s = s.await;
+        let transport = server.transport();
+        let dir = tempdir().unwrap();
+        let platform = TestPlatform::new(&transport, false);
+        let (mut leading, leader) = page_of_a_tab(&browser.tab(), platform);
+        let opened = leading.call(open_over(dir.path(), SERVER, false)).await;
+        // The first of the queue of the lock, whose client, once it leads, has S open and
+        // encrypts with the keys of the engine of its Worker; it gives the key 7 of S while it
+        // follows the leader.
+        let keyed = Keyed::default();
+        let mut queued = Queued::new(&transport, false);
+        queued.platform = queued.platform.encrypting(keyed.clone()).opening(&s);
+        let (first, first_dir) = (browser.tab(), tempdir().unwrap());
+        let (mut next, _next) = page_of_a_tab_with(&first, &keyed.keys, queued.clone());
+        let opening = next.call(open_over(first_dir.path(), SERVER, true));
+        assert_eq!(opening.await, opened);
+        let given = next.send_with(Request::Key(s.clone()), 7);
+        assert_eq!(next.reply(given).await, Ok(Answer::Done));
+        assert_eq!(keyed.keys.of(&s), Some(7));
+        // Another tab, which follows the leader too.
+        let (worker, other) = (browser.tab(), tempdir().unwrap());
+        let (mut page, _tab) = page_of_a_tab(&worker, Queued::new(&transport, false));
+        assert_eq!(
+            page.call(open_over(other.path(), SERVER, true)).await,
+            opened
+        );
+        // The leader goes away; once the other tab knows it, its page removes the key of S, which
+        // its front answers at once and marks in its registry, and then writes in S: the write
+        // waits for the next leader.
+        drop(leader.lock().unwrap().take());
+        while worker.kept() != (2, 1) {
+            quiet(&browser).await;
+        }
+        let removing = page.send(Request::RemoveKey(s.clone()));
+        assert_eq!(page.reply(removing).await, Ok(Answer::Done));
+        let row = Row::new().with("number", 1).with("text", "a secret");
+        let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+        quiet(&browser).await;
+        assert_eq!(page.replied(writing), None);
+        // The first of the queue gets the lock, and leads, and the other tab follows it: the
+        // removal goes first, with the registry, so the write does not encrypt with 7, and fails.
+        queued.lock.add_permits(1);
+        let written = page.reply(writing).await;
+        assert!(written.is_err(), "{written:?}");
+        assert!(keyed.used.lock().unwrap().is_empty());
+        assert_eq!(keyed.keys.of(&s), None);
     });
 }
 
@@ -5101,5 +5398,676 @@ fn a_follower_dropped_while_its_farewell_waits_for_its_write_is_let_go_once_and_
         assert!(!is_open(&mut leader, &a).await);
         let (other, ..) = &mut followers[1];
         assert_eq!(other.call(Request::ClientId).await, opened);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Without a leader, and the key that comes late
+
+#[test]
+fn without_a_leader_a_follower_answers_its_modes_closes_unwatches_and_keys_and_the_next_leader_takes_its_keys_and_modes_first(
+) {
+    with_each_seed(false, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, a, b) = two_rooms().await;
+        let transport = server.transport();
+        let dir = tempdir().unwrap();
+        let platform = TestPlatform::new(&transport, false);
+        let (mut leading, leader) = page_of_a_tab(&browser.tab(), platform);
+        let opened = leading.call(open_over(dir.path(), SERVER, false)).await;
+        // The first of the queue of the lock, which leads next, and the tab of the test, each
+        // following the leader, with the keys of the engines of their Workers.
+        let (first, first_dir) = (browser.tab(), tempdir().unwrap());
+        let queued = Queued::new(&transport, false);
+        let (mut next, _next, next_keys) = keyed_page_of_a_tab(&first, queued.clone());
+        let opening = next.call(open_over(first_dir.path(), SERVER, true));
+        assert_eq!(opening.await, opened);
+        let (worker, other) = (browser.tab(), tempdir().unwrap());
+        let platform = Queued::new(&transport, false);
+        let (mut page, _tab, keys) = keyed_page_of_a_tab(&worker, platform);
+        assert_eq!(
+            page.call(open_over(other.path(), SERVER, true)).await,
+            opened
+        );
+        let room = |room_id: &RoomId, call| Request::Room(room_id.clone(), call);
+        for room_id in [&a, &b] {
+            let opening = page.call(room(room_id, RoomCall::Open));
+            assert_eq!(opening.await, Ok(Answer::Done));
+        }
+        let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON)));
+        let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
+            panic!("No subscription");
+        };
+        assert!(matches!(page.notice().await, Notice::Value { .. }));
+        confirmed(&mut page, subscription).await;
+        // The leader goes away; once the tab knows it, its front answers a mode, an `Unwatch`, a
+        // `close` of a room of its registry and of one that is not, and a key, which goes to its
+        // engine, each at once.
+        drop(leader.lock().unwrap().take());
+        while worker.kept() != (2, 1) {
+            quiet(&browser).await;
+        }
+        let live = RoomCall::SetFreshness(Freshness::Live);
+        assert_eq!(page.call(room(&a, live)).await, Ok(Answer::Done));
+        let unwatch = page.call(Request::Unwatch(subscription));
+        assert_eq!(unwatch.await, Ok(Answer::Done));
+        assert_eq!(page.call(room(&b, RoomCall::Close)).await, Ok(Answer::Done));
+        let closed = |room_id: &RoomId| Err(ClientError::RoomClosed(room_id.clone()));
+        assert_eq!(page.call(room(&b, RoomCall::Close)).await, closed(&b));
+        let keyed = page.send_with(Request::Key(a.clone()), 7);
+        assert_eq!(page.reply(keyed).await, Ok(Answer::Done));
+        assert_eq!(keys.of(&a), Some(7));
+        // What waits for the next leader, in its order: a `room` of B after its `close`, a `close`
+        // of B, which waits for it, and a `room` of A.
+        let calls = [
+            room(&b, RoomCall::Open),
+            room(&b, RoomCall::Close),
+            room(&a, RoomCall::Open),
+        ];
+        let ids = calls.map(|call| page.send(call));
+        quiet(&browser).await;
+        for id in ids {
+            assert_eq!(page.replied(id), None);
+        }
+        // The first of the queue gets the lock, and leads; the tab follows it, which takes its key
+        // and its mode first. B opens and then closes, and A opens in `Live`.
+        queued.lock.add_permits(1);
+        let led = next.call(Request::ClientId).await;
+        let own = queued.platform.opened().client_id();
+        assert_eq!(led, Ok(Answer::ClientId(own)));
+        for id in ids {
+            assert_eq!(page.reply(id).await, Ok(Answer::Done));
+        }
+        assert_eq!(page.call(room(&b, RoomCall::Status)).await, closed(&b));
+        let Ok(Answer::Status(status)) = page.call(room(&a, RoomCall::Status)).await else {
+            panic!("No status");
+        };
+        let mode = status.worker.map(|worker| worker.freshness);
+        assert_eq!(mode, Some(Freshness::Live));
+        assert_eq!(next_keys.of(&a), Some(7));
+        // The subscription that the page unwatched gives nothing more.
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+    });
+}
+
+/// The confirmation of the value of `subscription` that the page has.
+async fn confirmed(page: &mut TestPage, subscription: u64) {
+    let confirm = page.call(Request::Confirm(subscription));
+    assert_eq!(confirm.await, Ok(Answer::Done));
+}
+
+/// A tab without a leader, with the key 7 of S in its registry, sends a write of S, and then the
+/// key 9 of S, which waits for it; then a leader serves the tab, or, with `leads`, the tab leads.
+/// On a runtime of one thread, as that of the browser, the write takes the key before, 7, and the
+/// key answers once the write went; and so does a write with the removal of the key behind it.
+async fn a_key_behind_a_write(seed: u64, leads: bool) {
+    let browser = TestBrowser::new(seeded(seed));
+    let server = TestServer::new();
+    let s = server.create_room_with("room-s", "secrets", secrets_schema());
+    let s = s.await;
+    let transport = server.transport();
+    let dir = tempdir().unwrap();
+    let platform = TestPlatform::new(&transport, false);
+    let (mut leading, leader) = page_of_a_tab(&browser.tab(), platform);
+    let opened = leading.call(open_over(dir.path(), SERVER, false)).await;
+    // The first of the queue of the lock, whose client, once it leads, has S open and encrypts
+    // with the keys of the engine of its Worker.
+    let keyed = Keyed::default();
+    let mut queued = Queued::new(&transport, false);
+    queued.platform = queued.platform.encrypting(keyed.clone()).opening(&s);
+    let (first, first_dir) = (browser.tab(), tempdir().unwrap());
+    let (mut next, next_tab) = page_of_a_tab_with(&first, &keyed.keys, queued.clone());
+    let opening = next.call(open_over(first_dir.path(), SERVER, true));
+    assert_eq!(opening.await, opened);
+    // The tab of the test: the first of the queue itself, or another, which follows it; each
+    // with the keys of the engine of its Worker.
+    let mut tabs = vec![(next, next_tab, first, first_dir, Arc::clone(&keyed.keys))];
+    if !leads {
+        let (worker, other) = (browser.tab(), tempdir().unwrap());
+        let platform = Queued::new(&transport, false);
+        let (mut page, tab, keys) = keyed_page_of_a_tab(&worker, platform);
+        assert_eq!(
+            page.call(open_over(other.path(), SERVER, true)).await,
+            opened
+        );
+        tabs.push((page, tab, worker, other, keys));
+    }
+    let (page, _, worker, _, keys) = tabs.last_mut().unwrap();
+    // The leader goes away; once the tab knows it, the key 7 of S goes to its engine and its
+    // registry at once.
+    drop(leader.lock().unwrap().take());
+    while worker.kept() != (2, 1) {
+        quiet(&browser).await;
+    }
+    let given = page.send_with(Request::Key(s.clone()), 7);
+    assert_eq!(page.reply(given).await, Ok(Answer::Done));
+    assert_eq!(keys.of(&s), Some(7));
+    // And a mode of S, which goes to its registry at once.
+    let live = Request::Room(s.clone(), RoomCall::SetFreshness(Freshness::Live));
+    assert_eq!(page.call(live).await, Ok(Answer::Done));
+    // A write of S, which waits for a leader, and the key 9 of S, which waits for the write.
+    let row = Row::new().with("number", 1).with("text", "a secret");
+    let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+    let keying = page.send_with(Request::Key(s.clone()), 9);
+    quiet(&browser).await;
+    assert_eq!(page.replied(keying), None);
+    // The first of the queue gets the lock, and leads.
+    queued.lock.add_permits(1);
+    let written = page.reply(writing).await;
+    assert!(matches!(written, Ok(Answer::Key(_))), "{written:?}");
+    assert_eq!(page.reply(keying).await, Ok(Answer::Done));
+    assert_eq!(*keyed.used.lock().unwrap(), [7]);
+    assert_eq!((keyed.keys.of(&s), keys.of(&s)), (Some(9), Some(9)));
+    // The mode went first, to the leader or to the dispatcher of the tab: S opens in `Live`.
+    let room = |call| Request::Room(s.clone(), call);
+    assert_eq!(page.call(room(RoomCall::Open)).await, Ok(Answer::Done));
+    let Ok(Answer::Status(status)) = page.call(room(RoomCall::Status)).await else {
+        panic!("No status");
+    };
+    let mode = status.worker.map(|worker| worker.freshness);
+    assert_eq!(mode, Some(Freshness::Live));
+    // With the leader, or as the leader, a write of S and the removal of the key of S: the write
+    // takes the key before, 9.
+    let row = Row::new().with("number", 2).with("text", "another");
+    let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+    let removing = page.send(Request::RemoveKey(s.clone()));
+    let written = page.reply(writing).await;
+    assert!(matches!(written, Ok(Answer::Key(_))), "{written:?}");
+    assert_eq!(page.reply(removing).await, Ok(Answer::Done));
+    assert_eq!(*keyed.used.lock().unwrap(), [7, 9]);
+    assert_eq!((keyed.keys.of(&s), keys.of(&s)), (None, None));
+}
+
+#[test]
+fn without_a_leader_a_key_behind_a_write_of_its_room_waits_for_it_and_the_write_takes_the_key_before_once_a_leader_serves_the_tab(
+) {
+    with_each_seed(false, |seed| a_key_behind_a_write(seed, false));
+}
+
+#[test]
+fn without_a_leader_a_key_behind_a_write_of_its_room_waits_for_it_and_the_write_takes_the_key_before_once_the_tab_leads(
+) {
+    with_each_seed(false, |seed| a_key_behind_a_write(seed, true));
+}
+
+#[test]
+fn without_a_leader_a_key_behind_a_write_that_waited_10_s_unsent_goes_to_the_engine_and_then_to_the_next_leader(
+) {
+    with_each_seed(true, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, room_id) = notes().await;
+        let (worker, dir) = (browser.tab(), tempdir().unwrap());
+        let queued = Queued::new(&server.transport(), false);
+        let (mut page, _tab, keys) = keyed_page_of_a_tab(&worker, queued.clone());
+        let ana = |id| Ok(Answer::ClientId(ClientId::new(id).unwrap()));
+        let leader = enter(&browser, LEADING[0]).await;
+        let leaving = leader.worker.clone();
+        let _got = fake_leader(leader, said([0; 16]), Some(Duration::ZERO), "ana#8");
+        let opening = page.call(open_over(dir.path(), SERVER, true));
+        assert_eq!(opening.await, ana("ana#8"));
+        // The leader goes away; once the tab knows it, a write waits for a leader, and 4 s later
+        // a key of its room waits for the write.
+        leaving.end();
+        while worker.kept() != (2, 1) {
+            quiet(&browser).await;
+        }
+        let start = tokio::time::Instant::now();
+        let write = Request::Table(notes_of(&room_id), TableCall::Insert(new_note(2, "Hi")));
+        let writing = page.send(write);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let keying = page.send_with(Request::Key(room_id.clone()), 9);
+        quiet(&browser).await;
+        assert_eq!(page.replied(keying), None);
+        assert_eq!(keys.of(&room_id), None);
+        // At 10 s, the write is `InUse`, unsent, and the key goes to the engine and answers.
+        let late = Err(ClientError::InUse(
+            "no tab served it within 10 s".to_string(),
+        ));
+        assert_eq!(page.reply(writing).await, late);
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        assert_eq!(page.reply(keying).await, Ok(Answer::Done));
+        assert_eq!(keys.of(&room_id), Some(9));
+        // The next leader gets it from the registry, first, and not again among what waits, where
+        // it still is until its own 10 s.
+        let next = enter(&browser, 2).await;
+        let next_got = fake_leader(next, said([0; 16]), Some(Duration::ZERO), "ana#9");
+        assert_eq!(page.call(Request::ClientId).await, ana("ana#9"));
+        assert!(start.elapsed() < Duration::from_secs(14));
+        let got = [Request::Key(room_id.clone()), Request::ClientId];
+        assert_eq!(*next_got.lock().unwrap(), got);
+    });
+}
+
+#[test]
+fn without_a_leader_its_modes_go_before_what_waited_once_the_tab_leads_and_a_room_with_1023_keys_behind_it_opens_in_its_mode(
+) {
+    // Half of the seeds: with each, the open of the room takes some 10 to 20 ms, and what waited
+    // over 30 ms, in which its keys give way 1023 times: a mode sent after what waited would come
+    // once the room opened.
+    let runtime = Runtime::One { paused: false };
+    with_seeds_on(0..32, PER_SEED, runtime, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, room_id) = notes().await;
+        let transport = server.transport();
+        let leader = enter(&browser, LEADING[0]).await;
+        let _got = fake_leader(leader, said([0; 16]), Some(Duration::ZERO), "ana#9");
+        // A tab without `share`, whose open waits in the queue of the lock, with `Live` in its
+        // configuration, and whose engine takes 30 us for each key, busy on its thread.
+        let (dir, queued) = (tempdir().unwrap(), Queued::new(&transport, false));
+        let keys = Arc::new(TestKeys {
+            taking: Duration::from_micros(30),
+            ..TestKeys::default()
+        });
+        let (mut page, _tab) = page_of_a_tab_with(&browser.tab(), &keys, queued.clone());
+        let config = DispatchConfig {
+            client: ClientConfig {
+                freshness: Freshness::Live,
+                ..ClientConfig::new(PERSON)
+            },
+            share: false,
+            ..DispatchConfig::new(PERSON, SERVER, dir.path().to_str().unwrap())
+        };
+        let opening = page.send(Request::Open(Box::new(config)));
+        quiet(&browser).await;
+        // Its front answers `Manual` for the room itself; then a `room` of the room waits, and
+        // behind it 1023 keys of the room, as many as wait with it, each of which gives way once
+        // as it goes to the engine.
+        let manual = RoomCall::SetFreshness(Freshness::Manual);
+        let moded = page.call(Request::Room(room_id.clone(), manual));
+        assert_eq!(moded.await, Ok(Answer::Done));
+        let room = page.send(Request::Room(room_id.clone(), RoomCall::Open));
+        let keys = (1..=1023)
+            .map(|key| page.send_with(Request::Key(room_id.clone()), key))
+            .collect::<Vec<_>>();
+        quiet(&browser).await;
+        assert_eq!(page.replied(room), None);
+        // The lock comes, and the tab leads: its mode goes to its dispatcher before what waited,
+        // so the room opens in `Manual`, and opens no stream, however long the keys behind the
+        // `room` took, and however many times they gave way to its open.
+        queued.lock.add_permits(1);
+        let opened = page.reply(opening).await;
+        let own = queued.platform.opened().client_id();
+        assert_eq!(opened, Ok(Answer::ClientId(own)));
+        assert_eq!(page.reply(room).await, Ok(Answer::Done));
+        for id in keys {
+            assert_eq!(page.reply(id).await, Ok(Answer::Done));
+        }
+        quiet(&browser).await;
+        let status = page.call(Request::Room(room_id.clone(), RoomCall::Status));
+        let Ok(Answer::Status(status)) = status.await else {
+            panic!("No status");
+        };
+        let mode = status.worker.map(|worker| worker.freshness);
+        assert_eq!(mode, Some(Freshness::Manual));
+        let opens = transport.stream_opens();
+        assert!(opens.is_empty(), "{opens:?}");
+    });
+}
+
+/// Subscribes the page to the row 1 of ana in `room_id`, through a leader of [`fake_leader`]: the
+/// id of its subscription, once its value came.
+async fn watched(page: &mut TestPage, room_id: &RoomId) -> u64 {
+    let watch = Request::Watch(notes_of(room_id), Watch::Row(key(1, PERSON)));
+    let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
+        panic!("No subscription");
+    };
+    let value = Notice::Value {
+        tab: TAB,
+        subscription,
+        value: Ok(Answer::Row(None)),
+    };
+    assert_eq!(page.notice().await, value);
+    subscription
+}
+
+/// The value `InUse` of the subscription `subscription` of a tab whose leader went away.
+fn in_use_of(subscription: u64) -> Notice {
+    let gone = "the tab that served it went away".to_string();
+    Notice::Value {
+        tab: TAB,
+        subscription,
+        value: Err(ClientError::InUse(gone)),
+    }
+}
+
+fn ended_of(subscription: u64) -> Notice {
+    Notice::Ended {
+        tab: TAB,
+        subscription,
+    }
+}
+
+#[test]
+fn without_a_leader_each_watch_gets_in_use_once_at_10_s_or_once_the_tab_finds_a_leader_that_does_not_serve_it_and_ends_with_the_next(
+) {
+    with_each_seed(true, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, room_id) = notes().await;
+        let (worker, dir) = (browser.tab(), tempdir().unwrap());
+        // Its open, once it got the lock, waits for `held` before it opens the client.
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        let queued = Queued::held(&server.transport(), &held);
+        let (mut page, _tab) = page_of_a_tab(&worker, queued.clone());
+        let ana = |id| Ok(Answer::ClientId(ClientId::new(id).unwrap()));
+        let ten = Duration::from_secs(10);
+        let leader = enter(&browser, LEADING[0]).await;
+        let mut leaving = leader.worker.clone();
+        let _got = fake_leader(leader, said([0; 16]), Some(Duration::ZERO), "ana#8");
+        let opening = page.call(open_over(dir.path(), SERVER, true));
+        assert_eq!(opening.await, ana("ana#8"));
+        // Two subscriptions of a room that the page opened, each with its value: the page
+        // confirms that of the first.
+        let room = Request::Room(room_id.clone(), RoomCall::Open);
+        assert!(page.call(room).await.is_ok());
+        let idle = watched(&mut page, &room_id).await;
+        let busy = watched(&mut page, &room_id).await;
+        confirmed(&mut page, idle).await;
+        // The leader goes away: 10 s later, the first gets `InUse`, and the second once the page
+        // confirms the value it has.
+        let start = tokio::time::Instant::now();
+        leaving.end();
+        assert_eq!(page.notice().await, in_use_of(idle));
+        let at = start.elapsed();
+        assert!(at >= ten && at < ten + Duration::from_secs(1), "{at:?}");
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        confirmed(&mut page, busy).await;
+        assert_eq!(page.notice().await, in_use_of(busy));
+        // Once each: they live on, and nothing more comes of them.
+        for subscription in [idle, busy] {
+            confirmed(&mut page, subscription).await;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        // A leader of its person serves the tab: they end, without `InUse` again.
+        let next = enter(&browser, 2).await;
+        leaving = next.worker.clone();
+        let _next = fake_leader(next, said([0; 16]), Some(Duration::ZERO), "ana#9");
+        assert_eq!(page.call(Request::ClientId).await, ana("ana#9"));
+        assert_eq!(page.notice().await, ended_of(idle));
+        assert_eq!(page.notice().await, ended_of(busy));
+        // A subscription of it, whose leader goes away too: once the tab finds one of another
+        // person, 3 s later, the subscription gets `InUse`, before its own 10 s, and not before
+        // the tab found it.
+        let room = Request::Room(room_id.clone(), RoomCall::Open);
+        assert!(page.call(room).await.is_ok());
+        let third = watched(&mut page, &room_id).await;
+        confirmed(&mut page, third).await;
+        let start = tokio::time::Instant::now();
+        leaving.end();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        let other = enter(&browser, 3).await;
+        let refusing = other.worker.clone();
+        let eve = Discovery {
+            person: "eve".to_string(),
+            ..said([0; 16])
+        };
+        let _eve = fake_leader(other, eve, Some(Duration::ZERO), "eve#1");
+        assert_eq!(page.notice().await, in_use_of(third));
+        let at = start.elapsed();
+        assert!(at >= Duration::from_secs(3) && at < ten, "{at:?}");
+        confirmed(&mut page, third).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        // With a leader of its person again, it ends.
+        refusing.end();
+        let last = enter(&browser, 4).await;
+        leaving = last.worker.clone();
+        let _last = fake_leader(last, said([0; 16]), Some(Duration::ZERO), "ana#10");
+        assert_eq!(page.call(Request::ClientId).await, ana("ana#10"));
+        assert_eq!(page.notice().await, ended_of(third));
+        assert!(!queued.opened_one());
+        // Another, whose leader goes away too, and then the directory comes: its 10 s do not run
+        // while the open waits, past them, and once the tab leads, it ends, with `InUse` before.
+        let room = Request::Room(room_id.clone(), RoomCall::Open);
+        assert!(page.call(room).await.is_ok());
+        let fourth = watched(&mut page, &room_id).await;
+        confirmed(&mut page, fourth).await;
+        leaving.end();
+        while worker.kept() != (2, 1) {
+            quiet(&browser).await;
+        }
+        queued.lock.add_permits(1);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        held.add_permits(1);
+        assert_eq!(page.notice().await, in_use_of(fourth));
+        confirmed(&mut page, fourth).await;
+        assert_eq!(page.notice().await, ended_of(fourth));
+        assert!(queued.opened_one());
+    });
+}
+
+#[test]
+fn without_a_leader_the_in_use_of_a_watch_comes_10_s_after_its_last_leader_went_away() {
+    with_each_seed(true, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let (server, room_id) = notes().await;
+        let (worker, dir) = (browser.tab(), tempdir().unwrap());
+        let queued = Queued::new(&server.transport(), false);
+        let (mut page, _tab) = page_of_a_tab(&worker, queued.clone());
+        let ana = |id| Ok(Answer::ClientId(ClientId::new(id).unwrap()));
+        let ten = Duration::from_secs(10);
+        let leader = enter(&browser, LEADING[0]).await;
+        let leaving = leader.worker.clone();
+        let _got = fake_leader(leader, said([0; 16]), Some(Duration::ZERO), "ana#8");
+        let opening = page.call(open_over(dir.path(), SERVER, true));
+        assert_eq!(opening.await, ana("ana#8"));
+        let room = Request::Room(room_id.clone(), RoomCall::Open);
+        assert!(page.call(room.clone()).await.is_ok());
+        let first = watched(&mut page, &room_id).await;
+        confirmed(&mut page, first).await;
+        // The leader goes away, and 5 s later another serves the tab: the subscription ends.
+        leaving.end();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        let next = enter(&browser, 2).await;
+        let leaving = next.worker.clone();
+        let _next = fake_leader(next, said([0; 16]), Some(Duration::ZERO), "ana#9");
+        assert_eq!(page.call(Request::ClientId).await, ana("ana#9"));
+        assert_eq!(page.notice().await, in_use_of(first));
+        confirmed(&mut page, first).await;
+        assert_eq!(page.notice().await, ended_of(first));
+        // A subscription with the second, which goes away 1 s later: its `InUse` comes 10 s after
+        // the second went away, not 10 s after the first did.
+        assert!(page.call(room).await.is_ok());
+        let second = watched(&mut page, &room_id).await;
+        confirmed(&mut page, second).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let start = tokio::time::Instant::now();
+        leaving.end();
+        assert_eq!(page.notice().await, in_use_of(second));
+        let at = start.elapsed();
+        assert!(at >= ten && at < ten + Duration::from_secs(1), "{at:?}");
+    });
+}
+
+/// How many confirmations of a subscription came through the channel of the leader.
+fn confirmations(recorder: &Recorder) -> usize {
+    let came = recorder.of(&tab_name(&LEADING));
+    let confirm = |message: &&TabMessage| {
+        matches!(
+            message.body,
+            Body::Command(Command {
+                request: Request::Confirm(_),
+                ..
+            })
+        )
+    };
+    came.iter().filter(confirm).count()
+}
+
+/// Waits until `count` confirmations of a subscription came through the channel of the leader.
+async fn confirmations_came(browser: &TestBrowser<u32>, recorder: &mut Recorder, count: usize) {
+    while confirmations(recorder) < count {
+        recorder.take(browser).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Whether the worker of `room_id`, which has one subscription, is in `Live` with its stream
+/// open, as a status that the page asks for tells; it fails out of `Live`.
+async fn live(page: &mut TestPage, room_id: &RoomId) -> bool {
+    let status = page.call(Request::Room(room_id.clone(), RoomCall::Status));
+    let status = status.await;
+    let Ok(Answer::Status(status)) = status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(status.watches, 1);
+    let worker = status.worker.unwrap();
+    assert_eq!(worker.freshness, Freshness::Live);
+    worker.stream_open
+}
+
+#[test]
+fn a_watch_in_decryption_gives_its_value_once_another_tab_gives_the_key_of_its_room_and_the_same_value_does_not_come_twice(
+) {
+    with_each_seed(false, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let server = TestServer::new();
+        let s = server.create_room_with("room-s", "secrets", secrets_schema());
+        let s = s.await;
+        let t = server.create_room_with("room-t", "secrets", secrets_schema());
+        let t = t.await;
+        let transport = server.transport();
+        let mut recorder = Recorder::new(&browser, &[tab_name(&LEADING)]);
+        // The leader, whose client encrypts with the keys of its engine: its page asks for
+        // `Periodic` in S, and writes a secret with the key 7 of S, which it then removes.
+        let keyed = Keyed::default();
+        // Its heartbeats answer: its worker of S goes to `Live` once the page watches in S.
+        let platform = TestPlatform::new(&transport, false);
+        let platform = platform.encrypting(keyed.clone()).heard();
+        let (mut leader, _hub) = lead_with(&browser, &keyed.keys, platform).await;
+        let dir = tempdir().unwrap();
+        leader.call(open(dir.path())).await.unwrap();
+        let room = |call| Request::Room(s.clone(), call);
+        assert_eq!(leader.call(room(RoomCall::Open)).await, Ok(Answer::Done));
+        let periodic = room(RoomCall::SetFreshness(Freshness::Periodic));
+        assert_eq!(leader.call(periodic).await, Ok(Answer::Done));
+        let given = leader.send_with(Request::Key(s.clone()), 7);
+        assert_eq!(leader.reply(given).await, Ok(Answer::Done));
+        let row = Row::new().with("number", 1).with("text", "a secret");
+        let insert = TableCall::Insert(row.clone());
+        let written = leader.call(Request::Table(secrets_of(&s), insert)).await;
+        assert!(matches!(written, Ok(Answer::Key(_))), "{written:?}");
+        let removed = leader.call(Request::RemoveKey(s.clone()));
+        assert_eq!(removed.await, Ok(Answer::Done));
+        // A follower, whose page watches the secret: `Decryption`, a value in flight.
+        let (worker, other) = (browser.tab(), tempdir().unwrap());
+        let (mut page, _tab) = page_of_a_tab(&worker, Queued::new(&transport, false));
+        let opened = page.call(open_over(other.path(), SERVER, true)).await;
+        assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
+        assert_eq!(page.call(room(RoomCall::Open)).await, Ok(Answer::Done));
+        let row_of = |room_id: &RoomId| {
+            let watch = Watch::Row(Key::new().with("number", 1));
+            Request::Watch(secrets_of(room_id), watch)
+        };
+        let Ok(Answer::Subscription(subscription)) = page.call(row_of(&s)).await else {
+            panic!("No subscription");
+        };
+        let decryption = |notice: Notice| match notice {
+            Notice::Value {
+                subscription: of,
+                value: Err(ClientError::Decryption(_)),
+                ..
+            } => of == subscription,
+            _ => false,
+        };
+        assert!(decryption(page.notice().await));
+        // And a row of T, which no key of S changes: its value, confirmed.
+        let room_t = |call| Request::Room(t.clone(), call);
+        assert_eq!(page.call(room_t(RoomCall::Open)).await, Ok(Answer::Done));
+        let Ok(Answer::Subscription(other)) = page.call(row_of(&t)).await else {
+            panic!("No subscription");
+        };
+        let none = Notice::Value {
+            tab: TAB,
+            subscription: other,
+            value: Ok(Answer::Row(None)),
+        };
+        assert_eq!(page.notice().await, none);
+        confirmed(&mut page, other).await;
+        // With it, S is in `Live`, once the worker opened its stream.
+        while !live(&mut page, &s).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let opens = transport.stream_opens().len();
+        // Another tab gives the key 7 of S: the subscription subscribes again, and its value
+        // comes once the page confirmed the one it has, with the same id.
+        let mut giver = TestFollower::new(&browser, 2).await;
+        giver.join([2; 16]).await;
+        let keying = giver.call_with(Request::Key(s.clone()), 7);
+        assert_eq!(keying.await, Ok(Answer::Done));
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        confirmed(&mut page, subscription).await;
+        let value = Notice::Value {
+            tab: TAB,
+            subscription,
+            value: Ok(Answer::Row(Some(row))),
+        };
+        assert_eq!(page.notice().await, value);
+        // S stayed in `Live`: its worker did not open its stream again.
+        assert!(live(&mut page, &s).await);
+        assert_eq!(transport.stream_opens().len(), opens);
+        // The same key again: the same value, which the page does not get, and which its front
+        // confirms at once. Then, without the key, `Decryption`.
+        confirmed(&mut page, subscription).await;
+        let keying = giver.call_with(Request::Key(s.clone()), 7);
+        assert_eq!(keying.await, Ok(Answer::Done));
+        confirmations_came(&browser, &mut recorder, 4).await;
+        let removing = giver.call(Request::RemoveKey(s.clone()));
+        assert_eq!(removing.await, Ok(Answer::Done));
+        assert!(decryption(page.notice().await));
+        // A key that does not decrypt it: the same error, which the page does not get.
+        confirmed(&mut page, subscription).await;
+        let keying = giver.call_with(Request::Key(s.clone()), 9);
+        assert_eq!(keying.await, Ok(Answer::Done));
+        confirmations_came(&browser, &mut recorder, 6).await;
+        quiet(&browser).await;
+        page.came();
+        assert!(page.notices.is_empty());
+        // Its removal subscribes again; a key that the engine refuses, from the other tab or from
+        // the page of the leader, and the removal of a key that is not there, do not.
+        let removing = giver.call(Request::RemoveKey(s.clone()));
+        assert_eq!(removing.await, Ok(Answer::Done));
+        confirmations_came(&browser, &mut recorder, 7).await;
+        let refused = giver.call_with(Request::Key(s.clone()), 0).await;
+        assert!(
+            matches!(refused, Err(ClientError::Config(_))),
+            "{refused:?}"
+        );
+        let refused = leader.send_with(Request::Key(s.clone()), 0);
+        let refused = leader.reply(refused).await;
+        assert!(
+            matches!(refused, Err(ClientError::Config(_))),
+            "{refused:?}"
+        );
+        let removing = giver.call(Request::RemoveKey(s.clone()));
+        assert_eq!(removing.await, Ok(Answer::Done));
+        let removing = leader.call(Request::RemoveKey(s.clone()));
+        assert_eq!(removing.await, Ok(Answer::Done));
+        // The key 7 from the page of the leader: the value comes again. No other confirmation
+        // came: neither of T, which subscribed only once, nor of what did not subscribe again.
+        let given = leader.send_with(Request::Key(s.clone()), 7);
+        assert_eq!(leader.reply(given).await, Ok(Answer::Done));
+        assert_eq!(page.notice().await, value);
+        recorder.take(&browser).await;
+        assert_eq!(confirmations(&recorder), 7);
     });
 }

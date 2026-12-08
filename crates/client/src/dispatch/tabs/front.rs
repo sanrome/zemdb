@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zemdb_core::RoomId;
 
+use super::super::codec::digest;
 use super::super::{Answer, Command, Message, Notice, Outcome, Publish, Reply, Request, RoomCall};
 use super::super::{Table, TableCall, Watch};
 use super::Keys;
@@ -26,19 +27,31 @@ impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 ///
 /// It answers some commands itself: `Confirm` and `Token` at once (`Done`, as the dispatcher),
 /// and then it sends them on with the ids of the leader, or does nothing more for a subscription
-/// or a request that ended; `Unwatch` of a subscription that ended, also at once; `Key` and
-/// `RemoveKey`, with the keys of the engine of its Worker ([`Keys`]), whose result is the reply,
-/// and then, once the engine took them, it always sends them on, with the key next to a `Key` and
-/// an id whose reply goes nowhere: in a follower, to the engine of its leader, and in the leader,
-/// to its dispatcher, which refuses them unseen; and `Left`, with `Config`: a tab leaves with its
-/// `Shutdown`.
+/// without a leader or a request that ended; `Unwatch` of a subscription without a leader, also at
+/// once; and `Left`, with `Config`: a tab leaves with its `Shutdown`. `Key` and `RemoveKey` go to
+/// the keys of the engine of its Worker ([`Keys`]) and to its registry, whose result is the reply,
+/// in the order of the page: it sends them on, with the key next to a `Key`, and the tab gives
+/// them back to it once it sent them to its leader, after the commands before them, or in a later
+/// turn than what it dispatched before them, in its own dispatcher (`Front::key`).
+///
+/// Without a leader (`Front::alone`), it answers some commands itself, from its registry, as the
+/// dispatcher would: `set_freshness` (`Done`); `close` (`Done`, or `RoomClosed` for a room that
+/// is not in the registry), unless a `room`, a `close` or a `discard` of its room waits, which it
+/// goes after; and a key, unless commands of its room wait, which it goes after: once they went,
+/// or ended without going. Its subscriptions live on: once the tab waited 10 s for a leader, or
+/// found one that does not serve it, each gets `InUse` as its value (`Front::tell`); once a
+/// leader serves the tab, or it leads, they end, and the rooms leave the registry, which is not
+/// restored but for its keys, the removals of keys that it gave, and its modes (`Front::found`).
 ///
 /// It keeps the registry of the tab, what the leader confirmed to it: the rooms it opened (with a
 /// `room` that answered well), each once, until their `close`, their `discard` (whatever they
 /// answer: the room is of no tab either way) or a `Released`, which does not go to the page; the
-/// mode it asked for each room, also for one that is closed; and its subscriptions, each with what
-/// it reads, until their `Unwatch` answers or they end. A `Shutdown` that answers closes all of
-/// its rooms.
+/// mode it asked for each room, also for one that is closed; the keys of its page; and its
+/// subscriptions, each with what it reads and the hash of the last value that its page got, until
+/// their `Unwatch` answers or they end. A `Shutdown` that answers closes all of its rooms. A value
+/// of a subscription that is the same as the last one that its page got, by the hash of their
+/// bytes, does not go to the page, and the leader gets its confirmation at once: so the page gets
+/// `InUse` once without a leader, and an error once while it does not change.
 ///
 /// It knows what it sent on to the leader and got no reply: once the leader went away, or once the
 /// tab shut down, it ends it (`Front::end`).
@@ -49,19 +62,25 @@ pub struct Front<B> {
     keys: Arc<dyn Keys<B>>,
     publish: Box<dyn Publish>,
     upstream: Box<dyn Upstream<B>>,
-    state: Mutex<State>,
+    state: Mutex<State<B>>,
 }
 
 #[derive(Default)]
-struct State {
+struct State<B> {
     /// The last id given to a command sent on, a subscription or a request of a token.
     last: u64,
     /// The tab of the page, that of its last command, which the notices go to.
     page: u64,
     /// The commands sent on, by their ids, until their replies come.
-    sent: HashMap<u64, Sent>,
+    sent: HashMap<u64, Sent<B>>,
+    /// Whether no leader serves the tab, nor its own dispatcher.
+    alone: bool,
     rooms: HashSet<RoomId>,
     modes: HashMap<RoomId, Freshness>,
+    /// The keys that the engine took from the page, by their rooms, and `None` for a room whose
+    /// `RemoveKey` it gave without a leader, in place of its key or of none, until a leader gets
+    /// the removal.
+    keys: HashMap<RoomId, Option<B>>,
     subscriptions: HashMap<u64, Subscription>,
     /// The ids of the subscriptions, by those of the leader.
     of_leader: HashMap<u64, u64>,
@@ -73,11 +92,14 @@ struct State {
 }
 
 /// A command sent on.
-enum Sent {
-    /// One of the page: its tab, its id, what its reply changes in the registry, and how it ends
-    /// without its reply.
-    Page(u64, u64, Change, Unanswered),
-    /// A confirmation, the answer to a request of a token, or a key, whose reply goes nowhere.
+enum Sent<B> {
+    /// One of the page: its tab, its id, the room it is of, if any, what its reply changes in the
+    /// registry, and how it ends without its reply.
+    Page(u64, u64, Option<RoomId>, Change, Unanswered),
+    /// A key of the page, until it goes to the engine: its tab, its id, its room, and the key of a
+    /// `Key`, which a `RemoveKey` does not have.
+    Key(u64, u64, RoomId, Option<B>),
+    /// A confirmation, or the answer to a request of a token, whose reply goes nowhere.
     Quiet,
 }
 
@@ -97,28 +119,27 @@ enum Change {
 enum Unanswered {
     /// A write or a discard, which may have run: `OutcomeUnknown`.
     Unknown,
-    /// An `Unwatch`: `Done`, as its subscription ends with the leader.
+    /// An `Unwatch`: `Done`, as its subscription has no leader afterwards.
     Done,
-    /// Another command, of the room it names, if any: `RoomClosed` once the tab shut down, as
-    /// after a shutdown, and `InUse` once the leader went away.
-    Of(Option<RoomId>),
+    /// Another command: `RoomClosed` of its room, if any, once the tab shut down, as after a
+    /// shutdown, and `InUse` once the leader went away.
+    Of,
 }
 
-/// A subscription of the page: its id in the leader, what it reads, and whether the page has a
-/// value of it to confirm; and, once it ends, the last value that it gives the page before its
-/// end, if any.
+/// A subscription of the page: its id in the leader that serves it, if one does, what it reads,
+/// whether the page has a value of it to confirm, and the hash of the last value that the page
+/// got of it; the error that the front gives it next, as its value, once the page confirmed the
+/// one it has, and whether it ends then.
 struct Subscription {
-    leader: u64,
-    #[cfg_attr(
-        not(all(test, not(target_arch = "wasm32"))),
-        expect(dead_code, reason = "a new leader restores the subscription with it")
-    )]
+    leader: Option<u64>,
     watch: (Table, Watch),
     pending: bool,
-    ending: Option<Option<ClientError>>,
+    last: Option<[u8; 16]>,
+    next: Option<ClientError>,
+    ending: bool,
 }
 
-impl<B: Clone> Front<B> {
+impl<B: Clone + Default> Front<B> {
     /// The front of a tab, with the keys of the engine of its Worker, which publishes to its page
     /// with `publish`, and sends its commands on with `upstream`, each with what came next to it.
     /// `publish` and `upstream` are `Send + Sync`, except in WebAssembly
@@ -142,21 +163,26 @@ impl<B: Clone> Front<B> {
         let mut state = self.state();
         state.page = tab;
         let at = (tab, id);
-        let unanswered = unanswered(&request);
+        if let Some((result, notices)) = state.answers(&request) {
+            drop(state);
+            self.reply(tab, id, result);
+            return self.notify(notices);
+        }
+        if let Request::Key(room_id) | Request::RemoveKey(room_id) = &request {
+            let own = state.next_id();
+            let key = matches!(request, Request::Key(_)).then(|| beside.clone());
+            state
+                .sent
+                .insert(own, Sent::Key(tab, id, room_id.clone(), key));
+            // Without a leader, at once, unless commands of its room wait before it.
+            if state.on_its_own() && !state.before(own) {
+                return drop(self.give(state, own));
+            }
+            drop(state);
+            return (self.upstream)(own, request, beside);
+        }
+        let (room, unanswered) = (room_of(&request), unanswered(&request));
         let (change, request) = match request {
-            Request::Key(room_id) => {
-                drop(state);
-                let set = self.keys.set_key(room_id.clone(), beside.clone());
-                let key = set.as_ref().ok().map(|()| Request::Key(room_id));
-                let set = set.map(|()| Answer::Done);
-                return self.at_once(self.state(), at, set, key, beside);
-            }
-            Request::RemoveKey(room_id) => {
-                drop(state);
-                self.keys.remove_key(&room_id);
-                let removed = Some(Request::RemoveKey(room_id));
-                return self.at_once(self.state(), at, Ok(Answer::Done), removed, beside);
-            }
             Request::Left => {
                 drop(state);
                 let shutdown = "A tab leaves with its shutdown".to_string();
@@ -167,18 +193,11 @@ impl<B: Clone> Front<B> {
                     return self.at_once(state, at, Ok(Answer::Done), None, beside);
                 };
                 of.pending = false;
-                if of.ending.is_none() {
-                    let confirm = Some(Request::Confirm(of.leader));
-                    return self.at_once(state, at, Ok(Answer::Done), confirm, beside);
-                }
-                // One that ends gives its next notice, and goes no further.
+                let confirm = of.leader.map(Request::Confirm);
+                // What the front gives it next, if anything.
                 let next = state.step(subscription);
-                drop(state);
-                self.reply(tab, id, Ok(Answer::Done));
-                if let Some(next) = next {
-                    (self.publish)(next);
-                }
-                return;
+                self.at_once(state, at, Ok(Answer::Done), confirm, beside);
+                return self.notify(next);
             }
             Request::Token(request, token) => {
                 let (leader, now) = (state.tokens.remove(&request), rt::now());
@@ -186,16 +205,17 @@ impl<B: Clone> Front<B> {
                 let answer = leader.map(|(leader, _)| Request::Token(leader, token));
                 return self.at_once(state, at, Ok(Answer::Done), answer, beside);
             }
-            Request::Unwatch(subscription) => match state.subscriptions.get(&subscription) {
-                Some(of) if of.ending.is_none() => {
-                    (Change::Unwatch(subscription), Request::Unwatch(of.leader))
+            Request::Unwatch(subscription) => {
+                let of = state.subscriptions.get(&subscription);
+                match of.and_then(|of| of.leader) {
+                    Some(leader) => (Change::Unwatch(subscription), Request::Unwatch(leader)),
+                    // One without a leader gives nothing more.
+                    None => {
+                        state.subscriptions.remove(&subscription);
+                        return self.at_once(state, at, Ok(Answer::Done), None, beside);
+                    }
                 }
-                // One that ends gives nothing more.
-                _ => {
-                    state.subscriptions.remove(&subscription);
-                    return self.at_once(state, at, Ok(Answer::Done), None, beside);
-                }
-            },
+            }
             Request::Room(room_id, call) => {
                 let change = match call {
                     RoomCall::Open => Change::Open(room_id.clone()),
@@ -213,9 +233,8 @@ impl<B: Clone> Front<B> {
             request => (Change::Nothing, request),
         };
         let own = state.next_id();
-        state
-            .sent
-            .insert(own, Sent::Page(tab, id, change, unanswered));
+        let sent = Sent::Page(tab, id, room, change, unanswered);
+        state.sent.insert(own, sent);
         drop(state);
         (self.upstream)(own, request, beside);
     }
@@ -225,28 +244,42 @@ impl<B: Clone> Front<B> {
     pub fn publish(&self, message: Message) {
         let mut state = self.state();
         let message = match message {
-            Message::Reply(Reply { id, result, .. }) => {
-                let Some(Sent::Page(tab, id, change, _)) = state.sent.remove(&id) else {
-                    return;
-                };
-                let result = state.change(change, result);
-                Message::Reply(Reply { tab, id, result })
-            }
+            Message::Reply(Reply { id, result, .. }) => match state.sent.remove(&id) {
+                Some(Sent::Page(tab, id, _, change, _)) => {
+                    let result = state.change(change, result);
+                    drop(state);
+                    self.reply(tab, id, result);
+                    // Without a leader, a key may wait for it no more.
+                    return self.settle();
+                }
+                // A key that does not go: past the most commands that wait.
+                Some(Sent::Key(tab, id, ..)) => Message::Reply(Reply { tab, id, result }),
+                _ => return,
+            },
             Message::Notice(Notice::Value {
                 subscription,
                 value,
                 ..
             }) => {
-                let Some(&subscription) = state.of_leader.get(&subscription) else {
+                let Some(&own) = state.of_leader.get(&subscription) else {
                     return;
                 };
-                if let Some(of) = state.subscriptions.get_mut(&subscription) {
-                    of.pending = true;
+                match state.subscriptions.get_mut(&own).map(|of| of.fresh(&value)) {
+                    Some(true) => {}
+                    // The page has it: the leader gets its confirmation at once.
+                    Some(false) => {
+                        let confirm = state.next_id();
+                        state.sent.insert(confirm, Sent::Quiet);
+                        drop(state);
+                        let request = Request::Confirm(subscription);
+                        return (self.upstream)(confirm, request, B::default());
+                    }
+                    None => return,
                 }
                 let tab = state.page;
                 Message::Notice(Notice::Value {
                     tab,
-                    subscription,
+                    subscription: own,
                     value,
                 })
             }
@@ -284,62 +317,117 @@ impl<B: Clone> Front<B> {
         (self.publish)(message);
     }
 
-    /// Ends what it sent on and got no reply, but the commands that `kept` keeps and a `Shutdown`,
-    /// which the dispatcher of the tab answers, once the leader went away or, with `shutdown`,
-    /// once the tab shut down: each command as [`Unanswered`] says, with what it changes in the
-    /// registry; and each subscription, with its end, once the page confirmed the value it has,
-    /// and, unless the tab shut down, with `InUse` as its last value before. The rooms and the
+    /// Gives the key `own` of the page, which went on, to the engine and to the registry, and
+    /// answers it, if it did not already: once the tab sent it to its leader, or in its own
+    /// dispatcher. The room whose key changed in the engine, if any.
+    pub(super) fn key(&self, own: u64) -> Option<RoomId> {
+        self.give(self.state(), own)
+    }
+
+    /// Whether no leader serves the tab, nor its own dispatcher, as the tab says: then the front
+    /// answers some commands itself, and gives the keys that wait for nothing more.
+    pub(super) fn alone(&self, alone: bool) {
+        let was = std::mem::replace(&mut self.state().alone, alone);
+        if alone && !was {
+            self.settle();
+        }
+    }
+
+    /// Once a leader serves the tab, or it leads: the front answers nothing more itself, the
+    /// rooms leave the registry, and each subscription ends, with `InUse` as its last value, once
+    /// the page confirmed the one it has. Gives the keys of the registry, each with its key, the
+    /// removals that it gave without a leader, which leave it, and its modes, which go before the
+    /// commands that waited.
+    pub(super) fn found(&self) -> Vec<(Request, B)> {
+        let mut state = self.state();
+        state.alone = false;
+        state.rooms.clear();
+        let ended = state.set_next(|of| of.leader.is_none().then(|| (Some(gone()), true)));
+        let keys = state.keys.iter().map(|(room_id, key)| match key {
+            Some(key) => (Request::Key(room_id.clone()), key.clone()),
+            None => (Request::RemoveKey(room_id.clone()), B::default()),
+        });
+        let modes = state.modes.iter().map(|(room_id, mode)| {
+            let mode = RoomCall::SetFreshness(*mode);
+            (Request::Room(room_id.clone(), mode), B::default())
+        });
+        let restored = keys.chain(modes).collect();
+        state.keys.retain(|_, key| key.is_some());
+        drop(state);
+        self.notify(ended);
+        restored
+    }
+
+    /// Once the tab waited 10 s for a leader, or found one that does not serve it: each
+    /// subscription without a leader gets `InUse` as its value, once the page confirmed the one
+    /// it has, and lives on.
+    pub(super) fn tell(&self) {
+        let mut state = self.state();
+        let told = state.set_next(|of| of.leader.is_none().then(|| (Some(gone()), false)));
+        drop(state);
+        self.notify(told);
+    }
+
+    /// Ends what it sent on and got no reply, but the commands that `kept` keeps, a `Shutdown`,
+    /// which the dispatcher of the tab answers, and the keys of the page, which the tab gives back,
+    /// once the leader went away or, with `shutdown`, once the tab shut down: each command as
+    /// [`Unanswered`] says, with what it changes in the registry. Its subscriptions have no leader
+    /// from then on, and those of a room that is not in the registry end, once the page confirmed
+    /// the value it has; once the tab shut down, the rooms leave the registry, and every
+    /// subscription ends. Once the leader went away, the front answers some commands itself. The
     /// requests of a token leave the registry, and what the leader sends afterwards goes nowhere.
     pub(super) fn end(&self, shutdown: bool, kept: impl Fn(u64) -> bool) {
         let mut state = self.state();
-        let shutting = |sent: &Sent| matches!(sent, Sent::Page(_, _, Change::Shutdown, _));
+        let ends =
+            |sent: &Sent<B>| !matches!(sent, Sent::Page(.., Change::Shutdown, _) | Sent::Key(..));
         let mut ended = state
             .sent
             .iter()
-            .filter(|(own, sent)| !kept(**own) && !shutting(sent))
+            .filter(|(own, sent)| !kept(**own) && ends(sent))
             .map(|(own, _)| *own)
             .collect::<Vec<_>>();
         ended.sort_unstable();
         let mut messages = Vec::new();
         for own in ended {
-            let Some(Sent::Page(tab, id, change, unanswered)) = state.sent.remove(&own) else {
+            let Some(Sent::Page(tab, id, room, change, unanswered)) = state.sent.remove(&own)
+            else {
                 continue;
             };
-            let result = match (unanswered, shutdown) {
+            let result = match (unanswered, room) {
                 (Unanswered::Unknown, _) => Err(ClientError::OutcomeUnknown),
                 (Unanswered::Done, _) => Ok(Answer::Done),
-                (Unanswered::Of(Some(room_id)), true) => Err(ClientError::RoomClosed(room_id)),
-                (Unanswered::Of(_), _) => Err(gone()),
+                (Unanswered::Of, Some(room_id)) if shutdown => {
+                    Err(ClientError::RoomClosed(room_id))
+                }
+                (Unanswered::Of, _) => Err(gone()),
             };
             let result = state.change(change, result);
             messages.push(Message::Reply(Reply { tab, id, result }));
         }
-        state.rooms.clear();
+        state.alone = !shutdown;
         state.of_leader.clear();
         state.tokens.clear();
-        let (last, mut ending) = ((!shutdown).then(gone), Vec::new());
-        for (own, of) in &mut state.subscriptions {
-            if of.ending.is_none() {
-                of.ending = Some(last.clone());
-                if !of.pending {
-                    ending.push(*own);
-                }
-            }
+        if shutdown {
+            state.rooms.clear();
         }
-        messages.extend(ending.into_iter().filter_map(|own| state.step(own)));
+        let rooms = state.rooms.clone();
+        for of in state.subscriptions.values_mut() {
+            of.leader = None;
+        }
+        let left = |of: &Subscription| !rooms.contains(&of.watch.0.room_id);
+        messages.extend(state.set_next(|of| left(of).then_some((None, true))));
         drop(state);
-        for message in messages {
-            (self.publish)(message);
-        }
+        self.notify(messages);
+        self.settle();
     }
 
-    /// Whether it still has the command `own` that it sent on: once it ended it, the tab drops
-    /// it, if it did not take it yet.
+    /// Whether it still has the command `own` that it sent on: once it ended it, or gave a key,
+    /// the tab drops it, if it did not take it yet.
     pub(super) fn holds(&self, own: u64) -> bool {
         self.state().sent.contains_key(&own)
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    fn state(&self) -> MutexGuard<'_, State<B>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -347,11 +435,17 @@ impl<B: Clone> Front<B> {
         (self.publish)(Message::Reply(Reply { tab, id, result }));
     }
 
+    fn notify(&self, messages: impl IntoIterator<Item = Message>) {
+        for message in messages {
+            (self.publish)(message);
+        }
+    }
+
     /// Answers the command `id` of `tab` with `result`, and then sends `request` on, if any, with
     /// `beside` next to it, and an id whose reply goes nowhere.
     fn at_once(
         &self,
-        mut state: MutexGuard<State>,
+        mut state: MutexGuard<State<B>>,
         (tab, id): (u64, u64),
         result: Outcome,
         request: Option<Request>,
@@ -367,6 +461,72 @@ impl<B: Clone> Front<B> {
             (self.upstream)(own, request, beside);
         }
     }
+
+    /// Gives the key `own` of the page, if it waits, to the engine and to the registry, and
+    /// answers it with what the engine says: the room whose key changed, if any.
+    fn give(&self, mut state: MutexGuard<State<B>>, own: u64) -> Option<RoomId> {
+        if !matches!(state.sent.get(&own), Some(Sent::Key(..))) {
+            return None;
+        }
+        let Some(Sent::Key(tab, id, room_id, key)) = state.sent.remove(&own) else {
+            return None;
+        };
+        // The engine calls nothing back: it takes the key under the lock, in the order in which
+        // the registry does.
+        let (result, changed) = match key {
+            Some(key) => match self.keys.set_key(room_id.clone(), key.clone()) {
+                Ok(()) => {
+                    state.keys.insert(room_id.clone(), Some(key));
+                    (Ok(Answer::Done), true)
+                }
+                Err(err) => (Err(err), false),
+            },
+            None => {
+                // Without a leader, the next one gets the removal with the registry.
+                if state.on_its_own() {
+                    state.keys.insert(room_id.clone(), None);
+                } else {
+                    state.keys.remove(&room_id);
+                }
+                (Ok(Answer::Done), self.keys.remove_key(&room_id))
+            }
+        };
+        drop(state);
+        self.reply(tab, id, result);
+        changed.then_some(room_id)
+    }
+
+    /// Without a leader, gives the keys of the page that wait for nothing more: the commands of
+    /// their rooms before them went, or ended without going.
+    fn settle(&self) {
+        loop {
+            let state = self.state();
+            if !state.on_its_own() {
+                return;
+            }
+            let keys = state
+                .sent
+                .iter()
+                .filter(|(_, sent)| matches!(sent, Sent::Key(..)));
+            let free = keys
+                .map(|(own, _)| *own)
+                .filter(|own| !state.before(*own))
+                .min();
+            let Some(own) = free else {
+                return;
+            };
+            drop(self.give(state, own));
+        }
+    }
+}
+
+/// The room of the command `request` of the page, if it is of one.
+fn room_of(request: &Request) -> Option<RoomId> {
+    match request {
+        Request::Room(room_id, _) => Some(room_id.clone()),
+        Request::Table(table, _) | Request::Watch(table, _) => Some(table.room_id.clone()),
+        _ => None,
+    }
 }
 
 /// How the command `request` of the page ends without its reply.
@@ -376,15 +536,11 @@ fn unanswered(request: &Request) -> Unanswered {
         Request::Table(_, TableCall::Insert(_) | TableCall::Update(..)) => Unanswered::Unknown,
         Request::Table(_, TableCall::Delete(_)) => Unanswered::Unknown,
         Request::Unwatch(_) => Unanswered::Done,
-        Request::Room(room_id, _) => Unanswered::Of(Some(room_id.clone())),
-        Request::Table(table, _) | Request::Watch(table, _) => {
-            Unanswered::Of(Some(table.room_id.clone()))
-        }
-        _ => Unanswered::Of(None),
+        _ => Unanswered::Of,
     }
 }
 
-/// The error of a command, or the last value of a subscription, of a leader that went away.
+/// The error of a command, or the value of a subscription, of a leader that went away.
 fn gone() -> ClientError {
     ClientError::InUse("the tab that served it went away".to_string())
 }
@@ -395,10 +551,73 @@ fn waits(since: rt::Instant, now: rt::Instant) -> bool {
     now.saturating_duration_since(since) < TOKEN_TIMEOUT
 }
 
-impl State {
+impl Subscription {
+    /// Whether the page did not get `value` last: then it has it, to confirm.
+    fn fresh(&mut self, value: &Outcome) -> bool {
+        let digest = Some(digest(value));
+        let fresh = self.last != digest;
+        if fresh {
+            (self.last, self.pending) = (digest, true);
+        }
+        fresh
+    }
+}
+
+impl<B> State<B> {
     fn next_id(&mut self) -> u64 {
         self.last += 1;
         self.last
+    }
+
+    /// Whether the front answers some commands itself: without a leader, and not after the
+    /// `Shutdown` of the page.
+    fn on_its_own(&self) -> bool {
+        let shutting = |sent: &Sent<B>| matches!(sent, Sent::Page(.., Change::Shutdown, _));
+        self.alone && !self.sent.values().any(shutting)
+    }
+
+    /// What the front answers itself to `request`, without a leader, and the notices it gives:
+    /// `set_freshness`, and a `close` that waits for no `room`, `close` or `discard` of its room,
+    /// which ends the subscriptions of the room, once the page confirmed the value it has.
+    fn answers(&mut self, request: &Request) -> Option<(Outcome, Vec<Message>)> {
+        let Request::Room(room_id, call) = request else {
+            return None;
+        };
+        if !self.on_its_own() {
+            return None;
+        }
+        let opens = |sent: &Sent<B>| matches!(sent, Sent::Page(.., Change::Open(of) | Change::Leave(of), _) if of == room_id);
+        match call {
+            RoomCall::SetFreshness(mode) => {
+                self.modes.insert(room_id.clone(), *mode);
+                Some((Ok(Answer::Done), Vec::new()))
+            }
+            RoomCall::Close if !self.sent.values().any(opens) => {
+                if !self.rooms.remove(room_id) {
+                    return Some((Err(ClientError::RoomClosed(room_id.clone())), Vec::new()));
+                }
+                let of_room = |of: &Subscription| of.watch.0.room_id == *room_id;
+                let ended = self.set_next(|of| of_room(of).then_some((None, true)));
+                Some((Ok(Answer::Done), ended))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a command of the room of the key `own` of the page, or another key of it, waits
+    /// before it.
+    fn before(&self, own: u64) -> bool {
+        let Some(Sent::Key(_, _, room_id, _)) = self.sent.get(&own) else {
+            return false;
+        };
+        let of_room = |sent: &Sent<B>| match sent {
+            Sent::Page(_, _, room, ..) => room.as_ref() == Some(room_id),
+            Sent::Key(_, _, room, _) => room == room_id,
+            Sent::Quiet => false,
+        };
+        self.sent
+            .iter()
+            .any(|(other, sent)| *other < own && of_room(sent))
     }
 
     /// Takes in the registry what the reply `result` of a command of the page changes, and gives
@@ -412,17 +631,20 @@ impl State {
                 let (own, leader, watch) = (self.next_id(), *leader, (table, watch));
                 self.of_leader.insert(leader, own);
                 let subscription = Subscription {
-                    leader,
+                    leader: Some(leader),
                     watch,
                     pending: false,
-                    ending: None,
+                    last: None,
+                    next: None,
+                    ending: false,
                 };
                 self.subscriptions.insert(own, subscription);
                 return Ok(Answer::Subscription(own));
             }
             (Change::Unwatch(own), _) => {
-                if let Some(of) = self.subscriptions.remove(&own) {
-                    self.of_leader.remove(&of.leader);
+                let leader = self.subscriptions.remove(&own).and_then(|of| of.leader);
+                if let Some(leader) = leader {
+                    self.of_leader.remove(&leader);
                 }
             }
             (Change::Shutdown, _) => self.rooms.clear(),
@@ -431,28 +653,48 @@ impl State {
         result
     }
 
-    /// The next notice of the subscription `own`, which ends: its last value, which the page
-    /// confirms, or its end, once it leaves the registry.
+    /// Gives each subscription that `to` picks, unless it ends already, what `to` says: the error
+    /// it gets next as its value, if any, and whether it ends then; and the notices that they give
+    /// now.
+    fn set_next(
+        &mut self,
+        to: impl Fn(&Subscription) -> Option<(Option<ClientError>, bool)>,
+    ) -> Vec<Message> {
+        let mut told = Vec::new();
+        for (own, of) in &mut self.subscriptions {
+            if let Some((next, ending)) = to(of).filter(|_| !of.ending) {
+                (of.next, of.ending) = (next, ending);
+                told.push(*own);
+            }
+        }
+        told.sort_unstable();
+        told.into_iter().filter_map(|own| self.step(own)).collect()
+    }
+
+    /// The next notice that the front gives of the subscription `own`, once the page confirmed
+    /// the value it has: the error it gets next, unless the page has it, and then its end, if it
+    /// ends, as it leaves the registry.
     fn step(&mut self, own: u64) -> Option<Message> {
         let (tab, of) = (self.page, self.subscriptions.get_mut(&own)?);
-        let notice = match of.ending.take()? {
-            Some(last) => {
-                of.ending = Some(None);
-                Notice::Value {
-                    tab,
-                    subscription: own,
-                    value: Err(last),
-                }
-            }
-            None => {
-                self.subscriptions.remove(&own);
-                Notice::Ended {
-                    tab,
-                    subscription: own,
-                }
-            }
-        };
-        Some(Message::Notice(notice))
+        if of.pending {
+            return None;
+        }
+        if let Some(value) = of.next.take().map(Err).filter(|value| of.fresh(value)) {
+            let notice = Notice::Value {
+                tab,
+                subscription: own,
+                value,
+            };
+            return Some(Message::Notice(notice));
+        }
+        if !of.ending {
+            return None;
+        }
+        self.subscriptions.remove(&own);
+        Some(Message::Notice(Notice::Ended {
+            tab,
+            subscription: own,
+        }))
     }
 }
 

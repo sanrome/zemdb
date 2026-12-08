@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use super::super::super::{Answer, Command, DispatchConfig, Message, Platform, Reply, Request};
@@ -62,14 +62,20 @@ const MOST_WAITING_BYTES: usize = 2 * MAX_COMMAND_BYTES;
 /// afterwards. Without a leader, it shuts down at once.
 ///
 /// Once its leader went away, or the directory came while it follows one, what it had in flight
-/// with the leader ends: a write or a discard with `OutcomeUnknown`, the rest with `InUse`; its
-/// subscriptions end, with `InUse` as their last value; and its rooms leave its registry. What the
-/// page sent before and the front ended, and the tab did not take yet, goes to no tab: also a
-/// confirmation, the answer to a request of a token or a key, which were for the leader that went
-/// away. The `Shutdown` of the page does not end there: its dispatcher answers it. The tab stays in
-/// the queue of the lock and searches on, and the commands of its page wait for the next leader,
-/// each 10 s at most, or get `InUse` with one of another version, person or server. Once the
-/// directory came, it leads, with nothing of its page restored, once the client opened; if the open
+/// with the leader ends: a write or a discard with `OutcomeUnknown`, the rest with `InUse`. What
+/// the page sent before and the front ended, and the tab did not take yet, goes to no tab: also a
+/// confirmation or the answer to a request of a token, which were for the leader that went away.
+/// The `Shutdown` of the page does not end there: its dispatcher answers it. The tab stays in the
+/// queue of the lock and searches on. Without a leader, its front answers some commands itself,
+/// from its registry, which keeps its rooms, and its subscriptions live on, but those of a room
+/// that left it ([`Front`]); once the tab waited 10 s since its leader went away, or found one of
+/// another version, person or server, each gets `InUse` as its value. The other commands of its
+/// page wait for the next leader, each 10 s at most, or get `InUse` with one of another version,
+/// person or server; a key waits for the commands of its room before it, and goes to the engine
+/// once they went, or ended without going. Once a leader serves the tab, or it leads, its
+/// subscriptions end, with `InUse` as their last value, and its rooms leave its registry, whose
+/// keys and modes go first: to the leader, or its modes to its own dispatcher. Once the directory
+/// came, it leads, with nothing else of its page restored, once the client opened; if the open
 /// fails, what waited for it gets its error, and the tab searches on, out of the queue. Dropped, it
 /// stops waiting in the queue of the lock, and lets go of the lock of its tab and of its channels.
 pub struct Tab<B> {
@@ -167,7 +173,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                     self.dispatch(PAGE, id, Request::Shutdown);
                     return self.after(&mut inbox, Vec::new()).await;
                 }
-                Event::Page(id, request, _) => self.dispatch(PAGE, id, request),
+                Event::Page(id, request, _) => self.page(id, request).await,
                 Event::Published(message) => self.to_page(message),
                 Event::Ended(..) => {}
             }
@@ -220,6 +226,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 return Some(self);
             }
         };
+        let alone = Alone(Weak::clone(&self.front));
         // The 10 s run only without a leader: what is left of them while the tab follows one.
         let (mut deadline, mut rest, share) = (rt::now() + WAIT, WAIT, config.share);
         let said = Discovery {
@@ -244,13 +251,20 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         // flight; and whether it holds the directory.
         let (mut why, mut failed, mut lost) = (None, None, None);
         let (mut leave, mut farewell, mut lead) = (None, None, false);
+        // When the subscriptions get `InUse` without a leader: 10 s after it went away.
+        let mut told: Option<rt::Instant> = None;
         loop {
+            // A farewell flies with the `Shutdown` of the page, after which the front answers
+            // nothing itself.
+            if let Some(front) = self.front.upgrade() {
+                front.alone(leader.is_none());
+            }
             let searching = share && leader.is_none() && !granted && why.is_none();
             // Once the `Open` was answered, each command waits 10 s at most without a leader.
             let due = if open.is_some() {
                 Some(deadline)
             } else {
-                waiting.due()
+                waiting.due().into_iter().chain(told).min()
             };
             let following = open.is_none() && leader.is_some();
             tokio::select! {
@@ -276,6 +290,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         (Request::Shutdown, _) if farewell.is_none() => leave = Some(id),
                         (request, Some((_, channel))) if following && farewell.is_none() => {
                             drop(channel.send(&command(self.tab, id, request), beside));
+                            self.give(id);
                         }
                         (request, _) => {
                             if !waiting.push(id, command(self.tab, id, request), beside) {
@@ -333,8 +348,12 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         why = Some(late);
                         self.dispatcher.stop_waiting();
                     } else {
-                        for id in waiting.expired(rt::now()) {
+                        let now = rt::now();
+                        for id in waiting.expired(now) {
                             self.answer(id, Err(ClientError::InUse(late.clone())));
+                        }
+                        if told.take_if(|told| *told <= now).is_some() {
+                            self.tell();
                         }
                     }
                 }
@@ -343,15 +362,17 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         let name = tab_name(&tab);
                         if let Ok(channel) = self.worker.open(&name) {
                             gone = Some(Box::pin(went(Arc::clone(&self.worker), name)));
+                            // The keys, the removals and the modes of the registry go first.
+                            for (request, beside) in self.found() {
+                                drop(channel.send(&command(self.tab, 0, request), beside));
+                            }
                             // Its `Open` waits for its `ClientId`; once it was answered, what
                             // waits goes.
                             if let Some(o) = open {
                                 let asked = command(self.tab, o, Request::ClientId);
                                 drop(channel.send(&asked, B::default()));
                             } else {
-                                for (_, bytes, beside, _) in waiting.take() {
-                                    drop(channel.send(&bytes, beside));
-                                }
+                                self.flush(&mut waiting, &channel);
                             }
                             let left = deadline.saturating_duration_since(rt::now());
                             (leader, rest) = (Some((tab, channel)), left);
@@ -366,6 +387,8 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         for (id, ..) in waiting.take() {
                             self.answer(id, Err(ClientError::InUse(incompatible.clone())));
                         }
+                        // Its 10 s, if they come, give the subscriptions nothing more.
+                        self.tell();
                     }
                     // The channel of the directory closed: the Worker ended.
                     Err(_) => {
@@ -388,9 +411,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         // The answer to its `Open`: what waited goes after it.
                         if matches!(&message, Message::Reply(reply) if open == Some(reply.id)) {
                             open = None;
-                            for (_, bytes, beside, _) in waiting.take() {
-                                drop(to.send(&bytes, beside));
-                            }
+                            self.flush(&mut waiting, to);
                         }
                         self.to_page(message);
                     }
@@ -404,7 +425,10 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
             if following && leader.is_none() {
                 match farewell {
                     Some(id) => leave = Some(id),
-                    None => self.end(false, &waiting),
+                    None => {
+                        self.end(false, &waiting);
+                        told = Some(rt::now() + WAIT);
+                    }
                 }
             }
             let given_up = why.take_if(|_| !opening).map(ClientError::InUse);
@@ -416,6 +440,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 return Some(self);
             }
             if let Some(id) = leave {
+                drop(alone);
                 if open.is_none() {
                     self.end(true, &waiting);
                 }
@@ -429,8 +454,16 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 return None;
             }
             if lead {
+                // Its modes go first, before what waited, whose keys each give way once: an open
+                // that waited could end before them. Its engine has its keys, and none that it
+                // removed.
+                for (request, _) in self.found() {
+                    if let Request::Room(..) = request {
+                        self.dispatch(PAGE, 0, request);
+                    }
+                }
                 for (id, request) in self.decoded(waiting.take()) {
-                    self.dispatch(PAGE, id, request);
+                    self.page(id, request).await;
                 }
                 drop((search, leader, gone, granting));
                 self.announce(said, &directory);
@@ -445,6 +478,36 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
     fn end(&self, shutdown: bool, waiting: &Waiting<B>) {
         if let Some(front) = self.front.upgrade() {
             front.end(shutdown, |own| waiting.holds(own));
+        }
+    }
+
+    /// Once a leader serves the tab, or it leads: what the registry of the front restores.
+    fn found(&self) -> Vec<(Request, B)> {
+        self.front
+            .upgrade()
+            .map(|front| front.found())
+            .unwrap_or_default()
+    }
+
+    /// Gives the subscriptions of the front `InUse` without a leader.
+    fn tell(&self) {
+        if let Some(front) = self.front.upgrade() {
+            front.tell();
+        }
+    }
+
+    /// Sends the leader, through `channel`, the commands that wait, but those that the front no
+    /// longer holds: a key that went to its engine meanwhile went to the registry, which the
+    /// leader got first. The front gives each key once it went.
+    fn flush(&self, waiting: &mut Waiting<B>, channel: &W::Channel) {
+        let Some(front) = self.front.upgrade() else {
+            return;
+        };
+        for (id, bytes, beside, _) in waiting.take() {
+            if front.holds(id) {
+                drop(channel.send(&bytes, beside));
+                front.key(id);
+            }
         }
     }
 
@@ -480,6 +543,18 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
             self.answer(id, Err(ClientError::Config(undecodable)));
         }
         requests
+    }
+}
+
+/// The front of a tab without a leader while it lives: once dropped, as the tab leaves the
+/// directory or leads, the front answers nothing more itself.
+struct Alone<B: Clone + Default>(Weak<Front<B>>);
+
+impl<B: Clone + Default> Drop for Alone<B> {
+    fn drop(&mut self) {
+        if let Some(front) = self.0.upgrade() {
+            front.alone(false);
+        }
     }
 }
 
