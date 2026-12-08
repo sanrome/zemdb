@@ -362,7 +362,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         let name = tab_name(&tab);
                         if let Ok(channel) = self.worker.open(&name) {
                             gone = Some(Box::pin(went(Arc::clone(&self.worker), name)));
-                            // The keys and the modes of the registry go first.
+                            // The keys, the removals and the modes of the registry go first.
                             for (request, beside) in self.found() {
                                 drop(channel.send(&command(self.tab, 0, request), beside));
                             }
@@ -454,7 +454,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 return None;
             }
             if lead {
-                // Its modes go first: its keys are in its engine.
+                // Its modes go first: its engine has its keys, and none that it removed.
                 for (request, _) in self.found() {
                     if let Request::Room(..) = request {
                         self.dispatch(PAGE, 0, request);

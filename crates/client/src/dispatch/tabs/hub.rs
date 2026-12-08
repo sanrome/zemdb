@@ -244,8 +244,8 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
     }
 
     /// Takes the command `id` of the page for the dispatcher: a key goes to the engine instead, in
-    /// a later turn than what went before it, which takes the key it had, and then the
-    /// subscriptions of its room subscribe again.
+    /// a later turn than what went before it, which takes the key it had (so long as the facade
+    /// encrypts a write in its first poll), and then the subscriptions of its room subscribe again.
     async fn page(&self, id: u64, request: Request) {
         if !matches!(request, Request::Key(_) | Request::RemoveKey(_)) {
             return self.dispatch(PAGE, id, request);

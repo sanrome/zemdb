@@ -815,6 +815,12 @@ fn without_a_leader_the_front_answers_a_close_a_mode_and_a_key_from_its_registry
     assert_eq!(test.keys.0.lock().unwrap().len(), 2);
     let replied = test.answer(opening, Err(gone()));
     assert_eq!(replies(&replied), [(ids - 3, Err(gone()))]);
+    // So does a close after a close or a discard of its room that waits.
+    let page = test.page.lock().unwrap().len();
+    let again = test.send(call(&room_b, RoomCall::Close)).unwrap();
+    let discarding = test.send(call(&room_a, RoomCall::Discard)).unwrap();
+    let after = test.send(call(&room_a, RoomCall::Close)).unwrap();
+    assert!(test.since(page).is_empty());
     let replied = test.answer(closing, Err(gone()));
     let done = Ok(Answer::Done);
     let in_order = [(ids - 2, Err(gone())), (ids - 1, done.clone()), (ids, done)];
@@ -825,6 +831,9 @@ fn without_a_leader_the_front_answers_a_close_a_mode_and_a_key_from_its_registry
         (test.front.key(keyed), test.front.key(removed)),
         (None, None)
     );
+    for own in [again, discarding, after] {
+        test.answer(own, Err(gone()));
+    }
     // A key that does not go, past the most commands that wait: the engine does not take it.
     let opening = test.send(call(&room_b, RoomCall::Open)).unwrap();
     let keyed = test.send(Request::Key(room_b.clone())).unwrap();
@@ -835,12 +844,22 @@ fn without_a_leader_the_front_answers_a_close_a_mode_and_a_key_from_its_registry
     );
     test.answer(opening, Ok(Answer::Done));
     assert_eq!(test.keys.0.lock().unwrap().len(), 4);
-    // The registry: its keys and its modes go to the next leader, and the front answers nothing
-    // more itself.
+    // A key after a removal of its room takes its place in the registry.
+    assert_eq!(test.send(Request::Key(room_c.clone())), None);
+    // The registry: its keys, the removals that it gave without a leader, which leave it, and its
+    // modes go to the next leader, and the front answers nothing more itself.
     let restored = test.front.found();
     let restored = restored.into_iter().map(|(request, ())| request);
+    let restored = restored.collect::<Vec<_>>();
+    let keys = [
+        Request::RemoveKey(room_b.clone()),
+        Request::Key(room_c.clone()),
+    ];
+    assert!(keys.iter().all(|key| restored[..2].contains(key)));
     let mode = call(&room_c, RoomCall::SetFreshness(Freshness::Live));
-    assert_eq!(restored.collect::<Vec<_>>(), [mode]);
+    assert_eq!(restored[2..], [mode]);
+    let registry = test.front.state().keys.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(registry, std::slice::from_ref(&room_c));
     assert!(test.send(call(&room_c, RoomCall::Close)).is_some());
     // Nor after the `Shutdown` of the page.
     let shutdown = test.send(Request::Shutdown).unwrap();

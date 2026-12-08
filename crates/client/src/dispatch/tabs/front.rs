@@ -41,7 +41,7 @@ impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 /// or ended without going. Its subscriptions live on: once the tab waited 10 s for a leader, or
 /// found one that does not serve it, each gets `InUse` as its value (`Front::tell`); once a
 /// leader serves the tab, or it leads, they end, and the rooms leave the registry, which is not
-/// restored but for its keys and its modes (`Front::found`).
+/// restored but for its keys, the removals of keys that it gave, and its modes (`Front::found`).
 ///
 /// It keeps the registry of the tab, what the leader confirmed to it: the rooms it opened (with a
 /// `room` that answered well), each once, until their `close`, their `discard` (whatever they
@@ -77,8 +77,9 @@ struct State<B> {
     alone: bool,
     rooms: HashSet<RoomId>,
     modes: HashMap<RoomId, Freshness>,
-    /// The keys that the engine took from the page, by their rooms.
-    keys: HashMap<RoomId, B>,
+    /// The keys that the engine took from the page, by their rooms, and `None` for a room whose
+    /// key it removed without a leader, until a leader gets the removal.
+    keys: HashMap<RoomId, Option<B>>,
     subscriptions: HashMap<u64, Subscription>,
     /// The ids of the subscriptions, by those of the leader.
     of_leader: HashMap<u64, u64>,
@@ -333,20 +334,24 @@ impl<B: Clone + Default> Front<B> {
 
     /// Once a leader serves the tab, or it leads: the front answers nothing more itself, the
     /// rooms leave the registry, and each subscription ends, with `InUse` as its last value, once
-    /// the page confirmed the one it has. Gives the keys of the registry, each with its key, and
-    /// its modes, which go before the commands that waited.
+    /// the page confirmed the one it has. Gives the keys of the registry, each with its key, the
+    /// removals that it gave without a leader, which leave it, and its modes, which go before the
+    /// commands that waited.
     pub(super) fn found(&self) -> Vec<(Request, B)> {
         let mut state = self.state();
         state.alone = false;
         state.rooms.clear();
         let ended = state.set_next(|of| of.leader.is_none().then(|| (Some(gone()), true)));
-        let keys = state.keys.iter();
-        let keys = keys.map(|(room_id, key)| (Request::Key(room_id.clone()), key.clone()));
+        let keys = state.keys.iter().map(|(room_id, key)| match key {
+            Some(key) => (Request::Key(room_id.clone()), key.clone()),
+            None => (Request::RemoveKey(room_id.clone()), B::default()),
+        });
         let modes = state.modes.iter().map(|(room_id, mode)| {
             let mode = RoomCall::SetFreshness(*mode);
             (Request::Room(room_id.clone(), mode), B::default())
         });
         let restored = keys.chain(modes).collect();
+        state.keys.retain(|_, key| key.is_some());
         drop(state);
         self.notify(ended);
         restored
@@ -470,13 +475,18 @@ impl<B: Clone + Default> Front<B> {
         let (result, changed) = match key {
             Some(key) => match self.keys.set_key(room_id.clone(), key.clone()) {
                 Ok(()) => {
-                    state.keys.insert(room_id.clone(), key);
+                    state.keys.insert(room_id.clone(), Some(key));
                     (Ok(Answer::Done), true)
                 }
                 Err(err) => (Err(err), false),
             },
             None => {
-                state.keys.remove(&room_id);
+                // Without a leader, the next one gets the removal with the registry.
+                if state.on_its_own() {
+                    state.keys.insert(room_id.clone(), None);
+                } else {
+                    state.keys.remove(&room_id);
+                }
                 (Ok(Answer::Done), self.keys.remove_key(&room_id))
             }
         };
