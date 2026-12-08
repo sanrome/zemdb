@@ -50,7 +50,7 @@ pub enum ClientError {
     /// reaches the replica with the log. With the tabs of a directory, also a write or a discard
     /// that a tab sent its leader and got no reply, once the leader went away or once the tab shut
     /// down: it may have run, or not.
-    #[error("The outcome of the write is unknown")]
+    #[error("The outcome of the write or the discard is unknown")]
     OutcomeUnknown,
 
     /// The server refused the write for good: the operation is invalid for the schema of the

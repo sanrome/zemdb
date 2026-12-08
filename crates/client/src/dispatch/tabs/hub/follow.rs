@@ -63,13 +63,15 @@ const MOST_WAITING_BYTES: usize = 2 * MAX_COMMAND_BYTES;
 ///
 /// Once its leader went away, or the directory came while it follows one, what it had in flight
 /// with the leader ends: a write or a discard with `OutcomeUnknown`, the rest with `InUse`; its
-/// subscriptions end, with `InUse` as their last value; and its rooms leave its registry. The tab
-/// stays in the queue of the lock and searches on, and the commands of its page wait for the next
-/// leader, each 10 s at most, or get `InUse` with one of another version, person or server. Once
-/// the directory came, it leads, with nothing of its page restored, once the client opened; if the
-/// open fails, what waited for it gets its error, and the tab searches on, out of the queue.
-/// Dropped, it stops waiting in the queue of the lock, and lets go of the lock of its tab and of
-/// its channels.
+/// subscriptions end, with `InUse` as their last value; and its rooms leave its registry. What the
+/// page sent before and the front ended, and the tab did not take yet, goes to no tab: also a
+/// confirmation, the answer to a request of a token or a key, which were for the leader that went
+/// away. The `Shutdown` of the page does not end there: its dispatcher answers it. The tab stays in
+/// the queue of the lock and searches on, and the commands of its page wait for the next leader,
+/// each 10 s at most, or get `InUse` with one of another version, person or server. Once the
+/// directory came, it leads, with nothing of its page restored, once the client opened; if the open
+/// fails, what waited for it gets its error, and the tab searches on, out of the queue. Dropped, it
+/// stops waiting in the queue of the lock, and lets go of the lock of its tab and of its channels.
 pub struct Tab<B> {
     front: Arc<Front<B>>,
 }
@@ -253,7 +255,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
             let following = open.is_none() && leader.is_some();
             tokio::select! {
                 biased;
-                event = inbox.recv() => match event {
+                event = self.next(inbox) => match event {
                     // The page and its front are gone: as a Worker that ends.
                     None => {
                         self.dispatcher.stop_waiting();
@@ -402,7 +404,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
             if following && leader.is_none() {
                 match farewell {
                     Some(id) => leave = Some(id),
-                    None => self.end(false, &waiting, 0),
+                    None => self.end(false, &waiting),
                 }
             }
             let given_up = why.take_if(|_| !opening).map(ClientError::InUse);
@@ -415,7 +417,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
             }
             if let Some(id) = leave {
                 if open.is_none() {
-                    self.end(true, &waiting, id);
+                    self.end(true, &waiting);
                 }
                 if let (Some(o), Some(err)) = (open, lost.take()) {
                     self.answer(o, Err(err));
@@ -438,11 +440,11 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         }
     }
 
-    /// Ends what the front sent the leader and got no reply, but the commands that wait and
-    /// `kept`, once the leader went away or, with `shutdown`, once the tab shuts down.
-    fn end(&self, shutdown: bool, waiting: &Waiting<B>, kept: u64) {
+    /// Ends what the front sent the leader and got no reply, but the commands that wait, once the
+    /// leader went away or, with `shutdown`, once the tab shuts down.
+    fn end(&self, shutdown: bool, waiting: &Waiting<B>) {
         if let Some(front) = self.front.upgrade() {
-            front.end(shutdown, |own| own == kept || waiting.holds(own));
+            front.end(shutdown, |own| waiting.holds(own));
         }
     }
 

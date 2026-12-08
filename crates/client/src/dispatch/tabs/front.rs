@@ -284,19 +284,20 @@ impl<B: Clone> Front<B> {
         (self.publish)(message);
     }
 
-    /// Ends what it sent on and got no reply, but the commands that `kept` keeps, once the leader
-    /// went away or, with `shutdown`, once the tab shut down: each command as [`Unanswered`] says,
-    /// with what it changes in the registry; and each subscription, with its end, once the page
-    /// confirmed the value it has, and, unless the tab shut down, with `InUse` as its last value
-    /// before. The rooms and the requests of a token leave the registry, and what the leader sends
-    /// afterwards goes nowhere.
+    /// Ends what it sent on and got no reply, but the commands that `kept` keeps and a `Shutdown`,
+    /// which the dispatcher of the tab answers, once the leader went away or, with `shutdown`,
+    /// once the tab shut down: each command as [`Unanswered`] says, with what it changes in the
+    /// registry; and each subscription, with its end, once the page confirmed the value it has,
+    /// and, unless the tab shut down, with `InUse` as its last value before. The rooms and the
+    /// requests of a token leave the registry, and what the leader sends afterwards goes nowhere.
     pub(super) fn end(&self, shutdown: bool, kept: impl Fn(u64) -> bool) {
         let mut state = self.state();
+        let shutting = |sent: &Sent| matches!(sent, Sent::Page(_, _, Change::Shutdown, _));
         let mut ended = state
             .sent
-            .keys()
-            .copied()
-            .filter(|own| !kept(*own))
+            .iter()
+            .filter(|(own, sent)| !kept(**own) && !shutting(sent))
+            .map(|(own, _)| *own)
             .collect::<Vec<_>>();
         ended.sort_unstable();
         let mut messages = Vec::new();
@@ -330,6 +331,12 @@ impl<B: Clone> Front<B> {
         for message in messages {
             (self.publish)(message);
         }
+    }
+
+    /// Whether it still has the command `own` that it sent on: once it ended it, the tab drops
+    /// it, if it did not take it yet.
+    pub(super) fn holds(&self, own: u64) -> bool {
+        self.state().sent.contains_key(&own)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -430,7 +437,7 @@ impl State {
         let (tab, of) = (self.page, self.subscriptions.get_mut(&own)?);
         let notice = match of.ending.take()? {
             Some(last) => {
-                (of.pending, of.ending) = (true, Some(None));
+                of.ending = Some(None);
                 Notice::Value {
                     tab,
                     subscription: own,

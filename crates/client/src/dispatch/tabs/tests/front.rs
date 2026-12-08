@@ -427,18 +427,27 @@ fn what_went_on_without_a_reply_ends_as_its_command_says_once_the_leader_went_aw
             ended.push((test.last, result));
         }
         let first = test.sent.lock().unwrap()[3].0;
-        // A confirmation, whose reply goes nowhere, and a command that the tab keeps.
-        test.send(Request::Confirm(subscription)).unwrap();
+        // A confirmation, whose reply goes nowhere, a command that the tab keeps, and a
+        // `Shutdown`, which the dispatcher of the tab answers.
+        let confirm = test.send(Request::Confirm(subscription)).unwrap();
         let kept = test.send(Request::Room(room_b.clone(), RoomCall::Status));
+        let status = test.last;
+        let shutting = test.send(Request::Shutdown).unwrap();
         assert_eq!(replies(&end(&test, shutdown, kept)), ended, "{shutdown}");
+        // What it ended it no longer holds, for the tab to drop it if it did not take it yet.
+        assert!(!test.front.holds(first) && !test.front.holds(confirm));
+        assert!(test.front.holds(kept.unwrap()) && test.front.holds(shutting));
         // The registry: no room, no subscription and no request of a token.
         assert!(test.rooms().is_empty());
         assert!(test.subscriptions().is_empty());
         assert!(test.front.state().tokens.is_empty());
-        // What the leader sends afterwards goes nowhere, but the reply of the command kept.
+        // What the leader sends afterwards goes nowhere, but the replies of the command kept and
+        // of the `Shutdown`.
         assert!(test.answer(first, Ok(Answer::Key(key()))).is_empty());
-        let status = test.answer(kept.unwrap(), closed(&room_b));
-        assert_eq!(replies(&status), [(test.last, closed(&room_b))]);
+        let replied = test.answer(kept.unwrap(), closed(&room_b));
+        assert_eq!(replies(&replied), [(status, closed(&room_b))]);
+        let replied = test.answer(shutting, Ok(Answer::Done));
+        assert_eq!(replies(&replied), [(test.last, Ok(Answer::Done))]);
         assert!(test.front.state().sent.is_empty());
     }
 }

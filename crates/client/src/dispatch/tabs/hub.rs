@@ -180,7 +180,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         let shutdown = loop {
             tokio::select! {
                 biased;
-                event = inbox.recv() => match event {
+                event = self.next(inbox) => match event {
                     Some(Event::Page(id, Request::Shutdown, _)) => break Some(id),
                     Some(event) => self.take(event, &directory),
                     // The page and its front are gone.
@@ -210,11 +210,24 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         for (id, request) in waiting {
             self.dispatch(PAGE, id, request);
         }
-        while let Some(event) = inbox.recv().await {
+        while let Some(event) = self.next(inbox).await {
             match event {
                 Event::Page(id, request, _) => self.dispatch(PAGE, id, request),
                 Event::Published(message) if tab_of(&message) == PAGE => self.to_page(message),
                 _ => {}
+            }
+        }
+    }
+
+    /// The next event of `inbox`, but a command of the page that its front no longer holds: one
+    /// that it ended before it came, once the leader of the tab went away or the tab shut down,
+    /// which goes nowhere.
+    async fn next(&self, inbox: &mut Inbox<B>) -> Option<Event<B>> {
+        loop {
+            let event = inbox.recv().await?;
+            let ended = |id| self.front.upgrade().is_some_and(|front| !front.holds(id));
+            if !matches!(event, Event::Page(id, ..) if ended(id)) {
+                return Some(event);
             }
         }
     }
