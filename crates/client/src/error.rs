@@ -47,7 +47,9 @@ pub enum ClientError {
 
     /// The write may or may not have been applied: an attempt got no valid reply and no
     /// `CommitAck` came, or the replica never applied its sequence with a report. Its outcome
-    /// reaches the replica with the log.
+    /// reaches the replica with the log. With the tabs of a directory, also a write or a discard
+    /// that a tab sent its leader and got no reply, once the leader went away or once the tab shut
+    /// down: it may have run, or not.
     #[error("The outcome of the write is unknown")]
     OutcomeUnknown,
 
@@ -102,9 +104,13 @@ pub enum ClientError {
     /// took the lock of the directory, as by a handle that something else holds without that
     /// lock. With the tabs of a directory (`share`), also an `Open` that no tab served within
     /// 10 s, or whose leader is of another version of the protocol between the tabs, of another
-    /// person or over another server, and the commands of its page that waited for it; and a
-    /// command of the page past the most that wait for a tab that serves them (1024 commands, or
-    /// 64 MiB). None of them ran. Its message says which.
+    /// person or over another server, and the commands of its page that waited for it; once its
+    /// leader went away, a command of the page that no tab served within 10 s, or that waited
+    /// while the tab found a leader of another version, person or server; and a command of the
+    /// page past the most that wait for a tab that serves them (1024 commands, or 64 MiB). None of
+    /// them ran. Once its leader went away, also a command but a write or a discard that the tab
+    /// sent the leader and got no reply, which may have run, and the last value of a subscription
+    /// of the page. Its message says which.
     #[error("The directory of the client is in use, or no tab serves it: {0}")]
     InUse(String),
 }
