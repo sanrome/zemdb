@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot};
+use zemdb_core::RoomId;
 
 use super::super::{Answer, Command, Dispatcher, Message, Notice, Platform, Reply, Request};
 use super::super::{Undecodable, TABS_PROTOCOL_VERSION};
@@ -47,12 +48,15 @@ pub struct Entered<W: Locks, C> {
 /// version of the protocol as it answers it, once, with an id of its dispatcher and a channel of
 /// its name, and asks for the lock of the tab in shared mode: once it comes,
 /// the tab went away, and its `Left` goes to the dispatcher. It dispatches only the commands of the
-/// tabs it registered, with their ids, but for their keys, which it gives the engine of its Worker
-/// ([`Keys`]) and answers as the entry point of a Worker does, and their `Left`, their farewell: it
+/// tabs it registered, with their ids, but for their keys, and their `Left`, their farewell: it
 /// cuts their commands, waits for their end, dispatches their `Left`, lets the tab go and answers
-/// it. What the dispatcher publishes for a tab goes through its channel, in the order it publishes
-/// it. One task does all of it, so that none of it interleaves, and takes the commands of the page
-/// of the leader and gives its front what the dispatcher publishes for it, with no channel.
+/// it. It gives a key, of a tab or of its page, to the engine of its Worker ([`Keys`]) in a later
+/// turn than the commands before it, which it dispatched, so that a write among them encrypts with
+/// the key before; it answers it as the entry point of a Worker does; and once the key of the room
+/// changed, the subscriptions of the room subscribe again (`Dispatcher::renew`). What the
+/// dispatcher publishes for a tab goes through its channel, in the order it publishes it. One task
+/// does all of it, so that none of it interleaves, and takes the commands of the page of the leader
+/// and gives its front what the dispatcher publishes for it, with no channel.
 ///
 /// Its shutdown goes in this order: it takes nothing more of the other tabs, nor sends them
 /// anything, and waits for the end of their commands, cut ([`Dispatcher::cut_others`]); it lets go
@@ -182,6 +186,9 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 biased;
                 event = self.next(inbox) => match event {
                     Some(Event::Page(id, Request::Shutdown, _)) => break Some(id),
+                    Some(Event::Page(id, request @ (Request::Key(_) | Request::RemoveKey(_)), _)) => {
+                        self.page(id, request).await;
+                    }
                     Some(event) => self.take(event, &directory),
                     // The page and its front are gone.
                     None => break None,
@@ -191,7 +198,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         self.went(tab, id);
                     }
                 }
-                received = own.receive() => self.command(received),
+                received = own.receive() => self.command(received).await,
                 received = directory.receive() => asked.extend(self.question(&received)),
             }
         };
@@ -208,11 +215,11 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
     /// publishes for it, until the page and its front are gone.
     async fn after(&self, inbox: &mut Inbox<B>, waiting: Vec<(u64, Request)>) {
         for (id, request) in waiting {
-            self.dispatch(PAGE, id, request);
+            self.page(id, request).await;
         }
         while let Some(event) = self.next(inbox).await {
             match event {
-                Event::Page(id, request, _) => self.dispatch(PAGE, id, request),
+                Event::Page(id, request, _) => self.page(id, request).await,
                 Event::Published(message) if tab_of(&message) == PAGE => self.to_page(message),
                 _ => {}
             }
@@ -234,6 +241,24 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
 
     fn dispatch(&self, tab: u64, id: u64, request: Request) {
         self.dispatcher.dispatch(Command { tab, id, request });
+    }
+
+    /// Takes the command `id` of the page for the dispatcher: a key goes to the engine instead, in
+    /// a later turn than what went before it, which takes the key it had, and then the
+    /// subscriptions of its room subscribe again.
+    async fn page(&self, id: u64, request: Request) {
+        if !matches!(request, Request::Key(_) | Request::RemoveKey(_)) {
+            return self.dispatch(PAGE, id, request);
+        }
+        rt::yield_now().await;
+        if let Some(room_id) = self.give(id) {
+            self.dispatcher.renew(&room_id);
+        }
+    }
+
+    /// Gives the key `id` of the page to the engine, if it is one: the room whose key changed.
+    fn give(&self, id: u64) -> Option<RoomId> {
+        self.front.upgrade().and_then(|front| front.key(id))
     }
 
     fn to_page(&self, message: Message) {
@@ -375,8 +400,10 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         })
     }
 
-    /// Takes a command of a tab that it registered, unless the tab said goodbye.
-    fn command(&mut self, received: Received<B>) {
+    /// Takes a command of a tab that it registered, unless the tab said goodbye: a key goes to
+    /// the engine in a later turn than the commands before it, which take the key they had, and
+    /// then the subscriptions of its room subscribe again.
+    async fn command(&mut self, received: Received<B>) {
         let (from, command) = match decode_tab_message(&received.bytes, received.length) {
             Ok(TabMessage {
                 from,
@@ -394,11 +421,18 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 id: to, request, ..
             }) => match request {
                 Request::Key(room_id) => {
-                    let set = self.keys.set_key(room_id, received.beside);
+                    rt::yield_now().await;
+                    let set = self.keys.set_key(room_id.clone(), received.beside);
+                    if set.is_ok() {
+                        self.dispatcher.renew(&room_id);
+                    }
                     (to, set.map(|()| Answer::Done))
                 }
                 Request::RemoveKey(room_id) => {
-                    self.keys.remove_key(&room_id);
+                    rt::yield_now().await;
+                    if self.keys.remove_key(&room_id) {
+                        self.dispatcher.renew(&room_id);
+                    }
                     (to, Ok(Answer::Done))
                 }
                 Request::Left => {

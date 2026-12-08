@@ -8,12 +8,12 @@ use futures::future::{FutureExt, Shared as Ended};
 use futures::stream::StreamExt;
 use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use zemdb_core::RoomId;
 
 use super::{Answer, Notice, Outcome, Shared, State, Table, Watch};
 use crate::rt::{self, BoxStream};
-use crate::ClientError;
+use crate::{ClientError, ZemdbClient};
 
 /// A subscription in the dispatcher, until its task ended, also once an `Unwatch` or the notice
 /// that its tab left cut it.
@@ -26,6 +26,8 @@ pub(super) struct Watcher {
     cut: bool,
     /// Ends the subscription as the end of its stream would, once its tab closed its room.
     close: Option<oneshot::Sender<()>>,
+    /// Subscribes it again, once its value in flight, if any, is confirmed.
+    pub(super) renew: Arc<Notify>,
     task: rt::Task<()>,
     /// What ends once its task ended, as many times as it is waited for.
     ended: Ended<oneshot::Receiver<()>>,
@@ -66,6 +68,8 @@ impl Drop for Watcher {
 pub(super) struct Running {
     shared: Arc<Shared>,
     subscription: u64,
+    /// What it reads, and its stream.
+    read: (Table, Watch),
     values: BoxStream<'static, Outcome>,
     _ended: oneshot::Sender<()>,
 }
@@ -91,15 +95,9 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
     let client = state.client.clone();
     let client = client.filter(|_| !state.shut_down && state.holds(&room_id, tab));
     let not_held = || ClientError::RoomClosed(room_id.clone());
-    let values = client.ok_or_else(not_held).and_then(|client| {
-        let table = client.handle(table.room_id).table(&table.name)?;
-        Ok(match watch {
-            Watch::Row(key) => rt::boxed(table.watch(&key).map(|row| row.map(Answer::Row))),
-            Watch::Rows(scan) => {
-                rt::boxed(table.watch_scan(&scan).map(|rows| rows.map(Answer::Rows)))
-            }
-        })
-    });
+    let read = (table, watch);
+    let values = client.ok_or_else(not_held);
+    let values = values.and_then(|client| stream(&client, &read));
     let values = match values {
         Ok(values) => values,
         Err(err) => {
@@ -108,12 +106,24 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
         }
     };
     let subscription = state.next_id();
-    let (watcher, start) = entered(shared, tab, room_id, subscription, values);
+    let (watcher, start) = entered(shared, tab, read, subscription, values);
     state.subscriptions.insert(subscription, (tab, watcher));
     drop(state);
     shared.reply(tab, id, Ok(Answer::Subscription(subscription)));
     // A subscription ended meanwhile does not take it.
     let _ = start.send(());
+}
+
+/// The stream of `read` in `client`, which subscribes now, before its first read.
+fn stream(
+    client: &ZemdbClient,
+    (table, watch): &(Table, Watch),
+) -> Result<BoxStream<'static, Outcome>, ClientError> {
+    let table = client.handle(table.room_id.clone()).table(&table.name)?;
+    Ok(match watch {
+        Watch::Row(key) => rt::boxed(table.watch(key).map(|row| row.map(Answer::Row))),
+        Watch::Rows(scan) => rt::boxed(table.watch_scan(scan).map(|rows| rows.map(Answer::Rows))),
+    })
 }
 
 impl State {
@@ -124,20 +134,22 @@ impl State {
     }
 }
 
-/// The subscription `subscription` of `tab` to `values` of `room_id`, with its task, which starts
+/// The subscription `subscription` of `tab` to `values` of `read`, with its task, which starts
 /// once what it gives besides is sent.
 pub(super) fn entered(
     shared: &Arc<Shared>,
     tab: u64,
-    room_id: RoomId,
+    read: (Table, Watch),
     subscription: u64,
     values: BoxStream<'static, Outcome>,
 ) -> (Watcher, oneshot::Sender<()>) {
     let ((start, started), (ended, end)) = (oneshot::channel(), oneshot::channel());
     let (close, closed) = oneshot::channel();
+    let (room_id, renew) = (read.0.room_id.clone(), Arc::new(Notify::new()));
     let running = Running {
         shared: Arc::clone(shared),
         subscription,
+        read,
         values,
         _ended: ended,
     };
@@ -146,19 +158,23 @@ pub(super) fn entered(
         confirm: None,
         cut: false,
         close: Some(close),
-        task: rt::spawn(run(running, tab, started, closed)),
+        renew: Arc::clone(&renew),
+        task: rt::spawn(run(running, tab, (started, closed), renew)),
         ended: end.shared(),
     };
     (watcher, start)
 }
 
 /// Publishes to `tab`, once `started`, each value of its subscription, once the tab confirmed the
-/// one before, and then the end of its stream, or of the subscription once `closed`.
+/// one before, and then the end of its stream, or of the subscription once `closed`. Once told to
+/// `renew`, it reads from a new stream of what it reads, which starts with its value now, if the
+/// client gives one: it takes it before it drops the old one, so that the facade counts one of
+/// them for `live` throughout.
 async fn run(
     mut running: Running,
     tab: u64,
-    started: oneshot::Receiver<()>,
-    closed: oneshot::Receiver<()>,
+    (started, closed): (oneshot::Receiver<()>, oneshot::Receiver<()>),
+    renew: Arc<Notify>,
 ) {
     let subscription = running.subscription;
     if started.await.is_err() {
@@ -175,6 +191,16 @@ async fn run(
         let value = tokio::select! {
             biased;
             () = &mut closed => None,
+            () = renew.notified() => {
+                let state = running.shared.state();
+                let client = state.client.as_ref().filter(|_| !state.shut_down);
+                let renewed = client.and_then(|client| stream(client, &running.read).ok());
+                drop(state);
+                if let Some(renewed) = renewed {
+                    drop(std::mem::replace(&mut running.values, renewed));
+                }
+                continue;
+            }
             value = running.values.next() => value,
         };
         let Some(value) = value else {

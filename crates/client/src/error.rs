@@ -80,7 +80,8 @@ pub enum ClientError {
     /// another cell, also of another room), or whose plaintext is not one value of the type of its
     /// column, as a member may write it. The read gives nothing, never a value made up; one that
     /// does not give that column reads the others. Its message names tables, columns and types,
-    /// never values.
+    /// never values. With the tabs of a directory, a subscription that gives it subscribes again
+    /// once a tab gives or removes the key of its room, and gives its value then.
     #[error("Decryption error: {0}")]
     Decryption(String),
 
@@ -107,10 +108,12 @@ pub enum ClientError {
     /// person or over another server, and the commands of its page that waited for it; once its
     /// leader went away, a command of the page that no tab served within 10 s, or that waited
     /// while the tab found a leader of another version, person or server; and a command of the
-    /// page past the most that wait for a tab that serves them (1024 commands, or 64 MiB). None of
-    /// them ran. Once its leader went away, also a command but a write or a discard that the tab
-    /// sent the leader and got no reply, which may have run, and the last value of a subscription
-    /// of the page. Its message says which.
+    /// page past the most that wait for a tab that serves them (1024 commands, or 64 MiB), also a
+    /// key, which the engine does not take. None of them ran. Once its leader went away, also a
+    /// command but a write or a discard that the tab sent the leader and got no reply, which may
+    /// have run; and, as its value, a subscription of the page, once the tab waited 10 s or found a
+    /// leader of another version, person or server, which lives on, and as its last value once a
+    /// leader serves the tab again. Its message says which.
     #[error("The directory of the client is in use, or no tab serves it: {0}")]
     InUse(String),
 }

@@ -358,6 +358,18 @@ impl Dispatcher {
         state.others_cut = true;
         state.cut(None)
     }
+
+    /// Subscribes again each subscription of `room_id`, of every tab, once the engine took a key
+    /// of the room or took it away: each with its id, from its value now, once its tab confirmed
+    /// its value in flight, if any.
+    pub(crate) fn renew(&self, room_id: &RoomId) {
+        let state = self.shared.state();
+        for (_, watcher) in state.subscriptions.values() {
+            if watcher.room_id == *room_id {
+                watcher.renew.notify_one();
+            }
+        }
+    }
 }
 
 impl Drop for Dispatcher {

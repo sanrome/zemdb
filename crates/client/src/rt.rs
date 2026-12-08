@@ -64,6 +64,20 @@ where
     Box::pin(stream)
 }
 
+/// Gives way once to the other tasks of the runtime: those that were ready run before the caller
+/// goes on, also on one thread.
+pub(crate) async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|context| {
+        if std::mem::replace(&mut yielded, true) {
+            return std::task::Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
 /// The monotonic instant of the timers of the client: Tokio's, which the paused clock of a test
 /// controls. [`now`] gives the current one.
 #[cfg(not(target_arch = "wasm32"))]

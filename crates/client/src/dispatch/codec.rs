@@ -25,7 +25,8 @@
 use bincode::Options;
 use zemdb_core::MAX_MESSAGE_SIZE;
 
-use super::{Command, Message};
+use super::{Answer, Command, Message};
+use crate::ClientError;
 
 /// The version of the protocol between the Workers of the tabs, whose messages carry the bytes of
 /// this codec: it goes up by hand whenever the bytes of any command or message change, so that
@@ -90,6 +91,17 @@ pub fn decode_command(bytes: &[u8], length: u64) -> Result<Command, Undecodable>
 pub fn encode_message(message: &Message) -> Vec<u8> {
     // `bincode` fails only for a sequence without a length, or past a limit: neither is here.
     options().serialize(message).unwrap_or_default()
+}
+
+/// The hash of 128 bits of `value`, a value of a subscription or the error of its read: the first
+/// 16 bytes of the BLAKE3 of its bytes, which it hashes as it encodes them.
+pub(super) fn digest(value: &Result<Answer, ClientError>) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    // `bincode` fails only for a sequence without a length, or past a limit: neither is here.
+    drop(options().serialize_into(&mut hasher, value));
+    let mut digest = [0; 16];
+    hasher.finalize_xof().fill(&mut digest);
+    digest
 }
 
 /// The message of `bytes`, or why it does not decode.

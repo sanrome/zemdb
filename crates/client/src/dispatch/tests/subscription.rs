@@ -42,12 +42,21 @@ fn room() -> RoomId {
     RoomId::new("room-a").unwrap()
 }
 
+/// What a subscription of `room` reads: the row of a key of its table.
+fn read() -> (Table, Watch) {
+    let table = Table {
+        room_id: room(),
+        name: "notes".to_string(),
+    };
+    (table, Watch::Row(crate::Key::new().with("number", 1)))
+}
+
 /// Enters a subscription of `tab` to `values` in `shared`, as a watch enters it, and gives its id
 /// and what starts its task.
 fn subscribed(shared: &Arc<Shared>, tab: u64, values: Vec<Outcome>) -> (u64, oneshot::Sender<()>) {
     let subscription = shared.state().next_id();
     let values = futures::stream::iter(values).boxed();
-    let (watcher, start) = entered(shared, tab, room(), subscription, values);
+    let (watcher, start) = entered(shared, tab, read(), subscription, values);
     shared
         .state()
         .subscriptions
@@ -178,7 +187,7 @@ async fn a_subscription_closed_ends_as_its_stream_once_its_value_in_flight_is_co
     let dropped = Arc::new(AtomicBool::new(false));
     let subscription = shared.state().next_id();
     let values = Told(Arc::clone(&dropped)).boxed();
-    let (watcher, start) = entered(shared, 1, room(), subscription, values);
+    let (watcher, start) = entered(shared, 1, read(), subscription, values);
     shared
         .state()
         .subscriptions
@@ -248,7 +257,7 @@ async fn the_end_of_a_subscription_comes_once_it_left_the_dispatcher_and_its_str
         let dropped = Arc::new(AtomicBool::new(false));
         let subscription = shared.state().next_id();
         let values = Told(Arc::clone(&dropped)).boxed();
-        let (watcher, start) = entered(shared, 1, room(), subscription, values);
+        let (watcher, start) = entered(shared, 1, read(), subscription, values);
         shared
             .state()
             .subscriptions
