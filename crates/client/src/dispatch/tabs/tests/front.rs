@@ -505,6 +505,25 @@ fn a_key_that_went_on_does_not_end_and_goes_to_the_engine_once_the_leader_went_a
 }
 
 #[test]
+fn a_removal_that_went_to_a_leader_leaves_no_mark_and_the_next_leader_does_not_get_it() {
+    let mut test = Test::new();
+    let room_a = room("room-a");
+    // With a leader, a key of A and then its removal go on, and the tab gives each back: the
+    // removal takes A out of the registry, and leaves no mark of it.
+    let keyed = test.send(Request::Key(room_a.clone())).unwrap();
+    assert_eq!(test.front.key(keyed), Some(room_a.clone()));
+    let removed = test.send(Request::RemoveKey(room_a.clone())).unwrap();
+    assert_eq!(test.front.key(removed), Some(room_a.clone()));
+    assert!(test.front.state().keys.is_empty());
+    // The leader goes away, and once another serves the tab, the removal does not go to it again:
+    // it could take out a key of A that the leader that went away got since, from another tab.
+    test.front.alone(true);
+    let restored = test.front.found();
+    let restored = restored.into_iter().map(|(request, ())| request);
+    assert_eq!(restored.collect::<Vec<_>>(), []);
+}
+
+#[test]
 fn without_a_leader_a_key_that_comes_while_the_front_gives_those_of_its_room_waits_for_them() {
     // A front whose page, once it gets the reply of the first key of A that the front gives,
     // sends another key of A, as it may with several threads while the front gives the keys that

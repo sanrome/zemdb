@@ -78,7 +78,8 @@ struct State<B> {
     rooms: HashSet<RoomId>,
     modes: HashMap<RoomId, Freshness>,
     /// The keys that the engine took from the page, by their rooms, and `None` for a room whose
-    /// key it removed without a leader, until a leader gets the removal.
+    /// `RemoveKey` it gave without a leader, in place of its key or of none, until a leader gets
+    /// the removal.
     keys: HashMap<RoomId, Option<B>>,
     subscriptions: HashMap<u64, Subscription>,
     /// The ids of the subscriptions, by those of the leader.

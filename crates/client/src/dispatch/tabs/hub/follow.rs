@@ -454,7 +454,9 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 return None;
             }
             if lead {
-                // Its modes go first: its engine has its keys, and none that it removed.
+                // Its modes go first, before what waited, whose keys each give way once: an open
+                // that waited could end before them. Its engine has its keys, and none that it
+                // removed.
                 for (request, _) in self.found() {
                     if let Request::Room(..) = request {
                         self.dispatch(PAGE, 0, request);
