@@ -15,6 +15,7 @@ mod fetch;
 mod files;
 mod handles;
 mod js;
+mod leader;
 mod lock;
 mod opfs;
 mod reload;

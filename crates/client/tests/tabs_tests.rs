@@ -3625,7 +3625,9 @@ async fn three_tabs(seed: u64) {
     assert_eq!(opened, Ok(Answer::ClientId(platform.opened().client_id())));
     assert_eq!(leading.reply(asking).await, opened);
     // Two tabs that follow it, whose platforms wait in the queue of the lock: their `ClientId`
-    // while their open is in flight waits, and gives the id of the leader.
+    // while their open is in flight waits, and gives the id of the leader. Their questions say
+    // their ids.
+    let mut questions = Recorder::new(&browser, &[DIRECTORY.to_string()]);
     let (mut pages, mut followers) = (vec![leading], Vec::new());
     for _ in 0..2 {
         let (dir, queued) = (tempdir().unwrap(), Queued::new(&transport, false));
@@ -3687,7 +3689,24 @@ async fn three_tabs(seed: u64) {
     }
     quiet(&browser).await;
     // Nothing waits unread in a channel: a tab that follows reads that of the directory too, and
-    // that of its leader, where the other tabs that follow send their commands.
+    // opens that of its leader only to send, so what the other tabs that follow send the leader
+    // does not come to it.
+    questions.take(&browser).await;
+    assert_eq!(browser.unread(), []);
+    // What another tab sends through the channel of a tab that follows, as another leader would,
+    // waits in no channel either: the leader opened those of the tabs it serves only to send.
+    let other = browser.tab();
+    for asked in questions.of(DIRECTORY) {
+        let sender = other.sender(&tab_name(&asked.from)).unwrap();
+        sender.send(b"zmtb", 0).unwrap();
+    }
+    // With threads, the task of a tab that follows may take a few rounds to read its channel.
+    for _ in 0..100 {
+        quiet(&browser).await;
+        if browser.unread().is_empty() {
+            break;
+        }
+    }
     assert_eq!(browser.unread(), []);
     for page in &mut pages {
         page.came();
@@ -3759,6 +3778,7 @@ fn an_open_with_a_leader_of_another_version_person_or_server_is_in_use_at_once_a
             let browser = TestBrowser::new(seeded(seed));
             let leader = enter(&browser, LEADING[0]).await;
             let got = fake_leader(leader, answered, Some(Duration::ZERO), "bob#1");
+            let mut to_leader = Recorder::new(&browser, &[tab_name(&LEADING)]);
             let (worker, dir) = (browser.tab(), tempdir().unwrap());
             let queued = Queued::new(&TestServer::new().transport(), false);
             let (mut page, _tab) = page_of_a_tab(&worker, queued.clone());
@@ -3776,10 +3796,13 @@ fn an_open_with_a_leader_of_another_version_person_or_server_is_in_use_at_once_a
                 start.elapsed()
             );
             assert_eq!(page.reply(asking).await, opened);
-            // It sent the leader nothing but its question, and left the directory and the queue
-            // of the lock.
+            // It sent the leader nothing but its question, through the channel of the directory:
+            // nothing through that of the leader, a command or not. And it left the directory and
+            // the queue of the lock.
             let_go(&browser, &worker).await;
             assert_eq!(*got.lock().unwrap(), []);
+            to_leader.take(&browser).await;
+            assert_eq!(to_leader.log, []);
             assert!(queued.was_cut() && !queued.opened_one());
         }
     });

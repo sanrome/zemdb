@@ -10,7 +10,8 @@
 //! module panicked, an entry point that takes no message and posts nothing.
 
 use super::*;
-use crate::dispatch::{Command, Table, TableCall};
+use crate::dispatch::{Answer, Command, Request, Table, TableCall};
+use crate::rt;
 use crate::{Key, Row, Scan};
 use js_sys::{Function, Object, Reflect};
 use std::cell::RefCell;
@@ -485,14 +486,14 @@ async fn once_the_module_panicked_the_entry_point_takes_nothing_and_posts_nothin
     let platform = Browser {
         crypto: Arc::clone(&crypto),
     };
-    let posting = scope.clone();
+    let (posting, keys) = (scope.clone(), Arc::clone(&crypto) as Arc<dyn Keys<JsValue>>);
+    let publish = move |message| post(&posting, &message);
     let entry = Entry {
-        dispatcher: Dispatcher::new(platform, move |message| post(&posting, &message)),
-        crypto: Arc::clone(&crypto),
+        tab: Tab::new(BrowserTabs, keys, platform, names, publish),
         scope: scope.clone(),
     };
-    // A command of a key, which the entry point takes without the dispatcher: what it took shows
-    // in the rooms of the engine.
+    // A command of a key, which the front of the tab gives the engine in a later turn, and
+    // answers: what it took shows in the rooms of the engine.
     let key_of = |room: &str| {
         let command = command_of(Request::Key(RoomId::new(room).unwrap()));
         Array::of2(&buffer(&command), &key).into()
@@ -504,10 +505,16 @@ async fn once_the_module_panicked_the_entry_point_takes_nothing_and_posts_nothin
     });
     entry.take(&key_of("room-before"));
     post(&scope, &reply);
+    let deadline = rt::now() + std::time::Duration::from_secs(2);
+    while posted.count() < 2 && rt::now() < deadline {
+        rt::sleep(std::time::Duration::from_millis(5)).await;
+    }
     assert_eq!(posted.count(), 2);
     PANICKED.store(true, Ordering::SeqCst);
     entry.take(&key_of("room-after"));
     post(&scope, &reply);
+    // What the tab would do with it, in a later turn.
+    rt::sleep(std::time::Duration::from_millis(50)).await;
     PANICKED.store(false, Ordering::SeqCst);
     assert_eq!(posted.count(), 2);
     let rooms = format!("{crypto:?}");

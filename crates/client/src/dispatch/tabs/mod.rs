@@ -5,10 +5,12 @@
 //! whose hub serves the other tabs ([`Hub`]), and the search of a tab for it ([`Search`]).
 //!
 //! None of it depends on the browser: in the browser the channels are `BroadcastChannel`s and the
-//! locks are Web Locks, and natively the tests run them in memory, so the protocol runs and is
-//! tested natively too. What goes next to a message, in the browser the `CryptoKey` of a command
-//! of a key, is a parameter of the traits (`B`): a `JsValue` there.
+//! locks are Web Locks (`browser`), and natively the tests run them in memory, so the protocol
+//! runs and is tested natively too. What goes next to a message, in the browser the `CryptoKey`
+//! of a command of a key, is a parameter of the traits (`B`): a `JsValue` there.
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
 mod front;
 mod hub;
 mod message;
@@ -25,6 +27,9 @@ pub use message::{
 };
 pub use search::{Found, Search};
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) use browser::BrowserTabs;
+
 use crate::{ClientConcurrencyBounds, ClientError};
 
 /// What opens the channels of a Worker by their names, as `new BroadcastChannel(name)` does in
@@ -36,6 +41,10 @@ pub trait Channels<B>: ClientConcurrencyBounds {
     /// Opens a channel of `name`: from now on it receives what any other channel of the name,
     /// of any Worker of the origin, sends.
     fn open(&self, name: &str) -> Result<Self::Channel, ClientError>;
+
+    /// Opens a channel of `name` only to send: nothing comes to it, so it keeps nothing, and its
+    /// `receive` never ends (in the browser, a `BroadcastChannel` that nothing listens to).
+    fn sender(&self, name: &str) -> Result<Self::Channel, ClientError>;
 }
 
 /// A channel open by its name, as a `BroadcastChannel` of the browser: what it sends goes to every

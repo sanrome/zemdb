@@ -67,6 +67,34 @@ impl FetchTransportConfig {
             max_streams: 2,
         }
     }
+
+    /// The URL of the server as the transport takes it, resolved against the location of the
+    /// global scope and without the `/` at its end: `Config` for a configuration that cannot work,
+    /// as [`FetchTransport::new`] says.
+    pub(crate) fn server(&self) -> Result<String, ClientError> {
+        let invalid = |reason: &str| ClientError::Config(format!("{reason}: {}", self.url));
+        let base = LOCATION.with(Location::href);
+        let url =
+            Url::new_with_base(&self.url, &base).map_err(|_| invalid("Invalid server URL"))?;
+        if !matches!(url.protocol().as_str(), "http:" | "https:") {
+            return Err(invalid("The server URL is not http:// or https://"));
+        }
+        if !url.username().is_empty() || !url.password().is_empty() {
+            return Err(invalid("The server URL has a user"));
+        }
+        // Parsed, a `?` or a `#` is only the start of a query or a fragment, also an empty one.
+        let href = url.href();
+        if href.contains(['?', '#']) {
+            return Err(invalid("The server URL has a query or a fragment"));
+        }
+        if self.idle_timeout.is_zero() || self.max_streams == 0 {
+            return Err(ClientError::Config(
+                "The idle timeout and the event streams of the transport must be above zero"
+                    .to_string(),
+            ));
+        }
+        Ok(href.trim_end_matches('/').to_string())
+    }
 }
 
 /// The transport of a client in the browser: each message is the body of a `POST` to its Data
@@ -105,29 +133,8 @@ impl FetchTransport {
     /// has a user, a query or a fragment, an idle timeout at zero, or `max_streams` at zero is
     /// `Config`. A relative URL is resolved here, against the location of the global scope.
     pub fn new(config: FetchTransportConfig) -> Result<Self, ClientError> {
-        let invalid = |reason: &str| ClientError::Config(format!("{reason}: {}", config.url));
-        let base = LOCATION.with(Location::href);
-        let url =
-            Url::new_with_base(&config.url, &base).map_err(|_| invalid("Invalid server URL"))?;
-        if !matches!(url.protocol().as_str(), "http:" | "https:") {
-            return Err(invalid("The server URL is not http:// or https://"));
-        }
-        if !url.username().is_empty() || !url.password().is_empty() {
-            return Err(invalid("The server URL has a user"));
-        }
-        // Parsed, a `?` or a `#` is only the start of a query or a fragment, also an empty one.
-        let href = url.href();
-        if href.contains(['?', '#']) {
-            return Err(invalid("The server URL has a query or a fragment"));
-        }
-        if config.idle_timeout.is_zero() || config.max_streams == 0 {
-            return Err(ClientError::Config(
-                "The idle timeout and the event streams of the transport must be above zero"
-                    .to_string(),
-            ));
-        }
         Ok(Self {
-            url: href.trim_end_matches('/').to_string(),
+            url: config.server()?,
             idle_timeout: config.idle_timeout.min(NEVER),
             max_streams: config.max_streams,
             streams: Rc::default(),

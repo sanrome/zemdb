@@ -3,7 +3,8 @@
 //! scope (`navigator.locks`, of the Worker or of the page), named after the directory, which the
 //! store holds while it is open: the browser releases it once the store closes, once it is
 //! dropped, and once its Worker ends. Natively it is nothing: the lock of `client.lock`, which the
-//! system releases with the process, is the lock of the directory.
+//! system releases with the process, is the lock of the directory. In WebAssembly, its request of a
+//! Web Lock by its name and its mode is that of the locks of the tabs too (`request`).
 
 /// The lock of a directory, natively: nothing.
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,7 +30,7 @@ pub(crate) async fn lock(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use browser::{lock, DirectoryLock};
+pub(crate) use browser::{lock, name, request, DirectoryLock};
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -76,17 +77,17 @@ mod browser {
     /// them, joined by `/`. So every way of writing a directory gives its lock one name, and two
     /// directories two names; a path that the layer refuses is refused here, before anything is
     /// touched. The name must not change between versions of the client, or two of them would
-    /// open a directory at once.
-    pub(super) fn name(dir: &Path) -> io::Result<String> {
+    /// open a directory at once. The channel of the tabs of the directory has this name too.
+    pub(crate) fn name(dir: &Path) -> io::Result<String> {
         Ok(format!(
             "zemdb:{}",
             OpfsFiles::directory_names(dir)?.join("/")
         ))
     }
 
-    /// A request of the lock of a directory: once dropped, it is taken out of the queue of the
-    /// lock if it still waits there, and the lock is released if it was granted, now or once it
-    /// is.
+    /// A request of a Web Lock, that of a directory or that of a tab ([`request`]): once dropped,
+    /// it is taken out of the queue of the lock if it still waits there, and the lock is released
+    /// if it was granted, now or once it is.
     #[derive(Debug)]
     pub(crate) struct DirectoryLock {
         /// Resolves the promise that the callback of the lock gives the browser, which releases
@@ -129,24 +130,20 @@ mod browser {
         move |err| io::Error::other(format!("{what}: {}", describe(&err)))
     }
 
-    /// Takes the lock of `dir`, exclusive, and gives it with the instant it was granted. If
-    /// another holds it, the error of a taken store, at once, or, if `wait`, once the other
-    /// releases it, in the order of the queue of the lock. Once `cut` ends before the lock came,
-    /// the request leaves the queue (or releases the lock it got meanwhile), and once it settled,
-    /// the error of a taken store: a lock that came first, also in the poll in which `cut` ends,
-    /// is taken, and told to `on_locked`.
+    /// Asks for the Web Lock `name`, in shared mode if `shared` and exclusive if not: the request,
+    /// and what tells whether the lock came, `false` at once if another holds it and the request
+    /// does not `wait` (`ifAvailable`), or how the request failed. One that waits, in the order of
+    /// the queue of the lock, leaves the queue once it is dropped (with its `AbortSignal`).
     ///
     /// The browser may call the callback of the request until the request settles, also once
-    /// this future is dropped: a task keeps the callback until then, and the request settles once
-    /// the lock it got is released, or once it is taken out of the queue, which dropping the lock
-    /// does. A lock granted to a request that was dropped is released at once.
-    pub(crate) async fn lock(
-        dir: &Path,
+    /// what tells is dropped: a task keeps the callback until then, and the request settles once
+    /// the lock it got is released, or once it is taken out of the queue, which dropping the
+    /// request does. A lock granted to a request that was dropped is released at once.
+    pub(crate) fn request(
+        name: &str,
+        shared: bool,
         wait: bool,
-        cut: Option<Cut>,
-        on_locked: Option<Granted>,
-    ) -> io::Result<(DirectoryLock, Option<rt::Instant>)> {
-        let name = name(dir)?;
+    ) -> io::Result<(DirectoryLock, oneshot::Receiver<io::Result<bool>>)> {
         let mut release = None;
         let held = Promise::new(&mut |resolve, _| release = Some(resolve));
         let abort = match wait {
@@ -178,11 +175,14 @@ mod browser {
             None => ("ifAvailable", JsValue::TRUE),
         };
         set(key, &value).map_err(failed(key))?;
+        if shared {
+            set("mode", &"shared".into()).map_err(failed("mode"))?;
+        }
         let navigator = Reflect::get(&js_sys::global(), &"navigator".into());
         let locks = navigator.and_then(|navigator| Reflect::get(&navigator, &"locks".into()));
         let locks: LockManager = locks.map_err(failed("navigator.locks"))?.unchecked_into();
         let callable = callback.as_ref().unchecked_ref();
-        let request = locks.request(&name, &options, callable);
+        let request = locks.request(name, &options, callable);
         let request = request.map_err(failed("navigator.locks.request"))?;
         rt::spawn(async move {
             let settled = JsFuture::from(request).await;
@@ -192,6 +192,22 @@ mod browser {
             }
             drop((callback, ended.send(())));
         });
+        Ok((lock, answer))
+    }
+
+    /// Takes the lock of `dir`, exclusive, and gives it with the instant it was granted. If
+    /// another holds it, the error of a taken store, at once, or, if `wait`, once the other
+    /// releases it, in the order of the queue of the lock. Once `cut` ends before the lock came,
+    /// the request leaves the queue (or releases the lock it got meanwhile), and once it settled,
+    /// the error of a taken store: a lock that came first, also in the poll in which `cut` ends,
+    /// is taken, and told to `on_locked`.
+    pub(crate) async fn lock(
+        dir: &Path,
+        wait: bool,
+        cut: Option<Cut>,
+        on_locked: Option<Granted>,
+    ) -> io::Result<(DirectoryLock, Option<rt::Instant>)> {
+        let (lock, answer) = request(&name(dir)?, false, wait)?;
         let answer = match cut {
             Some(cut) => match future::select(answer, pin!(cut.ended())).await {
                 Either::Left((answer, _)) => answer,

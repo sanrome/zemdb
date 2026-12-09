@@ -182,7 +182,8 @@ export const suites = {
   // several in flight, also before the module of the Worker is ready; what does not decode; a
   // `watch`, one value at a time; the key of a room next to its command; the token of the page; a
   // panic, which closes the Worker, and an allocation that fails, which the page terminates, while
-  // another Worker waits for the directory; and a shutdown while the open waits for it.
+  // another Worker follows it; and a shutdown of a follower, and of an open that waits for a
+  // directory that no tab serves.
   worker: [
     { run: 'worker_commands' },
     { run: 'worker_undecodable' },
@@ -192,6 +193,25 @@ export const suites = {
     { run: 'worker_panic' },
     { run: 'worker_alloc' },
     { run: 'worker_shutdown_waiting' },
+  ],
+  // The tabs of a directory, each a Worker of the SDK that the page starts as in `worker`: the
+  // first holds the directory and serves the others, which follow it through the channels and the
+  // locks of the browser. A tab that finds the leader, and reads, writes and watches through it
+  // without touching the OPFS; the server of a leader and of its followers, written in other
+  // ways; three tabs, each with what is its own, and a write of a follower that the leader
+  // retries; followers of another person, server or version of the protocol; a follower that
+  // shuts down, or terminates, with a write in flight; a key behind a write that waits for a
+  // leader; a key of a follower that encrypts in the leader; and a `watch` of a follower whose key
+  // the leader gives and removes.
+  leader: [
+    { run: 'leader_follow' },
+    { run: 'leader_server' },
+    { run: 'leader_three' },
+    { run: 'leader_incompatible' },
+    { run: 'leader_close' },
+    { run: 'leader_key_behind' },
+    { run: 'leader_clear' },
+    { run: 'leader_watch_decryption' },
   ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
@@ -216,5 +236,5 @@ export const suites = {
 // The suites of a page whose URL names none.
 export const defaults = [
   'reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch', 'lock', 'crypto',
-  'worker',
+  'worker', 'leader',
 ];

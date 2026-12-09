@@ -14,6 +14,8 @@
 //! shared mode once per agent. A channel gives of each message the bytes that the reader of the
 //! browser copies of it ([`tab_message_reads`]).
 //!
+//! A channel open only to send ([`Channels::sender`]) receives nothing.
+//!
 //! A test that fails with one seed of its generator fails again with it as long as it runs on a
 //! runtime of one thread (`current_thread`, as `#[tokio::test]`), without real I/O nor the real
 //! clock deciding what runs, and creates its origin within that runtime: [`TestBrowser::new`]
@@ -161,11 +163,12 @@ struct Origin<B> {
     queued: Arc<Notify>,
 }
 
-/// A channel open: its name, its agent, what came to it and the test did not take yet, and what
-/// wakes the test that waits for it.
+/// A channel open: its name, its agent, whether it receives (not one only to send), what came to
+/// it and the test did not take yet, and what wakes the test that waits for it.
 struct Open<B> {
     name: String,
     agent: u64,
+    listens: bool,
     queue: VecDeque<Received<B>>,
     arrived: Arc<Notify>,
 }
@@ -419,10 +422,9 @@ impl<B> TestTab<B> {
     }
 }
 
-impl<B: Clone + Send + 'static> Channels<B> for TestTab<B> {
-    type Channel = TestChannel<B>;
-
-    fn open(&self, name: &str) -> Result<TestChannel<B>, ClientError> {
+impl<B> TestTab<B> {
+    /// Opens a channel of `name`, which receives if it `listens`.
+    fn channel(&self, name: &str, listens: bool) -> Result<TestChannel<B>, ClientError> {
         let mut origin = lock(&self.origin);
         if origin.ended.contains(&self.agent) {
             return Err(ClientError::Config("The Worker ended".to_string()));
@@ -432,6 +434,7 @@ impl<B: Clone + Send + 'static> Channels<B> for TestTab<B> {
         let open = Open {
             name: name.to_string(),
             agent: self.agent,
+            listens,
             queue: VecDeque::new(),
             arrived: Arc::clone(&arrived),
         };
@@ -441,6 +444,18 @@ impl<B: Clone + Send + 'static> Channels<B> for TestTab<B> {
             id,
             arrived,
         })
+    }
+}
+
+impl<B: Clone + Send + 'static> Channels<B> for TestTab<B> {
+    type Channel = TestChannel<B>;
+
+    fn open(&self, name: &str) -> Result<TestChannel<B>, ClientError> {
+        self.channel(name, true)
+    }
+
+    fn sender(&self, name: &str) -> Result<TestChannel<B>, ClientError> {
+        self.channel(name, false)
     }
 }
 
@@ -498,7 +513,7 @@ impl<B: Clone + Send + 'static> Channel<B> for TestChannel<B> {
         let length = message.len() as u64;
         let reads = tab_message_reads(message, length).min(length) as usize;
         let to = origin.channels.iter();
-        let to = to.filter(|(id, open)| **id != self.id && open.name == name);
+        let to = to.filter(|(id, open)| **id != self.id && open.listens && open.name == name);
         let to = to.map(|(id, _)| *id).collect::<Vec<_>>();
         for receiver in to {
             let wire = origin.wires.entry((self.id, receiver)).or_default();

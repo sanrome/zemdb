@@ -17,8 +17,9 @@
 //! a key that is not extractable, generated in the page, encrypts and decrypts in the Worker, and
 //! no request carries the plaintext; the client waits for the token of the page; a panic closes
 //! the Worker, and an allocation that fails reaches the page, which terminates it: the other
-//! Worker, which waited for the directory, opens the room with what was applied; and a shutdown of
-//! a Worker whose open waits for the directory replies without waiting for the other.
+//! Worker, which followed it, sees it go, holds the directory and opens the room with what was
+//! applied; and a Worker that follows another, or whose open waits for a directory that no tab
+//! serves, shuts down without waiting for the other.
 //!
 //! Each interval that a step bounds has the wide margin of the suite `client` ([`LATE_MS`]), and
 //! each step fails if it does not end within [`LIMIT_MS`].
@@ -33,6 +34,8 @@ use crate::crypto::{
 use crate::fetch::fail;
 use crate::files::{check, layer};
 use crate::js::{failed, now, sleep, within};
+use crate::leader::Listener;
+use crate::lock::take_lock;
 use crate::server::harness;
 use js_sys::{Array, ArrayBuffer, Function, Promise, Reflect, Uint8Array};
 use serde_json::json;
@@ -59,13 +62,13 @@ use zemdb_storage::files::{OpfsFile, OpfsFiles, RoomFile, RoomFiles};
 const LIMIT_MS: i32 = 20_000;
 
 /// The longest a step waits for a reply, a notice or an error of a Worker, in milliseconds.
-const WAIT_MS: f64 = 10_000.0;
+pub(crate) const WAIT_MS: f64 = 10_000.0;
 
 /// How long a step waits for what must not come, in milliseconds.
-const QUIET_MS: i32 = 300;
+pub(crate) const QUIET_MS: i32 = 300;
 
 /// The tab of the page.
-const TAB: u64 = 1;
+pub(crate) const TAB: u64 = 1;
 
 /// The entry point of the Worker of the SDK, in the Worker that `www/sdk-worker.js` starts: it
 /// takes the messages that came before, `early`, and then each message of its page.
@@ -152,6 +155,8 @@ pub fn sdk_worker_alloc() {
 /// What came from a Worker of the SDK, each with the order in which it came and when.
 #[derive(Default)]
 struct Inbox {
+    /// The id of the first command of the page: a reply to an id before it is not of the page.
+    first: u64,
     /// How many things came.
     came: u64,
     /// The replies, by the id of their command.
@@ -180,7 +185,9 @@ impl Inbox {
             return self.after_error.push(format!("{message:?}"));
         }
         match message {
-            Ok(Message::Reply(reply)) if reply.tab == TAB && (1..=sent).contains(&reply.id) => {
+            Ok(Message::Reply(reply))
+                if reply.tab == TAB && (self.first.max(1)..=sent).contains(&reply.id) =>
+            {
                 let entry = (self.came, at, reply.result);
                 if let Some(again) = self.replies.insert(reply.id, entry) {
                     self.strays
@@ -209,7 +216,7 @@ fn tab_of(notice: &Notice) -> u64 {
 
 /// A Worker of the SDK, which the step starts as a page does, and talks to only by `postMessage`.
 /// Dropping it terminates it.
-struct Sdk {
+pub(crate) struct Sdk {
     worker: Worker,
     /// The id of the last command it was sent.
     last: Rc<Cell<u64>>,
@@ -239,7 +246,7 @@ impl Sdk {
     /// Starts a Worker of the SDK. The page terminates it on its `error` event if `terminates`,
     /// and answers each request of a token of the Worker with a token of the test server if
     /// `tokens`; a request that it does not answer stays with the notices.
-    fn start(terminates: bool, tokens: bool) -> Result<Self, JsError> {
+    pub(crate) fn start(terminates: bool, tokens: bool) -> Result<Self, JsError> {
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
         let worker = Worker::new_with_options("sdk-worker.js", &options);
@@ -286,6 +293,27 @@ impl Sdk {
         })
     }
 
+    /// The Worker, whose page gives its commands the ids from `first` on: a reply to an id of
+    /// another page is not of this one.
+    pub(crate) fn ids_from(self, first: u64) -> Self {
+        self.inbox.borrow_mut().first = first;
+        self.last.set(first - 1);
+        self
+    }
+
+    /// How many calls to the API of the OPFS the Worker made so far, by their names, as the layer
+    /// of its script that counts them says (`www/sdk-worker.js`).
+    pub(crate) async fn touched(&self) -> Result<HashMap<String, u64>, JsError> {
+        self.inbox
+            .borrow_mut()
+            .strings
+            .retain(|string| !string.starts_with("touched: "));
+        self.post_raw(&"touched".into(), &Array::new())?;
+        let touched = self.string("touched: ").await?;
+        let counts = serde_json::from_str(&touched["touched: ".len()..]);
+        counts.map_err(|err| fail(format!("{touched}: {err}")))
+    }
+
     /// A new id of a command.
     fn next(&self) -> u64 {
         self.last.set(self.last.get() + 1);
@@ -293,26 +321,29 @@ impl Sdk {
     }
 
     /// Sends `request`: the id of its command.
-    fn send(&self, request: Request) -> Result<u64, JsError> {
+    pub(crate) fn send(&self, request: Request) -> Result<u64, JsError> {
         self.send_with(request, &JsValue::UNDEFINED)
     }
 
     /// Sends `request` with `beside` next to it: the id of its command.
-    fn send_with(&self, request: Request, beside: &JsValue) -> Result<u64, JsError> {
+    pub(crate) fn send_with(&self, request: Request, beside: &JsValue) -> Result<u64, JsError> {
         let id = self.next();
         post(&self.worker, id, request, beside)?;
         Ok(id)
     }
 
     /// Posts `data`, which is not a command, transferring `transfer`.
-    fn post_raw(&self, data: &JsValue, transfer: &Array) -> Result<(), JsError> {
+    pub(crate) fn post_raw(&self, data: &JsValue, transfer: &Array) -> Result<(), JsError> {
         let posted = self.worker.post_message_with_transfer(data, transfer);
         posted.map_err(failed("postMessage"))
     }
 
     /// The reply to the command `id`, with the order in which it came and when, within
     /// [`WAIT_MS`].
-    async fn reply(&self, id: u64) -> Result<(u64, f64, Result<Answer, ClientError>), JsError> {
+    pub(crate) async fn reply(
+        &self,
+        id: u64,
+    ) -> Result<(u64, f64, Result<Answer, ClientError>), JsError> {
         let deadline = now()? + WAIT_MS;
         loop {
             if let Some(reply) = self.inbox.borrow_mut().replies.remove(&id) {
@@ -327,25 +358,28 @@ impl Sdk {
     }
 
     /// What `request` gives.
-    async fn call(&self, request: Request) -> Result<Result<Answer, ClientError>, JsError> {
+    pub(crate) async fn call(
+        &self,
+        request: Request,
+    ) -> Result<Result<Answer, ClientError>, JsError> {
         let id = self.send(request)?;
         Ok(self.reply(id).await?.2)
     }
 
     /// What `request` gives, which has to be `Ok`.
-    async fn ok(&self, request: Request) -> Result<Answer, JsError> {
+    pub(crate) async fn ok(&self, request: Request) -> Result<Answer, JsError> {
         let what = format!("{request:?}");
         let answer = self.call(request).await?;
         answer.map_err(|err| fail(format!("{what} gave {err:?}")))
     }
 
     /// Whether the reply to the command `id` came.
-    fn replied(&self, id: u64) -> bool {
+    pub(crate) fn replied(&self, id: u64) -> bool {
         self.inbox.borrow().replies.contains_key(&id)
     }
 
     /// The next notice, with the order in which it came and when, within [`WAIT_MS`].
-    async fn notice(&self) -> Result<(u64, f64, Notice), JsError> {
+    pub(crate) async fn notice(&self) -> Result<(u64, f64, Notice), JsError> {
         let deadline = now()? + WAIT_MS;
         loop {
             if let Some(notice) = self.inbox.borrow_mut().notices.pop_front() {
@@ -357,7 +391,7 @@ impl Sdk {
     }
 
     /// Whether no notice comes within [`QUIET_MS`].
-    async fn no_notice(&self) -> Result<bool, JsError> {
+    pub(crate) async fn no_notice(&self) -> Result<bool, JsError> {
         sleep(QUIET_MS).await?;
         Ok(self.inbox.borrow().notices.is_empty())
     }
@@ -374,13 +408,13 @@ impl Sdk {
         }
     }
 
-    fn errors(&self) -> Vec<(f64, String)> {
+    pub(crate) fn errors(&self) -> Vec<(f64, String)> {
         self.inbox.borrow().errors.clone()
     }
 
     /// The first string that the script of the Worker posted that starts with `start`, within
     /// [`WAIT_MS`].
-    async fn string(&self, start: &str) -> Result<String, JsError> {
+    pub(crate) async fn string(&self, start: &str) -> Result<String, JsError> {
         let deadline = now()? + WAIT_MS;
         loop {
             let strings = self.inbox.borrow().strings.clone();
@@ -402,7 +436,7 @@ impl Sdk {
     }
 
     /// What came that is not a reply to a command nor a notice of the page: none, or it fails.
-    fn no_strays(&self) -> Result<(), JsError> {
+    pub(crate) fn no_strays(&self) -> Result<(), JsError> {
         let strays = self.inbox.borrow().strays.clone();
         check(strays.is_empty(), || {
             format!("the Worker posted {strays:?}")
@@ -448,19 +482,19 @@ async fn token_of(client_id: &str, room_id: &str) -> Result<String, JsError> {
 }
 
 /// The directory of the scenario `name` of the run, relative to the root of the OPFS.
-fn directory(run: &str, name: &str) -> String {
+pub(crate) fn directory(run: &str, name: &str) -> String {
     format!("harness/worker-{run}/{name}")
 }
 
 /// The room `name` of the run, with the schema of the suite `crypto`.
-async fn create_room(run: &str, name: &str) -> Result<RoomId, JsError> {
+pub(crate) async fn create_room(run: &str, name: &str) -> Result<RoomId, JsError> {
     declare(&format!("w-{run}-{name}"), json!({}), &[201]).await
 }
 
 /// The configuration of the client of the scenario `name` of the run, over `server`, in `Manual`
 /// with its heartbeat every 59 s, so that nothing of it competes with what the steps look at;
 /// whether its open waits for the directory, `share`.
-fn config(run: &str, name: &str, server: &str, share: bool) -> DispatchConfig {
+pub(crate) fn config(run: &str, name: &str, server: &str, share: bool) -> DispatchConfig {
     let mut client = ClientConfig::new("harness");
     client.freshness = Freshness::Manual;
     client.heartbeat_interval = Duration::from_secs(59);
@@ -471,44 +505,44 @@ fn config(run: &str, name: &str, server: &str, share: bool) -> DispatchConfig {
     }
 }
 
-fn open(config: DispatchConfig) -> Request {
+pub(crate) fn open(config: DispatchConfig) -> Request {
     Request::Open(Box::new(config))
 }
 
-fn users(room_id: &RoomId) -> Table {
+pub(crate) fn users(room_id: &RoomId) -> Table {
     Table {
         room_id: room_id.clone(),
         name: "users".to_string(),
     }
 }
 
-fn on_users(room_id: &RoomId, call: TableCall) -> Request {
+pub(crate) fn on_users(room_id: &RoomId, call: TableCall) -> Request {
     Request::Table(users(room_id), call)
 }
 
-fn secrets(room_id: &RoomId) -> Table {
+pub(crate) fn secrets(room_id: &RoomId) -> Table {
     Table {
         room_id: room_id.clone(),
         name: TABLE.to_string(),
     }
 }
 
-fn on_room(room_id: &RoomId, call: RoomCall) -> Request {
+pub(crate) fn on_room(room_id: &RoomId, call: RoomCall) -> Request {
     Request::Room(room_id.clone(), call)
 }
 
-fn user(id: i64) -> Row {
+pub(crate) fn user(id: i64) -> Row {
     Row::new()
         .with("id", Value::Int(id))
         .with("name", Value::from(format!("user {id}").as_str()))
 }
 
-fn user_key(id: i64) -> Key {
+pub(crate) fn user_key(id: i64) -> Key {
     Key::new().with("id", Value::Int(id))
 }
 
 /// The ids of the rows of the table `users` that a `scan` gives.
-fn ids(answer: &Answer) -> Result<Vec<i64>, JsError> {
+pub(crate) fn ids(answer: &Answer) -> Result<Vec<i64>, JsError> {
     let Answer::Rows(rows) = answer else {
         return Err(fail(format!("{answer:?} is not rows")));
     };
@@ -531,7 +565,12 @@ async fn opened(sdk: &Sdk, config: DispatchConfig, room_id: &RoomId) -> Result<(
 
 /// How many requests of the lock `name` the browser holds, and how many wait in its queue, as
 /// `navigator.locks.query()` says: of every Worker of the origin.
-async fn locks(name: &str) -> Result<(usize, usize), JsError> {
+pub(crate) async fn locks(name: &str) -> Result<(usize, usize), JsError> {
+    locks_of(|of| of == name).await
+}
+
+/// As [`locks`], of the locks whose names `of` takes.
+pub(crate) async fn locks_of(of: impl Fn(&str) -> bool) -> Result<(usize, usize), JsError> {
     let navigator = Reflect::get(&js_sys::global(), &"navigator".into());
     let locks = navigator.and_then(|navigator| Reflect::get(&navigator, &"locks".into()));
     let locks = locks.map_err(failed("navigator.locks"))?;
@@ -545,8 +584,10 @@ async fn locks(name: &str) -> Result<(usize, usize), JsError> {
             .map_err(failed(which))?
             .unchecked_into();
         let named = |request: &JsValue| {
-            let of = Reflect::get(request, &"name".into()).ok();
-            of.and_then(|of| of.as_string()).as_deref() == Some(name)
+            let named = Reflect::get(request, &"name".into()).ok();
+            named
+                .and_then(|named| named.as_string())
+                .is_some_and(|named| of(&named))
         };
         Ok(requests.iter().filter(named).count())
     };
@@ -554,14 +595,15 @@ async fn locks(name: &str) -> Result<(usize, usize), JsError> {
 }
 
 /// The name of the lock of the directory of the scenario `name` of the run.
-fn lock_name(run: &str, name: &str) -> String {
+pub(crate) fn lock_name(run: &str, name: &str) -> String {
     format!("zemdb:{}", directory(run, name))
 }
 
 /// Each command of the page goes by `postMessage`, and its reply comes with its id: the open and
-/// the client id posted at once with the Worker, before its module is ready; the calls of a room
-/// and of a table, several in flight at once; `Left` and `Shutdown`, after which every command of
-/// a room is `RoomClosed`. Nothing else comes, and no error.
+/// the client id posted at once with the Worker, before its module is ready, which waits for the
+/// open and gives its id; the calls of a room and of a table, several in flight at once; `Left`,
+/// which is `Config` from a page; and `Shutdown`, after which every command of a room is
+/// `RoomClosed`. Nothing else comes, and no error.
 #[wasm_bindgen]
 pub async fn worker_commands(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "worker_commands", commands(&run)).await
@@ -571,7 +613,8 @@ async fn commands(run: &str) -> Result<(), JsError> {
     let room_id = create_room(run, "commands").await?;
     let sdk = Sdk::start(true, true)?;
     // Posted with the Worker, so before its module is ready, and taken in their order: the first
-    // open opens the client, and the second, while the first is in flight, is `Config`.
+    // open opens the client, the second, while the first is in flight, is `Config`, and the client
+    // id waits for the first, and gives its id.
     let opening = sdk.send(open(config(run, "commands", "/", false)))?;
     let again = sdk.send(open(config(run, "commands", "/", false)))?;
     let early = sdk.send(Request::ClientId)?;
@@ -585,7 +628,7 @@ async fn commands(run: &str) -> Result<(), JsError> {
         format!("the second open gave {again:?}")
     })?;
     let (_, _, early) = sdk.reply(early).await?;
-    check(matches!(early, Err(ClientError::Config(_))), || {
+    check(early == Ok(Answer::ClientId(client_id.clone())), || {
         format!("the client id while the client opens gave {early:?}")
     })?;
     // The entry point starts once: a second start, in the script of the Worker, is `Config`.
@@ -686,7 +729,10 @@ async fn commands(run: &str) -> Result<(), JsError> {
         format!("the room opened again reads {reopened:?}")
     })?;
     sdk.ok(on_room(&room_id, RoomCall::Discard)).await?;
-    sdk.ok(Request::Left).await?;
+    let left = sdk.call(Request::Left).await?;
+    check(matches!(left, Err(ClientError::Config(_))), || {
+        format!("a `Left` of the page gave {left:?}")
+    })?;
     sdk.ok(Request::Shutdown).await?;
     let after = sdk.call(on_room(&room_id, RoomCall::Open)).await?;
     check(
@@ -709,7 +755,8 @@ async fn commands(run: &str) -> Result<(), JsError> {
 /// (a string, a number, an object, `null`, an array without a buffer, a `Uint8Array`, an empty
 /// buffer, one shorter than a tab and an id) gets nothing. And the Worker goes on. Before, opens
 /// whose transport cannot work (a URL that is not of HTTP, an idle timeout or a limit of the
-/// streams at zero), which the platform builds from the configuration, are `Config`, and leave the
+/// streams at zero), which the platform builds from the configuration, and opens of a directory
+/// that the layer over the OPFS refuses (one that leaves its root), are `Config`, and leave the
 /// client to be opened.
 #[wasm_bindgen]
 pub async fn worker_undecodable(run: String) -> Result<(), JsError> {
@@ -743,7 +790,15 @@ async fn undecodable(run: &str) -> Result<(), JsError> {
         max_streams: 0,
         ..working.clone()
     };
-    for config in [not_http, no_timeout, no_streams] {
+    let refused_directories =
+        ["/harness/outside", "harness/../above"].map(|directory| DispatchConfig {
+            directory: directory.to_string(),
+            ..working.clone()
+        });
+    for config in [not_http, no_timeout, no_streams]
+        .into_iter()
+        .chain(refused_directories)
+    {
         let what = format!("{config:?}");
         let refused = sdk.call(open(config)).await?;
         check(matches!(refused, Err(ClientError::Config(_))), || {
@@ -1056,22 +1111,20 @@ async fn applied(sdk: &Sdk, room_id: &RoomId) -> Result<(), JsError> {
 }
 
 /// Opens the client of the scenario `name` in `first`, with its room written, and in `second` an
-/// open that waits for the directory: its command, which has no reply yet.
-async fn held_and_waited(
-    run: &str,
-    name: &str,
-    first: &Sdk,
-    second: &Sdk,
-) -> Result<(RoomId, u64), JsError> {
+/// open with `share`, which follows the first: it gives the client id of the first, while the
+/// second waits in the queue of the lock of the directory.
+async fn followed(run: &str, name: &str, first: &Sdk, second: &Sdk) -> Result<RoomId, JsError> {
     let room_id = create_room(run, name).await?;
-    opened(first, config(run, name, "/", false), &room_id).await?;
+    let client_id = first.ok(open(config(run, name, "/", false))).await?;
+    first.ok(on_room(&room_id, RoomCall::Open)).await?;
     written(first, &room_id).await?;
-    let waiting = second.send(open(config(run, name, "/", true)))?;
+    let following = second.ok(open(config(run, name, "/", true))).await?;
+    check(
+        matches!(client_id, Answer::ClientId(_)) && following == client_id,
+        || format!("the second open gave {following:?}, and the first {client_id:?}"),
+    )?;
     queued(&lock_name(run, name)).await?;
-    check(!second.replied(waiting), || {
-        "the second open did not wait for the directory".to_string()
-    })?;
-    Ok((room_id, waiting))
+    Ok(room_id)
 }
 
 /// Waits until the lock `name` is held, and one request waits in its queue, within [`WAIT_MS`]:
@@ -1091,10 +1144,11 @@ async fn queued(name: &str) -> Result<(), JsError> {
 }
 
 /// A panic in the Worker (a command of the steps): its `error` event reaches the page, and the
-/// Worker closes by itself, which this page does not terminate: the other Worker, whose open waited
-/// for the directory, opens it, and the room reopens with what was applied. The hook that the
-/// module had before the entry point runs too, and nothing of the Worker comes after its error,
-/// also from two tasks that were ready when it panicked, and gave the entry point commands.
+/// Worker closes by itself, which this page does not terminate: the other Worker, which followed
+/// it, sees it go, holds the directory and announces itself, and the room reopens with what was
+/// applied. The hook that the module had before the entry point runs too, and nothing of the
+/// Worker comes after its error, also from two tasks that were ready when it panicked, and gave the
+/// entry point commands.
 #[wasm_bindgen]
 pub async fn worker_panic(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "worker_panic", panic(&run)).await
@@ -1102,7 +1156,8 @@ pub async fn worker_panic(run: String) -> Result<(), JsError> {
 
 async fn panic(run: &str) -> Result<(), JsError> {
     let (first, second) = (Sdk::start(false, true)?, Sdk::start(true, true)?);
-    let (room_id, waiting) = held_and_waited(run, "panic", &first, &second).await?;
+    let room_id = followed(run, "panic", &first, &second).await?;
+    let announcements = Listener::new(&lock_name(run, "panic"))?;
     // A file of the layer over the OPFS that the first holds, out of its directory, which a task
     // ready when it panics writes to.
     let held = format!("{}/held", directory(run, "panic-held"));
@@ -1123,14 +1178,11 @@ async fn panic(run: &str) -> Result<(), JsError> {
     check(hook.contains("on purpose"), || {
         format!("the hook posted {hook}")
     })?;
-    let (_, opened, client_id) = second.reply(waiting).await?;
-    check(matches!(client_id, Ok(Answer::ClientId(_))), || {
-        format!("the open that waited gave {client_id:?}")
-    })?;
+    let (led, _, _) = announcements.announced().await?;
     let note = format!(
-        "the error of the panic {:.1} ms after it ({message}); the other open {:.1} ms after it",
+        "the error of the panic {:.1} ms after it ({message}); the other tab led {:.1} ms after it",
         errored - panicked,
-        opened - panicked,
+        led - panicked,
     );
     crate::client::note(&note);
     applied(&second, &room_id).await?;
@@ -1165,8 +1217,9 @@ async fn read_whole(path: &Path) -> Result<Vec<u8>, JsError> {
 
 /// An allocation that fails in the Worker (a command of the steps): no hook sees it, and it
 /// reaches the page as the `error` event of the Worker, which the page terminates then: the other
-/// Worker opens the directory, and the room with what was applied. A Worker whose page does not
-/// terminate it keeps the directory.
+/// Worker, which followed it, holds the directory and announces itself, and opens the room with
+/// what was applied. A Worker whose page does not terminate it keeps the directory, and the other
+/// follows it until it terminates.
 #[wasm_bindgen]
 pub async fn worker_alloc(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "worker_alloc", alloc(&run)).await
@@ -1174,76 +1227,69 @@ pub async fn worker_alloc(run: String) -> Result<(), JsError> {
 
 async fn alloc(run: &str) -> Result<(), JsError> {
     let (first, second) = (Sdk::start(true, true)?, Sdk::start(true, true)?);
-    let (room_id, waiting) = held_and_waited(run, "alloc", &first, &second).await?;
+    let room_id = followed(run, "alloc", &first, &second).await?;
+    let directory = Listener::new(&lock_name(run, "alloc"))?;
     first.post_raw(&"allocate".into(), &Array::new())?;
     first.error().await?;
-    let (_, _, client_id) = second.reply(waiting).await?;
-    check(matches!(client_id, Ok(Answer::ClientId(_))), || {
-        format!("the open that waited gave {client_id:?}")
-    })?;
+    directory.announced().await?;
     applied(&second, &room_id).await?;
     second.ok(Request::Shutdown).await?;
     second.no_strays()?;
 
-    // Without the page, the Worker keeps the directory: the other open waits until it terminates.
+    // Without the page, the Worker keeps the directory: the other follows it until it terminates.
     let (first, second) = (Sdk::start(false, true)?, Sdk::start(true, true)?);
-    let (room_id, waiting) = held_and_waited(run, "alloc-kept", &first, &second).await?;
+    let room_id = followed(run, "alloc-kept", &first, &second).await?;
+    let directory = Listener::new(&lock_name(run, "alloc-kept"))?;
     first.post_raw(&"allocate".into(), &Array::new())?;
     first.error().await?;
     sleep(1000).await?;
-    check(!second.replied(waiting), || {
-        "the directory was released without the page".to_string()
+    let queue = locks(&lock_name(run, "alloc-kept")).await?;
+    check(directory.announcements() == 0 && queue == (1, 1), || {
+        format!("without the page, the lock of the directory is held and waited for as {queue:?}")
     })?;
     first.worker.terminate();
-    let (_, _, client_id) = second.reply(waiting).await?;
-    check(matches!(client_id, Ok(Answer::ClientId(_))), || {
-        format!("the open that waited gave {client_id:?}")
-    })?;
+    directory.announced().await?;
     applied(&second, &room_id).await?;
     second.ok(Request::Shutdown).await?;
     second.no_strays()
 }
 
-/// A shutdown of a Worker whose open waits for the directory, which another Worker holds: it
-/// replies without waiting for the other, the open gives `InUse`, and its request leaves the queue
-/// of the lock; once the other shuts down, nothing of it takes the lock, and a third Worker opens
-/// the directory without waiting.
+/// A shutdown of a Worker that follows another, and of one whose open waits for a directory that
+/// no tab serves (the harness holds its lock): each replies without waiting for the other, and
+/// then a command of a room is `RoomClosed`; the open that waited gives `InUse`; the request of
+/// each leaves the queue of the lock; and once the other lets the directory go, nothing of them
+/// takes the lock, and another Worker opens the directory without waiting.
 #[wasm_bindgen]
 pub async fn worker_shutdown_waiting(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "worker_shutdown_waiting", shutdown_waiting(&run)).await
 }
 
-async fn shutdown_waiting(run: &str) -> Result<(), JsError> {
-    let name = lock_name(run, "waiting");
-    let room_id = create_room(run, "waiting").await?;
-    let (first, second) = (Sdk::start(true, true)?, Sdk::start(true, true)?);
-    opened(&first, config(run, "waiting", "/", false), &room_id).await?;
-    let waiting = second.send(open(config(run, "waiting", "/", true)))?;
-    queued(&name).await?;
+/// Shuts `sdk` down, whose client is not open: `Done`, within [`LATE_MS`], and then a command of
+/// `room_id` is `RoomClosed`. How long its reply took.
+async fn shut_down(sdk: &Sdk, room_id: &RoomId) -> Result<f64, JsError> {
     let sent_at = now()?;
-    let shutdown = second.send(Request::Shutdown)?;
-    let (_, replied, done) = second.reply(shutdown).await?;
-    check(
-        done == Ok(Answer::Done) && replied - sent_at <= LATE_MS,
-        || {
-            format!(
-                "the shutdown gave {done:?} {:.1} ms after it",
-                replied - sent_at
-            )
-        },
-    )?;
-    let (_, _, refused) = second.reply(waiting).await?;
-    check(matches!(refused, Err(ClientError::InUse(_))), || {
-        format!("the open cut gave {refused:?}")
+    let shutdown = sdk.send(Request::Shutdown)?;
+    let (_, replied, done) = sdk.reply(shutdown).await?;
+    let took = replied - sent_at;
+    check(done == Ok(Answer::Done) && took <= LATE_MS, || {
+        format!("the shutdown gave {done:?} {took:.1} ms after it")
     })?;
-    check(locks(&name).await? == (1, 0), || {
-        "the request of the open cut is still in the queue".to_string()
-    })?;
-    let after = second.call(on_room(&room_id, RoomCall::Open)).await?;
+    let after = sdk.call(on_room(room_id, RoomCall::Open)).await?;
     check(
         after == Err(ClientError::RoomClosed(room_id.clone())),
         || format!("a room after the shutdown gave {after:?}"),
     )?;
+    Ok(took)
+}
+
+async fn shutdown_waiting(run: &str) -> Result<(), JsError> {
+    let name = lock_name(run, "waiting");
+    let (first, second) = (Sdk::start(true, true)?, Sdk::start(true, true)?);
+    let room_id = followed(run, "waiting", &first, &second).await?;
+    let following = shut_down(&second, &room_id).await?;
+    check(locks(&name).await? == (1, 0), || {
+        "the request of the follower is still in the queue".to_string()
+    })?;
     first.ok(Request::Shutdown).await?;
     check(locks(&name).await? == (0, 0), || {
         "the lock is held once the first shut down".to_string()
@@ -1251,12 +1297,40 @@ async fn shutdown_waiting(run: &str) -> Result<(), JsError> {
     let third = Sdk::start(true, true)?;
     opened(&third, config(run, "waiting", "/", false), &room_id).await?;
     third.ok(Request::Shutdown).await?;
-    first.no_strays()?;
-    second.no_strays()?;
-    third.no_strays()?;
+
+    // An open that waits for a directory whose lock the harness holds, without a leader.
+    let name = lock_name(run, "waiting-held");
+    let held = take_lock(&name).await?;
+    let held = held.ok_or_else(|| fail("the lock of the directory is taken"))?;
+    let waiter = Sdk::start(true, true)?;
+    let waiting = waiter.send(open(config(run, "waiting-held", "/", true)))?;
+    queued(&name).await?;
+    let waited = shut_down(&waiter, &room_id).await?;
+    let (_, _, refused) = waiter.reply(waiting).await?;
+    check(matches!(refused, Err(ClientError::InUse(_))), || {
+        format!("the open cut gave {refused:?}")
+    })?;
+    check(locks(&name).await? == (1, 0), || {
+        "the request of the open cut is still in the queue".to_string()
+    })?;
+    held.release().await?;
+    check(locks(&name).await? == (0, 0), || {
+        "the lock is held once the harness let it go".to_string()
+    })?;
+    let fourth = Sdk::start(true, true)?;
+    let opened = fourth
+        .ok(open(config(run, "waiting-held", "/", false)))
+        .await?;
+    check(matches!(opened, Answer::ClientId(_)), || {
+        format!("the open once the harness let the directory go gave {opened:?}")
+    })?;
+    fourth.ok(Request::Shutdown).await?;
+    for sdk in [&first, &second, &third, &waiter, &fourth] {
+        sdk.no_strays()?;
+    }
     crate::client::note(&format!(
-        "the shutdown of the open that waited replied {:.1} ms after it",
-        replied - sent_at
+        "the shutdown of a follower replied {following:.1} ms after it, and that of an open that \
+         waited {waited:.1} ms after it"
     ));
     Ok(())
 }
