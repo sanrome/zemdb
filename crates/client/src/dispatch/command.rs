@@ -25,9 +25,10 @@ pub struct DispatchConfig {
     pub idle_timeout: Duration,
     /// The most event streams the transport keeps open at once, in the browser (2).
     pub max_streams: u32,
-    /// Whether the tab enters the directory with the other tabs (off): in the browser, its open
-    /// waits in the queue of the lock of the directory for the tab that holds it to let it go
-    /// (`FileMetadata::wait`), instead of failing at once with `InUse`.
+    /// Whether the tab enters the directory with the other tabs (off): it follows the tab that
+    /// holds it, through which it uses the client of that tab, and its open waits in the queue of
+    /// the lock of the directory for that tab to let it go (`FileMetadata::wait`), instead of
+    /// failing at once with `InUse` ([`Tab`](super::Tab)).
     pub share: bool,
 }
 
@@ -87,17 +88,21 @@ pub enum Request {
     /// client for the room, or none.
     Token(u64, Option<String>),
     /// The tab left: its subscriptions end, the requests of a token to it go to another tab, and
-    /// the rooms that it opened, and no other tab holds, close.
+    /// the rooms that it opened, and no other tab holds, close. The hub of the leader sends it for
+    /// a tab that went away or said goodbye ([`Hub`](super::Hub)); from a page, the front of its
+    /// tab answers it with `Config`.
     Left,
     /// Gives the room the key that comes next to the message of the command, in place of the one
-    /// it had: in the browser, a `CryptoKey` of the page, by structured clone, which the entry
-    /// point of the Worker gives its engine (`WebCryptoEngine::set_key`, whose error is the reply:
-    /// `Config` for one that is not a key of the engine, and the room keeps the key it had). The
-    /// key is of the engine of the Worker, not of the client: the command is the same before the
-    /// open and once the client shut down. The dispatcher, which has no keys, replies `Config`.
+    /// it had: in the browser, a `CryptoKey` of the page, by structured clone, which the front of
+    /// the tab of the Worker gives its engine, in the order of the commands of the page
+    /// (`WebCryptoEngine::set_key`, whose error is the reply: `Config` for one that is not a key
+    /// of the engine, and the room keeps the key it had), and in a follower, also that of the
+    /// leader, which encrypts and decrypts for it ([`Front`](super::Front)). The key is of the
+    /// engine of the Worker, not of the client: the command is the same before the open and once
+    /// the client shut down. The dispatcher, which has no keys, replies `Config`.
     Key(RoomId),
-    /// Takes the key of the room away (`WebCryptoEngine::remove_key`), at the entry point of the
-    /// Worker, as [`Request::Key`]: an encryption or a decryption in flight goes on with it.
+    /// Takes the key of the room away (`WebCryptoEngine::remove_key`), through the front of the
+    /// tab, as [`Request::Key`]: an encryption or a decryption in flight goes on with it.
     RemoveKey(RoomId),
 }
 

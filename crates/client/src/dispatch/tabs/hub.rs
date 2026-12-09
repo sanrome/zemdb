@@ -44,19 +44,20 @@ pub struct Entered<W: Locks, C> {
 ///
 /// It answers the questions of the other tabs only once the client of its page is open, which it
 /// announces on the channel of the directory then, each answer through the channel of the tab that
-/// asked, with its nonce: the one it keeps for a tab it registered. It registers a tab of its
-/// version of the protocol as it answers it, once, with an id of its dispatcher and a channel of
-/// its name, and asks for the lock of the tab in shared mode: once it comes,
-/// the tab went away, and its `Left` goes to the dispatcher. It dispatches only the commands of the
-/// tabs it registered, with their ids, but for their keys, and their `Left`, their farewell: it
-/// cuts their commands, waits for their end, dispatches their `Left`, lets the tab go and answers
-/// it. It gives a key, of a tab or of its page, to the engine of its Worker ([`Keys`]) in a later
-/// turn than the commands before it, which it dispatched, so that a write among them encrypts with
-/// the key before; it answers it as the entry point of a Worker does; and once the key of the room
-/// changed, the subscriptions of the room subscribe again (`Dispatcher::renew`). What the
-/// dispatcher publishes for a tab goes through its channel, in the order it publishes it. One task
-/// does all of it, so that none of it interleaves, and takes the commands of the page of the leader
-/// and gives its front what the dispatcher publishes for it, with no channel.
+/// asked, with its nonce: the one it keeps for a tab it registered, each a channel of the name of
+/// its tab only to send ([`Channels::sender`]). It registers a tab of its version of the protocol
+/// as it answers it, once, with an id of its dispatcher and that channel, and asks for the lock of
+/// the tab in shared mode: once it comes, the tab went away, and its `Left` goes to the
+/// dispatcher. It dispatches only the commands of the tabs it registered, with their ids, but for
+/// their keys, and their `Left`, their farewell: it cuts their commands, waits for their end,
+/// dispatches their `Left`, lets the tab go and answers it. It gives a key, of a tab or of its
+/// page, to the engine of its Worker ([`Keys`]) in a later turn than the commands before it, which
+/// it dispatched, so that a write among them encrypts with the key before; it answers it as
+/// `set_key` and `remove_key` answer; and once the key of the room changed, the subscriptions of
+/// the room subscribe again (`Dispatcher::renew`). What the dispatcher publishes for a tab goes
+/// through its channel, in the order it publishes it. One task does all of it, so that none of it
+/// interleaves, and takes the commands of the page of the leader and gives its front what the
+/// dispatcher publishes for it, with no channel.
 ///
 /// Its shutdown goes in this order: it takes nothing more of the other tabs, nor sends them
 /// anything, and waits for the end of their commands, cut ([`Dispatcher::cut_others`]); it lets go
@@ -347,9 +348,9 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
     }
 
     /// Answers a question of another tab, once the client is open: through the channel it keeps
-    /// for the tab, if it registered it, and if not, through one it opens, which it keeps if it
-    /// registers the tab, of its version. What ends once the lock of the tab comes, with the tab
-    /// and its id in the dispatcher, or with nothing once its request is dropped.
+    /// for the tab, if it registered it, and if not, through one it opens only to send, which it
+    /// keeps if it registers the tab, of its version. What ends once the lock of the tab comes,
+    /// with the tab and its id in the dispatcher, or with nothing once its request is dropped.
     fn question(
         &mut self,
         received: &Received<B>,
@@ -377,7 +378,7 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
             return None;
         }
         let name = tab_name(&from);
-        let channel = self.worker.open(&name).ok()?;
+        let channel = self.worker.sender(&name).ok()?;
         drop(channel.send(&bytes, B::default()));
         if asked.version != TABS_PROTOCOL_VERSION {
             return None;

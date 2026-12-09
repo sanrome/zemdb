@@ -165,3 +165,20 @@ fn a_snapshot_uploaded_in_chunks_is_decoded_once_they_are_all_there() {
     // A body that is not the frame of a chunk counts for no snapshot.
     assert_eq!(via.uploaded(b"not a frame"), None);
 }
+
+#[test]
+fn a_commit_records_its_mutation_id_and_another_body_none() {
+    let commit = encode_message(&ClientMessage::Commit {
+        correlation_id: zemdb_core::CorrelationId::new(1),
+        room_id: RoomId::new("room-a").expect("a room id"),
+        client_id: zemdb_core::ClientId::new("client-a").expect("a client id"),
+        mutation_id: zemdb_core::MutationId::new([0xab; 16]),
+        last_ack_seq: zemdb_core::SequenceNumber::new(0),
+        op: zemdb_core::Operation::delete(0, zemdb_core::PrimaryKey::single(1i64), 0),
+    })
+    .expect("the frame of a commit");
+    let id = "ab".repeat(16);
+    assert_eq!(mutation_of(&commit).as_deref(), Some(id.as_str()));
+    assert_eq!(mutation_of(&chunk(1, 0, 1, b"data")), None);
+    assert_eq!(mutation_of(b"not a frame"), None);
+}

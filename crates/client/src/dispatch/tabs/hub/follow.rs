@@ -48,9 +48,10 @@ const MOST_WAITING_BYTES: usize = 2 * MAX_COMMAND_BYTES;
 /// the dispatcher once the tab opened the client, where one that does not decode is `Config`, as
 /// from another tab; with the error of an `Open` that fails; and with `InUse` past the most that
 /// wait (1024 commands, or 64 MiB of their messages). A follower sends the commands of its page to
-/// its leader through the channel of the leader, which it also reads to drop what the other
-/// followers send there, and what the leader sends it goes to its front, which gives the page its
-/// ids. It asks for the lock of the leader in shared mode: once that comes, the leader went away.
+/// its leader through a channel of the name of the leader that it opens only to send
+/// ([`Channels::sender`]), so what the other followers send there does not come to it, and what
+/// the leader sends it goes to its front, which gives the page its ids. It asks for the lock of
+/// the leader in shared mode: once that comes, the leader went away.
 ///
 /// Once its `Open` was answered, a follower shuts down with a farewell, its `Left` through the
 /// channel of its leader. Once the leader answers it, or went away, what it had in flight with the
@@ -360,7 +361,8 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                 found = or_never(searching.then(|| search.next(&own, &directory))) => match found {
                     Ok(Found::Leader(tab)) => {
                         let name = tab_name(&tab);
-                        if let Ok(channel) = self.worker.open(&name) {
+                        // Only to send: what the other followers send the leader does not come.
+                        if let Ok(channel) = self.worker.sender(&name) {
                             gone = Some(Box::pin(went(Arc::clone(&self.worker), name)));
                             // The keys, the removals and the modes of the registry go first.
                             for (request, beside) in self.found() {
@@ -417,8 +419,6 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                     }
                 }
                 _ = or_never((!searching).then(|| directory.receive())) => {}
-                // What the other followers send the leader comes to its channel here too.
-                _ = or_never(leader.as_ref().map(|(_, channel)| channel.receive())) => {}
             }
             // Once the `Open` was answered, the tab follows no leader, and what it sent the leader
             // ends, or the shutdown of its farewell goes on.

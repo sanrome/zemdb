@@ -501,26 +501,34 @@ extern "C" {
 }
 
 /// A Web Lock that a step holds: resolving `release` releases it, and `request` settles then.
-struct HeldLock {
+/// Dropping it releases it too.
+pub(crate) struct HeldLock {
     release: Function,
     request: Promise,
 }
 
 impl HeldLock {
     /// Releases the lock, and waits until the browser released it.
-    async fn release(self) -> Result<(), JsError> {
+    pub(crate) async fn release(self) -> Result<(), JsError> {
         self.release
             .call0(&JsValue::UNDEFINED)
             .map_err(failed("resolve"))?;
-        JsFuture::from(self.request)
+        JsFuture::from(self.request.clone())
             .await
             .map_err(failed("the request of the lock"))?;
         Ok(())
     }
 }
 
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // Once resolved, resolving it again does nothing.
+        drop(self.release.call0(&JsValue::UNDEFINED));
+    }
+}
+
 /// The Web Lock `name`, if no one holds it (`ifAvailable`).
-async fn take_lock(name: &str) -> Result<Option<HeldLock>, JsError> {
+pub(crate) async fn take_lock(name: &str) -> Result<Option<HeldLock>, JsError> {
     let mut resolvers = None;
     let held = Promise::new(&mut |resolve, _| resolvers = Some(resolve));
     let mut answers = None;

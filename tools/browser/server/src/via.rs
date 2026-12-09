@@ -10,7 +10,8 @@
 //! Each request records its endpoint (what follows the room in its path, such as `commit`,
 //! `snapshot/chunk` or `events`), its method, its query, its `Authorization`, whether it carried a
 //! cookie, its `Content-Type`, the length of its body, when it came and when its response was
-//! ready (in milliseconds since the server started), its status and the length of its body. The
+//! ready (in milliseconds since the server started), its status and the length of its body, and
+//! the mutation id of a commit, so that a step sees each attempt of a write. The
 //! via counts the requests of each endpoint in flight, and the most at once: a request is in
 //! flight until its response is ready, and an event stream until its body ends or its connection
 //! closes. A request whose connection closes before its response is ready counts as gone.
@@ -188,6 +189,8 @@ struct Record {
     /// Of the chunk that completes the upload of a snapshot: the marks of the via that the
     /// snapshot holds, decoded, or why it does not decode.
     snapshot: Option<Result<Vec<String>, String>>,
+    /// Of a commit: its mutation id, in hexadecimal.
+    mutation: Option<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -290,6 +293,7 @@ impl Vias {
             blocks: Vec::new(),
             marks: Vec::new(),
             snapshot: None,
+            mutation: None,
         };
         let body = axum::body::to_bytes(body, MAX_FRAME_SIZE + MAX_HARNESS_BODY).await;
         let Ok(body) = body else {
@@ -310,6 +314,7 @@ impl Vias {
                 fault: fault.as_ref().map(|fault| format!("{fault:?}")),
                 marks: via.marks_in(&body),
                 snapshot,
+                mutation: mutation_of(&body),
                 ..seen
             });
             recorded.requests.len() - 1
@@ -508,6 +513,14 @@ impl Vias {
             }
         });
         Response::from_parts(parts, Body::from_stream(receiver(out)))
+    }
+}
+
+/// The mutation id of `body`, the frame of a commit, in hexadecimal: `None` for another body.
+fn mutation_of(body: &[u8]) -> Option<String> {
+    match decode_message::<ClientMessage>(body) {
+        Ok(ClientMessage::Commit { mutation_id, .. }) => Some(mutation_id.to_string()),
+        _ => None,
     }
 }
 

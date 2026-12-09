@@ -8,7 +8,9 @@
 // not take: `panic`, a panic in a task of the Worker, with tasks ready behind it; `allocate`, an
 // allocation that fails in one; `['hold', path]`, a file of the layer over the OPFS that the
 // Worker opens and holds, for a task ready behind the panic to write to, which posts `held` once
-// it holds it; and `start-again`, a second start of the entry point, whose outcome it posts.
+// it holds it; `start-again`, a second start of the entry point, whose outcome it posts; and
+// `touched`, which posts how many calls to the API of the OPFS the Worker made so far, by their
+// names, as the layer below counts them.
 import init, {
   sdk_worker, sdk_worker_panic, sdk_worker_alloc, sdk_worker_hold,
 } from './pkg/zemdb_browser_steps.js';
@@ -16,6 +18,30 @@ import init, {
 const early = [];
 const keep = ({ data }) => early.push(data);
 self.addEventListener('message', keep);
+
+// A layer that counts each call of this Worker to the API of the OPFS, around the methods of its
+// prototypes: every operation of the file layer of the client on the OPFS starts with one of them.
+const touched = {};
+const counted = {
+  StorageManager: ['getDirectory'],
+  FileSystemDirectoryHandle: [
+    'getDirectoryHandle', 'getFileHandle', 'removeEntry', 'resolve', 'entries', 'keys', 'values',
+  ],
+  FileSystemFileHandle: ['createSyncAccessHandle', 'getFile', 'createWritable', 'move'],
+  FileSystemHandle: ['isSameEntry', 'remove', 'move'],
+};
+for (const [type, names] of Object.entries(counted)) {
+  const prototype = self[type]?.prototype;
+  for (const name of names) {
+    const original = prototype !== undefined && Object.hasOwn(prototype, name) ? prototype[name] : undefined;
+    if (typeof original === 'function') {
+      prototype[name] = function counting(...args) {
+        touched[name] = (touched[name] ?? 0) + 1;
+        return original.apply(this, args);
+      };
+    }
+  }
+}
 
 // The panic hook of the steps crate gives the message of a panic here, after the hook of the
 // entry point closed the Worker, which runs it; it posts it, so that the page sees it ran.
@@ -37,6 +63,8 @@ self.addEventListener('message', ({ data }) => {
       () => self.postMessage('held'),
       (error) => self.postMessage(`held: ${error.message}`),
     );
+  } else if (data === 'touched') {
+    self.postMessage(`touched: ${JSON.stringify(touched)}`);
   } else if (data === 'start-again') {
     try {
       sdk_worker([]);

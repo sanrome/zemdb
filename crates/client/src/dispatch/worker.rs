@@ -1,9 +1,11 @@
 //! The entry point of a browser Worker, in WebAssembly: it takes each message of its page,
-//! decodes its command with the binary codec, gives the key next to a command of a key to the
-//! engine of the Worker and dispatches the others, and posts to the page what the dispatcher
-//! publishes, each message in an `ArrayBuffer` of its own, which it transfers. Its platform opens
-//! the client over the engine and the metadata of the Origin Private File System, with the
-//! transport over `fetch` and the engine over WebCrypto.
+//! decodes its command with the binary codec and gives it to the tab of the Worker ([`Tab`]),
+//! with the key next to a command of a key, and posts to the page what the front of the tab
+//! publishes, each message in an `ArrayBuffer` of its own, which it transfers. The tab follows the
+//! tab that holds its directory, or holds it and serves the other tabs, through the
+//! `BroadcastChannel`s and the Web Locks of the Worker ([`BrowserTabs`]); its platform opens the
+//! client over the engine and the metadata of the Origin Private File System, with the transport
+//! over `fetch` and the engine over WebCrypto, whose keys its front gives.
 //!
 //! Only [`read`] and [`post`] know the codec, which another one may replace.
 
@@ -20,10 +22,12 @@ use zemdb_core::CryptoEngine;
 use zemdb_storage::files::OpfsFiles;
 use zemdb_storage::{DiskStorageEngine, DiskStorageOptions};
 
+use super::tabs::BrowserTabs;
 use super::{
-    codec, Answer, Cut, DispatchConfig, Dispatcher, Granted, Message, PageTokens, Platform, Reply,
-    Request, Undecodable,
+    codec, Cut, DispatchConfig, Granted, Keys, Message, PageTokens, Platform, Reply, Tab,
+    Undecodable,
 };
+use crate::directory_lock;
 use crate::{
     ClientError, FetchTransport, FetchTransportConfig, FileMetadata, WebCryptoEngine, ZemdbClient,
 };
@@ -53,13 +57,17 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 /// A message is the `ArrayBuffer` of a command, or an array whose first element is one and whose
 /// second is the key of a command of a key (a `CryptoKey`, by structured clone); anything else
 /// is not a message, and gets no reply. A command that does not decode gets `Config` if it has a
-/// tab and an id. A command of a key is answered here, by the engine of the Worker, as
-/// `set_key` and `remove_key` answer, and any other goes to the dispatcher.
+/// tab and an id. Every other goes to the tab of the Worker, which enters the directory of its
+/// `Open`, with `share` or without it, with the server as the transport normalizes it against the
+/// location of the Worker: its front gives the key of a command of a key to the engine of the
+/// Worker, in a later turn than the commands before it, and answers it as `set_key` and
+/// `remove_key` answer, and then the subscriptions of the room subscribe again.
 ///
 /// From here on a panic, which leaves the instance unusable, marks it: the entry point takes no
 /// other message and posts nothing more, the file layer over the Origin Private File System does
 /// nothing more (`OpfsFiles::refuse`), and the Worker closes, as a crash, which releases its
-/// files and the lock of its directory; then the panic hook it had runs. The tasks of the module
+/// files, the lock of its directory and that of its tab, and its channels, so the tabs that
+/// follow it see that it went away; then the panic hook it had runs. The tasks of the module
 /// that are ready when it panics may still run, but they reach neither the page nor the files.
 /// Its page learns it by the `error` event of the Worker, as for an allocation that fails, which
 /// no hook sees, terminates it then, and takes nothing more from it. A panic hook of the module of
@@ -79,10 +87,10 @@ pub fn start_worker(early: &Array) -> Result<(), ClientError> {
     let platform = Browser {
         crypto: Arc::clone(&crypto),
     };
-    let posting = scope.clone();
+    let (posting, keys) = (scope.clone(), crypto as Arc<dyn Keys<JsValue>>);
+    let publish = move |message| post(&posting, &message);
     let entry = Entry {
-        dispatcher: Dispatcher::new(platform, move |message| post(&posting, &message)),
-        crypto,
+        tab: Tab::new(BrowserTabs, keys, platform, names, publish),
         scope: scope.clone(),
     };
     for data in early.iter() {
@@ -111,10 +119,9 @@ fn started() -> Result<(), ClientError> {
     }
 }
 
-/// What the entry point keeps: the dispatcher, and the engine whose keys the page gives.
+/// What the entry point keeps: the tab of the Worker, and the scope it posts to.
 struct Entry {
-    dispatcher: Dispatcher,
-    crypto: Arc<WebCryptoEngine>,
+    tab: Tab<JsValue>,
     scope: DedicatedWorkerGlobalScope,
 }
 
@@ -127,56 +134,71 @@ impl Entry {
         let Some((bytes, length, beside)) = read(data) else {
             return;
         };
-        let command = match codec::decode_command(&bytes, length) {
-            Ok(command) => command,
+        match codec::decode_command(&bytes, length) {
+            Ok(command) => self.tab.take(command, beside),
             Err(Undecodable {
                 to: Some((tab, id)),
                 why,
             }) => {
                 let undecodable = format!("The command does not decode: {why}");
-                return self.reply(tab, id, Err(ClientError::Config(undecodable)));
+                let result = Err(ClientError::Config(undecodable));
+                post(&self.scope, &Message::Reply(Reply { tab, id, result }));
             }
-            Err(_) => return,
-        };
-        let (tab, id) = (command.tab, command.id);
-        match command.request {
-            Request::Key(room_id) => {
-                let set = self.crypto.set_key(room_id, beside.unchecked_into());
-                self.reply(tab, id, set.map(|()| Answer::Done));
-            }
-            Request::RemoveKey(room_id) => {
-                self.crypto.remove_key(&room_id);
-                self.reply(tab, id, Ok(Answer::Done));
-            }
-            _ => self.dispatcher.dispatch(command),
+            Err(_) => {}
         }
     }
+}
 
-    fn reply(&self, tab: u64, id: u64, result: Result<Answer, ClientError>) {
-        post(&self.scope, &Message::Reply(Reply { tab, id, result }));
-    }
+/// The server of `config` as its transport normalizes it, against the location of the Worker, and
+/// the name of the channel of the tabs of its directory, that of the lock of the directory:
+/// `Config` for a transport that cannot work, or for a directory that the layer over the Origin
+/// Private File System refuses.
+fn names(config: &DispatchConfig) -> Result<(String, String), ClientError> {
+    let server = transport(config).server()?;
+    let directory = directory_lock::name(Path::new(&config.directory));
+    let refused = |err| ClientError::Config(format!("The directory {}: {err}", config.directory));
+    Ok((server, directory.map_err(refused)?))
+}
+
+/// The configuration of the transport of `config`.
+fn transport(config: &DispatchConfig) -> FetchTransportConfig {
+    let mut transport = FetchTransportConfig::new(config.server.clone());
+    transport.idle_timeout = config.idle_timeout;
+    transport.max_streams = config.max_streams;
+    transport
 }
 
 /// The bytes of a message of the page, its length, and what comes next to them: of one that is
 /// longer than a command may be, only its tab and its id are copied. `None` for one that is not a
 /// message of the codec.
 fn read(data: &JsValue) -> Option<(Vec<u8>, u64, JsValue)> {
+    let (buffer, length, beside) = parts(data)?;
+    let copied = match length <= codec::MAX_COMMAND_BYTES as u64 {
+        true => length,
+        false => 16,
+    };
+    Some((copy(&buffer, copied), length, beside))
+}
+
+/// The buffer of a message, an `ArrayBuffer` or the first element of an array whose second is what
+/// comes next to it, with its length and what comes next to it: `None` for anything else.
+pub(super) fn parts(data: &JsValue) -> Option<(ArrayBuffer, u64, JsValue)> {
     let (buffer, beside) = match data.dyn_ref::<Array>() {
         Some(parts) => (parts.get(0), parts.get(1)),
         None => (data.clone(), JsValue::UNDEFINED),
     };
     let buffer: ArrayBuffer = buffer.dyn_into().ok()?;
     let length = byte_length(&buffer);
-    let copied = match usize::try_from(length) {
-        Ok(length) if length <= codec::MAX_COMMAND_BYTES => length,
-        _ => 16,
-    };
-    // A view of a detached buffer, whose length is 0, would throw.
-    let bytes = match copied {
-        0 => Vec::new(),
-        copied => Uint8Array::new_with_byte_offset_and_length(&buffer, 0, copied as u32).to_vec(),
-    };
-    Some((bytes, length, beside))
+    Some((buffer, length, beside))
+}
+
+/// The first `bytes` bytes of `buffer`, which holds them: none past 4 GiB.
+pub(super) fn copy(buffer: &ArrayBuffer, bytes: u64) -> Vec<u8> {
+    match u32::try_from(bytes) {
+        // A view of a detached buffer, whose length is 0, would throw.
+        Ok(0) | Err(_) => Vec::new(),
+        Ok(bytes) => Uint8Array::new_with_byte_offset_and_length(buffer, 0, bytes).to_vec(),
+    }
 }
 
 /// The length of `buffer`, also past 4 GiB, which a `u32` does not hold: `byteLength`, a number,
@@ -199,7 +221,7 @@ fn post(scope: &DedicatedWorkerGlobalScope, message: &Message) {
 }
 
 /// A copy of `bytes` in an `ArrayBuffer` of its own.
-fn transferable(bytes: &[u8]) -> ArrayBuffer {
+pub(super) fn transferable(bytes: &[u8]) -> ArrayBuffer {
     Uint8Array::from(bytes).buffer()
 }
 
@@ -222,10 +244,7 @@ impl Platform for Browser {
         granted: Granted,
     ) -> Result<ZemdbClient, ClientError> {
         let dir = Path::new(&config.directory);
-        let mut transport = FetchTransportConfig::new(config.server);
-        transport.idle_timeout = config.idle_timeout;
-        transport.max_streams = config.max_streams;
-        let transport = FetchTransport::new(transport)?;
+        let transport = FetchTransport::new(transport(&config))?;
         let storage = DiskStorageEngine::new(DiskStorageOptions::new(dir))?;
         let metadata = FileMetadata::new(dir).wait(config.share).stop_waiting(cut);
         let metadata = metadata.on_locked(granted);
