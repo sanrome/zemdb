@@ -50,8 +50,11 @@ const MOST_WAITING_BYTES: usize = 2 * MAX_COMMAND_BYTES;
 /// wait (1024 commands, or 64 MiB of their messages). A follower sends the commands of its page to
 /// its leader through a channel of the name of the leader that it opens only to send
 /// ([`Channels::sender`]), so what the other followers send there does not come to it, and what
-/// the leader sends it goes to its front, which gives the page its ids. It asks for the lock of
-/// the leader in shared mode: once that comes, the leader went away.
+/// the leader sends it goes to its front, which gives the page its ids. A command that the channel
+/// does not send, for what came next to it (in the browser, what a `BroadcastChannel` does not
+/// clone), gets the error of the channel, and goes neither to the leader nor, a key, to the
+/// engine. It asks for the lock of the leader in shared mode: once that comes, the leader went
+/// away.
 ///
 /// Once its `Open` was answered, a follower shuts down with a farewell, its `Left` through the
 /// channel of its leader. Once the leader answers it, or went away, what it had in flight with the
@@ -290,8 +293,10 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         }
                         (Request::Shutdown, _) if farewell.is_none() => leave = Some(id),
                         (request, Some((_, channel))) if following && farewell.is_none() => {
-                            drop(channel.send(&command(self.tab, id, request), beside));
-                            self.give(id);
+                            match channel.send(&command(self.tab, id, request), beside) {
+                                Ok(()) => drop(self.give(id)),
+                                Err(err) => self.answer(id, Err(err)),
+                            }
                         }
                         (request, _) => {
                             if !waiting.push(id, command(self.tab, id, request), beside) {
@@ -364,7 +369,9 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
                         // Only to send: what the other followers send the leader does not come.
                         if let Ok(channel) = self.worker.sender(&name) {
                             gone = Some(Box::pin(went(Arc::clone(&self.worker), name)));
-                            // The keys, the removals and the modes of the registry go first.
+                            // The keys, the removals and the modes of the registry go first, of
+                            // no command of the page: each key is one that the engine of the tab
+                            // took, which the channel clones (in the browser, a `CryptoKey`).
                             for (request, beside) in self.found() {
                                 drop(channel.send(&command(self.tab, 0, request), beside));
                             }
@@ -498,15 +505,18 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
 
     /// Sends the leader, through `channel`, the commands that wait, but those that the front no
     /// longer holds: a key that went to its engine meanwhile went to the registry, which the
-    /// leader got first. The front gives each key once it went.
+    /// leader got first. The front gives each key once it went; one that the channel does not send
+    /// gets its error.
     fn flush(&self, waiting: &mut Waiting<B>, channel: &W::Channel) {
         let Some(front) = self.front.upgrade() else {
             return;
         };
         for (id, bytes, beside, _) in waiting.take() {
             if front.holds(id) {
-                drop(channel.send(&bytes, beside));
-                front.key(id);
+                match channel.send(&bytes, beside) {
+                    Ok(()) => drop(front.key(id)),
+                    Err(err) => self.answer(id, Err(err)),
+                }
             }
         }
     }

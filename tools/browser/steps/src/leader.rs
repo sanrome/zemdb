@@ -28,8 +28,8 @@ use crate::files::check;
 use crate::js::{failed, now, sleep, within};
 use crate::lock::take_lock;
 use crate::worker::{
-    config, create_room, ids, lock_name, locks, on_room, on_users, open, secrets, user, user_key,
-    users, Sdk, QUIET_MS, TAB, WAIT_MS,
+    config, create_room, ids, lock_name, locks, locks_of, on_room, on_users, open, secrets, user,
+    user_key, users, Sdk, QUIET_MS, TAB, WAIT_MS,
 };
 use js_sys::{Array, ArrayBuffer, Reflect, Uint8Array};
 use serde_json::json;
@@ -261,6 +261,14 @@ async fn holds(sdk: &Sdk, room_id: &RoomId, watches: usize, writes: usize) -> Re
     }
 }
 
+/// Waits until the browser holds `want.0` requests of the locks of the tabs (`zemdb-tab:` and the id
+/// of a tab, as [`tab_name`] says), and `want.1` of them wait in their queues: `why` says what that
+/// is.
+async fn tab_locks(why: &str, want: (usize, usize)) -> Result<(), JsError> {
+    let of_a_tab = |name: &str| name.starts_with("zemdb-tab:");
+    until(why, || async { Ok(locks_of(of_a_tab).await? == want) }).await
+}
+
 /// The mutation ids of the commits that the via `id` saw, in the order they came.
 async fn mutations(id: &str) -> Result<Vec<String>, JsError> {
     let saw = seen(id).await?;
@@ -275,7 +283,8 @@ async fn mutations(id: &str) -> Result<Vec<String>, JsError> {
 /// say the server as the transport normalizes it. The follower opens a room, writes, reads and
 /// watches it through the leader, and the leader reads what the follower wrote; the follower waits
 /// in the queue of the lock of the directory, and its Worker calls the API of the OPFS for nothing,
-/// while that of the leader does.
+/// while that of the leader does. Once each shuts down, the follower first, it lets go of the lock
+/// of its tab, and the leader of its request of that of the follower.
 #[wasm_bindgen]
 pub async fn leader_follow(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "leader_follow", follow(&run)).await
@@ -341,6 +350,7 @@ async fn follow(run: &str) -> Result<(), JsError> {
     })?;
 
     follower.ok(Request::Shutdown).await?;
+    tab_locks("the follower lets go of the lock of its tab", (1, 0)).await?;
     let untouched = follower.touched().await?;
     check(untouched.is_empty(), || {
         format!("the follower called the API of the OPFS: {untouched:?}")
@@ -354,6 +364,7 @@ async fn follow(run: &str) -> Result<(), JsError> {
     check(queue == (0, 0), || {
         format!("once both shut down, the lock is held and waited for as {queue:?}")
     })?;
+    tab_locks("the leader lets go of the lock of its tab", (0, 0)).await?;
     follower.no_strays()?;
     leader.no_strays()
 }
@@ -576,6 +587,12 @@ async fn incompatible(run: &str) -> Result<(), JsError> {
         || format!("the open of a follower of a leader of {why} gave {refused:?}"),
     )?;
     followers.push(follower);
+    let queue = lock_name(run, other);
+    until(
+        "the follower of the leader of another version leaves the queue",
+        || async { Ok(locks(&queue).await? == (1, 0)) },
+    )
+    .await?;
     held.release().await?;
 
     sleep(QUIET_MS).await?;
@@ -592,10 +609,12 @@ async fn incompatible(run: &str) -> Result<(), JsError> {
 }
 
 /// A follower that shuts down with a subscription and a write in flight, which a via holds without
-/// an answer: the write is `OutcomeUnknown`, the leader keeps nothing of the follower in the room,
-/// and the write is not attempted again, past the idle timeout of the leader, which would retry
-/// it. And one whose Worker terminates, with the same: the leader ends its subscription at once,
-/// and its write goes on to its end, as that of a page that closed, retried with its mutation id.
+/// an answer: the write is `OutcomeUnknown`, the leader keeps nothing of the follower in the room
+/// nor of the lock of its tab, which the follower lets go of, and the write is not attempted again,
+/// past the idle timeout of the leader, which would retry it. And one whose Worker terminates,
+/// with the same: the leader ends its subscription at once, and lets the tab go, and its write
+/// goes on to its end, as that of a page that closed, retried with its mutation id. Once the
+/// leader shuts down, no lock of a tab is held.
 #[wasm_bindgen]
 pub async fn leader_close(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "leader_close", close(&run)).await
@@ -651,6 +670,7 @@ async fn close(run: &str) -> Result<(), JsError> {
         format!("the shutdown gave {shut:?}, {done} after the write {written}")
     })?;
     holds(&leader, &room_id, 0, 0).await?;
+    tab_locks("the follower lets go of the lock of its tab", (1, 0)).await?;
     sleep(IDLE_MS + 1000).await?;
     let commits = mutations(&id).await?;
     check(commits.len() == 1, || {
@@ -666,6 +686,7 @@ async fn close(run: &str) -> Result<(), JsError> {
     let (follower, _) = writing(scenario, &leader, &room_id, (THIRD, 6, 2)).await?;
     drop(follower);
     holds(&leader, &room_id, 0, 1).await?;
+    tab_locks("the leader lets the tab that terminated go", (1, 0)).await?;
     holds(&leader, &room_id, 0, 0).await?;
     let commits = mutations(&id).await?;
     let retried = commits.len() == 4 && commits[1..].iter().all(|of| *of == commits[1]);
@@ -682,6 +703,7 @@ async fn close(run: &str) -> Result<(), JsError> {
         format!("once the followers left, the lock is held and waited for as {queue:?}")
     })?;
     leader.ok(Request::Shutdown).await?;
+    tab_locks("the leader lets go of the lock of its tab", (0, 0)).await?;
     leader.no_strays()
 }
 

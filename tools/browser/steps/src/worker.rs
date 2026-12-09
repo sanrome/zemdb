@@ -566,6 +566,11 @@ async fn opened(sdk: &Sdk, config: DispatchConfig, room_id: &RoomId) -> Result<(
 /// How many requests of the lock `name` the browser holds, and how many wait in its queue, as
 /// `navigator.locks.query()` says: of every Worker of the origin.
 pub(crate) async fn locks(name: &str) -> Result<(usize, usize), JsError> {
+    locks_of(|of| of == name).await
+}
+
+/// As [`locks`], of the locks whose names `of` takes.
+pub(crate) async fn locks_of(of: impl Fn(&str) -> bool) -> Result<(usize, usize), JsError> {
     let navigator = Reflect::get(&js_sys::global(), &"navigator".into());
     let locks = navigator.and_then(|navigator| Reflect::get(&navigator, &"locks".into()));
     let locks = locks.map_err(failed("navigator.locks"))?;
@@ -579,8 +584,10 @@ pub(crate) async fn locks(name: &str) -> Result<(usize, usize), JsError> {
             .map_err(failed(which))?
             .unchecked_into();
         let named = |request: &JsValue| {
-            let of = Reflect::get(request, &"name".into()).ok();
-            of.and_then(|of| of.as_string()).as_deref() == Some(name)
+            let named = Reflect::get(request, &"name".into()).ok();
+            named
+                .and_then(|named| named.as_string())
+                .is_some_and(|named| of(&named))
         };
         Ok(requests.iter().filter(named).count())
     };

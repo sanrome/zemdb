@@ -12,8 +12,7 @@
 //! (`FetchTransport`) and the `CryptoEngine` over WebCrypto, with a key of the application for
 //! each room (`WebCryptoEngine`), and the entry point of a Worker that runs the dispatcher for its
 //! page, as one of the tabs of its directory (`dispatch::start_worker`); without it, the crate is
-//! empty there. The transport over HTTP
-//! (`native`) is only outside WebAssembly.
+//! empty there. The transport over HTTP (`native`) is only outside WebAssembly.
 #![cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
 #![forbid(unsafe_code)]
 // What does not run in WebAssembly is called only from the runtime of the client (`rt`): the lint

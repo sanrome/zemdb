@@ -108,12 +108,20 @@ jobs:
       # The unit tests in wasm32, in a dedicated Worker of the Chrome of the runner: those of the
       # harness, and from the root those of the storage (its layer over the OPFS) and of the client
       # (its runtime in the browser), with the wasm-bindgen-test-runner installed above, which
-      # .cargo/config.toml names.
+      # .cargo/config.toml names. The runner cuts a whole suite at 20 s unless
+      # WASM_BINDGEN_TEST_TIMEOUT says otherwise, and that of the client takes some 16 s, most of
+      # it the fixed waits of its tests.
       - run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test -p zemdb-browser-steps --target wasm32-unknown-unknown
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 60
       - run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test --target wasm32-unknown-unknown -p zemdb-storage --lib
         working-directory: .
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 60
       - run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test --target wasm32-unknown-unknown -p zemdb-client --no-default-features --features wasm --lib
         working-directory: .
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 60
 
   docs:
     name: Docs
