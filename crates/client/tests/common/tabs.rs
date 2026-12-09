@@ -16,6 +16,12 @@
 //!
 //! A channel open only to send ([`Channels::sender`]) receives nothing.
 //!
+//! A test may hold the grants back while what is sent still comes ([`TestBrowser::hold_grants`]),
+//! and then let those of each agent through, in the order it picks: so the lock of the directory,
+//! which a platform of the test gives, comes before the release of the lock of a tab that ended is
+//! told, as the browser may release the locks of a Worker that ends in any order; or the tabs that
+//! wait for that release are told in a given order.
+//!
 //! A test that fails with one seed of its generator fails again with it as long as it runs on a
 //! runtime of one thread (`current_thread`, as `#[tokio::test]`), without real I/O nor the real
 //! clock deciding what runs, and creates its origin within that runtime: [`TestBrowser::new`]
@@ -42,6 +48,9 @@ pub struct TestBrowser<B> {
 /// origin waits for it.
 pub type Pick = Box<dyn FnMut(u64) -> u64 + Send>;
 
+/// What a test runs once something comes.
+type Hook = Box<dyn FnOnce() + Send>;
+
 impl<B: Clone + Send + 'static> TestBrowser<B> {
     /// An origin whose deliveries and grants `pick` orders, from a task of the runtime of Tokio of
     /// the test.
@@ -55,6 +64,8 @@ impl<B: Clone + Send + 'static> TestBrowser<B> {
             locks: HashMap::new(),
             wires: BTreeMap::new(),
             grants: BTreeMap::new(),
+            held: None,
+            on_shared: HashMap::new(),
             pick,
             queued: Arc::clone(&queued),
         }));
@@ -67,6 +78,16 @@ impl<B: Clone + Send + 'static> TestBrowser<B> {
 }
 
 impl<B> TestBrowser<B> {
+    /// Holds back the grants of the locks that are not told yet, and those that come, until what
+    /// it gives is dropped, but those of the agents it lets through: what is sent still comes
+    /// meanwhile.
+    pub fn hold_grants(&self) -> HeldGrants<B> {
+        lock(&self.origin).held = Some(HashSet::new());
+        HeldGrants {
+            origin: Arc::clone(&self.origin),
+        }
+    }
+
     /// A new agent of the origin: the Worker of a tab.
     pub fn tab(&self) -> TestTab<B> {
         let agent = lock(&self.origin).next_id();
@@ -157,6 +178,10 @@ struct Origin<B> {
     wires: BTreeMap<(u64, u64), VecDeque<Received<B>>>,
     /// The grants not told yet, by the names of their locks, each in the order of its queue.
     grants: BTreeMap<String, VecDeque<Granted>>,
+    /// The agents whose grants the test lets through, while it holds the others back.
+    held: Option<HashSet<u64>>,
+    /// What runs once the next shared request of an agent comes, by the agent.
+    on_shared: HashMap<u64, Hook>,
     /// What picks the next delivery or grant, and how long to wait for it.
     pick: Pick,
     /// What wakes the task that delivers and grants.
@@ -237,7 +262,20 @@ impl<B> Origin<B> {
     }
 
     fn pending(&self) -> bool {
-        !self.wires.is_empty() || !self.grants.is_empty()
+        !self.wires.is_empty() || !self.next_grants().is_empty()
+    }
+
+    /// The grants that may be told next, each by the name of its lock and its place among the
+    /// next grants of the lock, but those that the test holds back.
+    fn next_grants(&self) -> Vec<(String, usize)> {
+        let through = |agent: &u64| self.held.as_ref().is_none_or(|held| held.contains(agent));
+        let mut next = Vec::new();
+        for (name, granted) in &self.grants {
+            let grants = granted[0].grants.iter().enumerate();
+            let through = grants.filter(|(_, (agent, _))| through(agent));
+            next.extend(through.map(|(at, _)| (name.clone(), at)));
+        }
+        next
     }
 
     /// Delivers the next message of one sender to one receiver, if the receiver is still open, or
@@ -247,9 +285,8 @@ impl<B> Origin<B> {
         if !self.pending() {
             return;
         }
-        let wires = self.wires.len();
-        let next = self.grants.values().map(|granted| granted[0].grants.len());
-        let at = (self.pick)((wires + next.sum::<usize>()) as u64) as usize;
+        let (wires, next) = (self.wires.len(), self.next_grants());
+        let at = (self.pick)((wires + next.len()) as u64) as usize;
         if at < wires {
             let key = *self.wires.keys().nth(at).unwrap();
             let wire = self.wires.get_mut(&key).unwrap();
@@ -263,16 +300,7 @@ impl<B> Origin<B> {
                 open.arrived.notify_one();
             }
         } else {
-            let mut at = at - wires;
-            let name = self.grants.iter().find_map(|(name, granted)| {
-                let next = granted[0].grants.len();
-                if at < next {
-                    return Some(name.clone());
-                }
-                at -= next;
-                None
-            });
-            let name = name.unwrap();
+            let (name, at) = next[at - wires].clone();
             let granted = self.grants.get_mut(&name).unwrap();
             let (_, grant) = granted[0].grants.remove(at);
             if granted[0].grants.is_empty() {
@@ -326,6 +354,28 @@ impl<B> Origin<B> {
     }
 }
 
+/// The grants of the locks of an origin held back, until it is dropped.
+pub struct HeldGrants<B> {
+    origin: Arc<Mutex<Origin<B>>>,
+}
+
+impl<B> HeldGrants<B> {
+    /// Lets the grants of the agent `tab` through from now on.
+    pub fn let_through(&self, tab: &TestTab<B>) {
+        let mut origin = lock(&self.origin);
+        origin.held.get_or_insert_default().insert(tab.agent);
+        origin.queued.notify_one();
+    }
+}
+
+impl<B> Drop for HeldGrants<B> {
+    fn drop(&mut self) {
+        let mut origin = lock(&self.origin);
+        origin.held = None;
+        origin.queued.notify_one();
+    }
+}
+
 /// An agent of an origin: the Worker of a tab, with its channels and its locks. Its clones are the
 /// same agent.
 pub struct TestTab<B> {
@@ -343,6 +393,14 @@ impl<B> Clone for TestTab<B> {
 }
 
 impl<B> TestTab<B> {
+    /// Runs `hook` once the next shared request of the agent comes, as its future gives it: in
+    /// the turn of the task that waits for it, before that task goes on.
+    pub fn when_shared_comes(&self, hook: impl FnOnce() + Send + 'static) {
+        lock(&self.origin)
+            .on_shared
+            .insert(self.agent, Box::new(hook));
+    }
+
     /// How many channels the agent has open, and how many locks it holds or waits for.
     pub fn kept(&self) -> (usize, usize) {
         let origin = lock(&self.origin);
@@ -473,7 +531,12 @@ impl<B: Send + 'static> Locks for TestTab<B> {
     async fn shared(&self, name: &str) -> Result<(), ClientError> {
         let (_asked, granted) = self.ask(name, true)?;
         let ended = |_| ClientError::Config("The Worker ended".to_string());
-        granted.await.map_err(ended)
+        granted.await.map_err(ended)?;
+        let hook = lock(&self.origin).on_shared.remove(&self.agent);
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(())
     }
 }
 

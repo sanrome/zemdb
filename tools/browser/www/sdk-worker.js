@@ -8,9 +8,10 @@
 // not take: `panic`, a panic in a task of the Worker, with tasks ready behind it; `allocate`, an
 // allocation that fails in one; `['hold', path]`, a file of the layer over the OPFS that the
 // Worker opens and holds, for a task ready behind the panic to write to, which posts `held` once
-// it holds it; `start-again`, a second start of the entry point, whose outcome it posts; and
+// it holds it; `start-again`, a second start of the entry point, whose outcome it posts;
 // `touched`, which posts how many calls to the API of the OPFS the Worker made so far, by their
-// names, as the layer below counts them.
+// names, as the layer below counts them; and `['busy', ms]`, which posts `busy` and keeps the
+// Worker busy for `ms` milliseconds, as a long work of the CPU, during which it takes no message.
 import init, {
   sdk_worker, sdk_worker_panic, sdk_worker_alloc, sdk_worker_hold,
 } from './pkg/zemdb_browser_steps.js';
@@ -63,6 +64,12 @@ self.addEventListener('message', ({ data }) => {
       () => self.postMessage('held'),
       (error) => self.postMessage(`held: ${error.message}`),
     );
+  } else if (Array.isArray(data) && data[0] === 'busy') {
+    self.postMessage('busy');
+    const end = performance.now() + data[1];
+    while (performance.now() < end) {
+      // Busy: no task of the Worker runs.
+    }
   } else if (data === 'touched') {
     self.postMessage(`touched: ${JSON.stringify(touched)}`);
   } else if (data === 'start-again') {

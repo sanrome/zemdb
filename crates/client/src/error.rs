@@ -110,11 +110,11 @@ pub enum ClientError {
     /// leader went away, a command of the page that no tab served within 10 s, or that waited
     /// while the tab found a leader of another version, person or server; and a command of the
     /// page past the most that wait for a tab that serves them (1024 commands, or 64 MiB), also a
-    /// key, which the engine does not take. None of them ran. Once its leader went away, also a
-    /// command but a write or a discard that the tab sent the leader and got no reply, which may
-    /// have run; and, as its value, a subscription of the page, once the tab waited 10 s or found a
-    /// leader of another version, person or server, which lives on, and as its last value once a
-    /// leader serves the tab again. Its message says which.
+    /// key, which the engine does not take. None of them ran. Once the tab shut down, also a
+    /// command of no room that the tab sent its leader and got no reply; and, as its value, a
+    /// subscription of the page, once the tab waited 10 s without a leader or found one of another
+    /// version, person or server, which lives on, and is restored once a leader serves the tab or
+    /// it leads. Its message says which.
     #[error("The directory of the client is in use, or no tab serves it: {0}")]
     InUse(String),
 }

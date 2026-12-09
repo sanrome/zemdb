@@ -4,7 +4,7 @@
 mod follow;
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot};
@@ -55,7 +55,10 @@ pub struct Entered<W: Locks, C> {
 /// it dispatched, so that a write among them encrypts with the key before; it answers it as
 /// `set_key` and `remove_key` answer; and once the key of the room changed, the subscriptions of
 /// the room subscribe again (`Dispatcher::renew`). What the dispatcher publishes for a tab goes
-/// through its channel, in the order it publishes it. One task does all of it, so that none of it
+/// through its channel, in the order it publishes it. A tab that leads once it followed restores
+/// the registry of its front in its dispatcher first ([`Tab`]): the commands of its page of a
+/// room whose `room` is in flight wait in the hub, in their order, until it answers, and those of
+/// the other rooms go meanwhile. One task does all of it, so that none of it
 /// interleaves, and takes the commands of the page of the leader and gives its front what the
 /// dispatcher publishes for it, with no channel.
 ///
@@ -125,7 +128,10 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static> Hub<B> {
         let (front, serving, mut inbox) = built;
         let channels = (entered.own, entered.directory);
         drop(rt::spawn(async move {
-            serving.serve(&mut inbox, channels, entered.held).await;
+            let waiting = VecDeque::new();
+            serving
+                .serve(&mut inbox, channels, entered.held, waiting)
+                .await;
         }));
         Self { front }
     }
@@ -175,22 +181,33 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         (front, serving, inbox)
     }
 
+    /// Serves the page and the other tabs, until the `Shutdown` of the page, or until the page
+    /// and its front are gone. The commands of the page that wait for the restoration of their
+    /// rooms, from `waiting` on, go to the dispatcher once they wait no more, in their order.
     async fn serve(
         mut self,
         inbox: &mut Inbox<B>,
         (own, directory): (W::Channel, W::Channel),
         held: W::Held,
+        mut waiting: VecDeque<(u64, Request)>,
     ) {
         let mut asked = FuturesUnordered::new();
+        self.release(&mut waiting).await;
         let shutdown = loop {
             tokio::select! {
                 biased;
                 event = self.next(inbox) => match event {
                     Some(Event::Page(id, Request::Shutdown, _)) => break Some(id),
+                    Some(Event::Page(id, request, _)) if self.waits(id) => {
+                        waiting.push_back((id, request));
+                    }
                     Some(Event::Page(id, request @ (Request::Key(_) | Request::RemoveKey(_)), _)) => {
                         self.page(id, request).await;
                     }
-                    Some(event) => self.take(event, &directory),
+                    Some(event) => {
+                        self.take(event, &directory);
+                        self.release(&mut waiting).await;
+                    }
                     // The page and its front are gone.
                     None => break None,
                 },
@@ -208,7 +225,24 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
         drop((held, asked, registered, own, directory));
         let Some(shutdown) = shutdown else { return };
         self.dispatch(PAGE, shutdown, Request::Shutdown);
-        self.after(inbox, Vec::new()).await;
+        self.after(inbox, Vec::from(waiting)).await;
+    }
+
+    /// Dispatches the commands of the page of `waiting` that no longer wait for the restoration of
+    /// their rooms, in their order.
+    async fn release(&self, waiting: &mut VecDeque<(u64, Request)>) {
+        for (id, request) in std::mem::take(waiting) {
+            if self.waits(id) {
+                waiting.push_back((id, request));
+            } else {
+                self.page(id, request).await;
+            }
+        }
+    }
+
+    /// Whether the command `id` of the page waits for the restoration of its room.
+    fn waits(&self, id: u64) -> bool {
+        self.front.upgrade().is_some_and(|front| front.waits(id))
     }
 
     /// Once the `Shutdown` of the page went to the dispatcher, dispatches `waiting`, the commands
@@ -229,11 +263,11 @@ impl<B: Clone + Default + ClientConcurrencyBounds + 'static, W: Channels<B> + Lo
 
     /// The next event of `inbox`, but a command of the page that its front no longer holds: one
     /// that it ended before it came, once the leader of the tab went away or the tab shut down,
-    /// which goes nowhere.
+    /// which goes nowhere, or that it gave the tab again to go to the next leader.
     async fn next(&self, inbox: &mut Inbox<B>) -> Option<Event<B>> {
         loop {
             let event = inbox.recv().await?;
-            let ended = |id| self.front.upgrade().is_some_and(|front| !front.holds(id));
+            let ended = |id| self.front.upgrade().is_some_and(|front| front.stale(id));
             if !matches!(event, Event::Page(id, ..) if ended(id)) {
                 return Some(event);
             }

@@ -7,14 +7,20 @@
 //
 // Without --suites it runs the default suites of the page, then the suite `isolation` in
 // another context of the browser, with the same run id, the suite `rooms` in a third one, and in
-// Chromium the suite `quota` in a fourth context, whose quota it makes small through CDP.
-// `--suites quota` runs that suite alone, with its quota, and only in Chromium. --executable runs
-// another build of the browser than the one of Playwright. A step can print a console message
-// that starts with `harness note: `, which the runner prints as a note of the run. --self-check
+// Chromium the suite `quota` in a fourth context, whose quota it makes small through CDP, and the
+// suite `frozen` in a fifth, whose second page it freezes through CDP when a step asks.
+// `--suites quota` and `--suites frozen` run that suite alone, and only in Chromium. --executable
+// runs another build of the browser than the one of Playwright. A step can print a console message
+// that starts with `harness note: `, which the runner prints as a note of the run, or with
+// `harness lifecycle: ` and a state (`frozen` or `active`), which the runner gives the second page
+// of its context through CDP (`Page.setWebLifecycleState`), and then posts the state on the
+// `BroadcastChannel` LIFECYCLE_CHANNEL, or why it could not set it. --self-check
 // checks the runner itself: a run of each of the suites `fails`, `fails_in_peer` and `panics`,
 // whose step fails or panics on purpose, has to fail, naming the step and giving its error.
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
@@ -29,8 +35,16 @@ const SERVER_START_TIMEOUT_MS = 30_000;
 const SERVER_STOP_TIMEOUT_MS = 15_000;
 // The quota of the origin for the suite `quota`, whose step writes over it.
 const QUOTA_BYTES = 4 * 1024 * 1024;
+// The longest the browser of the suite `frozen` may take to start, and to stop.
+const AWAKE_TIMEOUT_MS = 30_000;
 // The start of a console message of a step that the runner prints, as a note of the run.
 const NOTE = 'harness note: ';
+// The start of a console message of a step that asks for a lifecycle state of the second page,
+// and the channel on which the runner answers.
+const LIFECYCLE = 'harness lifecycle: ';
+const LIFECYCLE_CHANNEL = 'zemdb-harness-lifecycle';
+// The suites that run alone, and only in Chromium: what they need is set through CDP.
+const CDP_SUITES = ['quota', 'frozen'];
 
 const options = parseArgs(process.argv.slice(2));
 process.exitCode = options.selfCheck ? await selfCheck() : await run();
@@ -66,8 +80,10 @@ function parseArgs(args) {
     usage(`unknown browser ${options.browser}`);
   }
   const named = options.suites?.split(',') ?? [];
-  if (named.includes('quota') && (named.length > 1 || options.browser !== 'chromium')) {
-    usage('the suite quota runs alone, and only in Chromium: its quota is set through CDP');
+  for (const suite of CDP_SUITES) {
+    if (named.includes(suite) && (named.length > 1 || options.browser !== 'chromium')) {
+      usage(`the suite ${suite} runs alone, and only in Chromium: it needs CDP`);
+    }
   }
   return options;
 }
@@ -91,6 +107,7 @@ async function run() {
     console.log(`${options.browser} ${browser.version()}, test server at ${server.url}`);
     const runId = randomBytes(8).toString('hex');
     const quotaPage = { query: `?suites=quota&run=${runId}`, quota: QUOTA_BYTES };
+    const frozenPage = { query: `?suites=frozen&run=${runId}`, freezable: true };
     let pages = options.suites === null
       ? [
         { query: `?run=${runId}` },
@@ -100,19 +117,26 @@ async function run() {
       : [{ query: `?suites=${encodeURIComponent(options.suites)}&run=${runId}` }];
     if (options.suites === 'quota') {
       pages = [quotaPage];
+    } else if (options.suites === 'frozen') {
+      pages = [frozenPage];
     }
-    // The quota of an origin can be set only through CDP, which only Chromium has.
+    // The quota of an origin, and the lifecycle state of a page, can be set only through CDP,
+    // which only Chromium has.
     if (options.suites === null && options.browser === 'chromium') {
-      pages.push(quotaPage);
+      pages.push(quotaPage, frozenPage);
     } else if (options.suites === null) {
       console.log(`quota: not run in ${options.browser}, which has no CDP to set the quota of the origin`);
+      console.log(`frozen: not run in ${options.browser}, which has no CDP to freeze a page`);
     }
-    for (const { query, quota } of pages) {
+    for (const { query, quota, freezable } of pages) {
       // A context of its own for each page: the second default one checks the isolation, the
-      // third measures, and the fourth has a small quota.
-      const context = await browser.newContext();
-      const result = await runPage(context, `${server.url}${query}`, quota);
-      await context.close();
+      // third measures, the fourth has a small quota, and the fifth, of a browser of its own,
+      // freezes its second page.
+      const own = freezable ? await freezableBrowser() : null;
+      const context = own?.context ?? await browser.newContext();
+      const result = await runPage(context, `${server.url}${query}`, quota).finally(async () => {
+        await (own === null ? context.close() : own.close());
+      });
       // The isolation is checked with the run id of the URL: a page that took another one would
       // look for the files of another run.
       if (result.status === 'pass' && result.run !== runId) {
@@ -140,11 +164,37 @@ async function run() {
 // quota of the origin in the context is that many bytes, set through CDP before the page opens.
 async function runPage(context, url, quota) {
   const log = [];
+  // The first page, and the second, once the first opens it, with its session of CDP.
+  let first = null;
+  let second = null;
+  let secondCdp = null;
+  // Sets the lifecycle state of the second page that a step asks for, and answers the step.
+  const lifecycle = async (state) => {
+    let said = state;
+    try {
+      if (second === null) {
+        throw new Error('there is no second page');
+      }
+      secondCdp ??= await context.newCDPSession(second);
+      await secondCdp.send('Page.setWebLifecycleState', { state });
+    } catch (error) {
+      said = `not set: ${error.message}`;
+    }
+    log.push(`[runner] the second page ${said}`);
+    const answer = ([name, text]) => {
+      const channel = new BroadcastChannel(name);
+      channel.postMessage(text);
+      channel.close();
+    };
+    await first?.evaluate(answer, [LIFECYCLE_CHANNEL, said]).catch(() => {});
+  };
   const watch = (page, name) => {
     page.on('console', (message) => {
       log.push(`[${name}] ${message.type()}: ${message.text()}`);
       if (message.text().startsWith(NOTE)) {
         console.log(`note (${name}): ${message.text().slice(NOTE.length)}`);
+      } else if (message.text().startsWith(LIFECYCLE)) {
+        lifecycle(message.text().slice(LIFECYCLE.length));
       }
     });
     page.on('pageerror', (error) => log.push(`[${name}] uncaught: ${error.message}`));
@@ -153,6 +203,11 @@ async function runPage(context, url, quota) {
   let pages = 0;
   context.on('page', (page) => {
     watch(page, pages === 0 ? 'page' : 'second page');
+    if (pages === 0) {
+      first = page;
+    } else {
+      [second, secondCdp] = [page, null];
+    }
     pages += 1;
   });
   const page = await context.newPage();
@@ -205,6 +260,73 @@ function report(result) {
     for (const line of result.log ?? []) {
       console.log(`  ${line}`);
     }
+  }
+}
+
+// A Chromium of its own, which the runner starts and reaches through CDP without the defaults of
+// Playwright, and its default context, for the suite `frozen`: Playwright keeps each page of its
+// own contexts awake (its emulation of the focus), and Chromium does not freeze a page that is
+// kept awake. `close` stops it.
+async function freezableBrowser() {
+  const profile = mkdtempSync(join(tmpdir(), 'zemdb-harness-'));
+  const executable = options.executable ?? playwright.chromium.executablePath();
+  const args = [
+    `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run',
+    '--no-default-browser-check', '--no-sandbox', '--disable-popup-blocking', 'about:blank',
+  ];
+  // In a process group of its own, which `stop` ends whole, with the helpers of the browser.
+  const child = spawn(executable, options.headed ? args : ['--headless', ...args], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    detached: true,
+  });
+  const exit = new Promise((resolve) => child.on('exit', resolve));
+  const end = (signal) => {
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // The group already ended.
+    }
+  };
+  const stop = async () => {
+    end('SIGTERM');
+    let timer;
+    const stopped = await Promise.race([
+      exit.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), AWAKE_TIMEOUT_MS); }),
+    ]);
+    clearTimeout(timer);
+    if (!stopped) {
+      end('SIGKILL');
+      await exit;
+    }
+    end('SIGKILL');
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  };
+  try {
+    const endpoint = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('the browser of the suite frozen did not start')), AWAKE_TIMEOUT_MS);
+      let said = '';
+      child.stderr.on('data', (chunk) => {
+        said += chunk;
+        const listening = /DevTools listening on (ws:\/\/\S+)/.exec(said);
+        if (listening !== null) {
+          clearTimeout(timer);
+          resolve(listening[1]);
+        }
+      });
+      child.on('error', (error) => reject(error));
+    });
+    const connected = await playwright.chromium.connectOverCDP(endpoint, { noDefaults: true });
+    return {
+      context: connected.contexts()[0],
+      async close() {
+        await connected.close();
+        await stop();
+      },
+    };
+  } catch (error) {
+    await stop();
+    throw error;
   }
 }
 

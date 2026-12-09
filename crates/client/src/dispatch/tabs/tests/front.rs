@@ -382,7 +382,7 @@ fn value_of(subscription: u64) -> Message {
 }
 
 #[test]
-fn what_went_on_without_a_reply_ends_as_its_command_says_once_the_leader_went_away_or_the_tab_shut_down(
+fn what_went_on_without_a_reply_ends_or_goes_again_as_its_command_says_once_the_leader_went_away_or_the_tab_shut_down(
 ) {
     for shutdown in [false, true] {
         let mut test = Test::new();
@@ -401,25 +401,22 @@ fn what_went_on_without_a_reply_ends_as_its_command_says_once_the_leader_went_aw
         let table = |call| Request::Table(notes(&room_b), call);
         let key = || Key::new().with("number", 1);
         let row = || crate::Row::new().with("text", "Hi");
-        let of_room = |room_id: &RoomId| {
-            if shutdown {
-                closed(room_id)
-            } else {
-                Err(gone())
-            }
+        // Once the leader went away, what can run again goes again to the next leader; once the
+        // tab shut down, it ends as after a shutdown.
+        let of_room = |room_id: &RoomId| shutdown.then(|| closed(room_id));
+        let unknown = Some(Err(ClientError::OutcomeUnknown));
+        let close = match shutdown {
+            true => closed(&room_a),
+            false => Ok(Answer::Done),
         };
-        let unknown = Err(ClientError::OutcomeUnknown);
         // Each command, and how it ends.
         let commands = [
             (table(TableCall::Insert(row())), unknown.clone()),
             (table(TableCall::Update(key(), row())), unknown.clone()),
             (table(TableCall::Delete(key())), unknown.clone()),
             (Request::Room(room_b.clone(), RoomCall::Discard), unknown),
-            (Request::Unwatch(subscription), Ok(Answer::Done)),
-            (
-                Request::Room(room_a.clone(), RoomCall::Close),
-                of_room(&room_a),
-            ),
+            (Request::Unwatch(subscription), Some(Ok(Answer::Done))),
+            (Request::Room(room_a.clone(), RoomCall::Close), Some(close)),
             (
                 Request::Room(room_b.clone(), RoomCall::Open),
                 of_room(&room_b),
@@ -438,12 +435,15 @@ fn what_went_on_without_a_reply_ends_as_its_command_says_once_the_leader_went_aw
                 Request::Watch(notes(&room_a), Watch::Rows(Scan::new())),
                 of_room(&room_a),
             ),
-            (Request::ClientId, Err(gone())),
+            (Request::ClientId, shutdown.then(|| Err(gone()))),
         ];
-        let mut ended = Vec::new();
+        let (mut ended, mut again) = (Vec::new(), Vec::new());
         for (request, result) in commands {
-            test.send(request).unwrap();
-            ended.push((test.last, result));
+            let own = test.send(request.clone()).unwrap();
+            match result {
+                Some(result) => ended.push((test.last, result)),
+                None => again.push((own, test.last, request)),
+            }
         }
         let first = test.sent.lock().unwrap()[3].0;
         // A confirmation, whose reply goes nowhere, a command that the tab keeps, and a
@@ -452,10 +452,22 @@ fn what_went_on_without_a_reply_ends_as_its_command_says_once_the_leader_went_aw
         let kept = test.send(Request::Room(room_b.clone(), RoomCall::Status));
         let status = test.last;
         let shutting = test.send(Request::Shutdown).unwrap();
-        assert_eq!(replies(&end(&test, shutdown, kept)), ended, "{shutdown}");
-        // What it ended it no longer holds, for the tab to drop it if it did not take it yet.
+        let mut given = Vec::new();
+        let came = test.came(|| given = test.front.end(shutdown, |own| Some(own) == kept));
+        assert_eq!(replies(&came), ended, "{shutdown}");
+        let to_go = again
+            .iter()
+            .map(|(own, _, request)| (*own, request.clone()));
+        assert_eq!(given, to_go.collect::<Vec<_>>());
+        // What it ended it no longer holds, for the tab to drop it if it did not take it yet; what
+        // goes again it holds, but the tab drops the command of the page that it did not take.
         assert!(!test.front.holds(first) && !test.front.holds(confirm));
+        assert!(test.front.stale(first) && test.front.stale(confirm));
         assert!(test.front.holds(kept.unwrap()) && test.front.holds(shutting));
+        assert!(!test.front.stale(kept.unwrap()) && !test.front.stale(shutting));
+        for (own, ..) in &again {
+            assert!(test.front.holds(*own) && test.front.stale(*own));
+        }
         // The registry: no subscription and no request of a token; once the leader went away, the
         // rooms that nothing closed stay, and once the tab shut down, none does.
         let rooms = (!shutdown).then(|| room("room-c")).into_iter();
@@ -469,6 +481,12 @@ fn what_went_on_without_a_reply_ends_as_its_command_says_once_the_leader_went_aw
         assert_eq!(replies(&replied), [(status, closed(&room_b))]);
         let replied = test.answer(shutting, Ok(Answer::Done));
         assert_eq!(replies(&replied), [(test.last, Ok(Answer::Done))]);
+        // What went again gets the reply of the next leader, once.
+        for (own, id, _) in again {
+            let replied = test.answer(own, closed(&room_b));
+            assert_eq!(replies(&replied), [(id, closed(&room_b))]);
+            assert!(test.answer(own, closed(&room_b)).is_empty());
+        }
         assert!(test.front.state().sent.is_empty());
     }
 }
@@ -519,7 +537,7 @@ fn a_removal_that_went_to_a_leader_leaves_no_mark_and_the_next_leader_does_not_g
     // it could take out a key of A that the leader that went away got since, from another tab.
     test.front.alone(true);
     let restored = test.front.found();
-    let restored = restored.into_iter().map(|(request, ())| request);
+    let restored = restored.into_iter().map(|(_, request, ())| request);
     assert_eq!(restored.collect::<Vec<_>>(), []);
 }
 
@@ -613,37 +631,24 @@ fn confirmed(test: &mut Test, subscription: u64) -> Vec<Message> {
 }
 
 #[test]
-fn without_a_leader_a_subscription_lives_on_and_ends_once_a_leader_serves_the_tab_or_it_shut_down()
-{
-    for shutdown in [false, true] {
-        let mut test = Test::new();
-        test.open(&room("room-a"), Ok(Answer::Done));
-        let (idle, busy) = (subscribed(&mut test, 60), subscribed(&mut test, 70));
-        // The second has a value that the page did not confirm.
-        assert_eq!(test.publish(value_of(70)).len(), 1);
-        // The leader went away: nothing comes of them, and what it sends of them goes nowhere.
-        assert!(end(&test, false, None).is_empty());
-        assert!(test.publish(value_of(60)).is_empty());
-        assert_eq!(test.front.state().subscriptions.len(), 2);
-        assert!(test.front.state().of_leader.is_empty());
-        // Once a leader serves the tab, or it shut down, each ends once its value is confirmed:
-        // with `InUse` before, unless it shut down. The registry does not hold their rooms.
-        let next = |of| if shutdown { ended(of) } else { in_use(of) };
-        let came = test.came(|| match shutdown {
-            true => test.front.end(true, |_| false),
-            false => drop(test.front.found()),
-        });
-        assert_eq!(came, [next(idle)]);
-        assert!(test.rooms().is_empty());
-        // Ending again, also with the shutdown, changes nothing of them.
-        assert!(end(&test, true, None).is_empty());
-        assert_eq!(confirmed(&mut test, busy), [next(busy)]);
-        if !shutdown {
-            assert_eq!(confirmed(&mut test, idle), [ended(idle)]);
-            assert_eq!(confirmed(&mut test, busy), [ended(busy)]);
-        }
-        assert!(test.front.state().subscriptions.is_empty());
-    }
+fn without_a_leader_a_subscription_lives_on_and_ends_once_the_tab_shut_down() {
+    let mut test = Test::new();
+    test.open(&room("room-a"), Ok(Answer::Done));
+    let (idle, busy) = (subscribed(&mut test, 60), subscribed(&mut test, 70));
+    // The second has a value that the page did not confirm.
+    assert_eq!(test.publish(value_of(70)).len(), 1);
+    // The leader went away: nothing comes of them, and what it sends of them goes nowhere.
+    assert!(end(&test, false, None).is_empty());
+    assert!(test.publish(value_of(60)).is_empty());
+    assert_eq!(test.front.state().subscriptions.len(), 2);
+    assert!(test.front.state().of_leader.is_empty());
+    // Once the tab shut down, each ends once its value is confirmed, and the registry does not
+    // hold their rooms; ending again changes nothing of them.
+    assert_eq!(end(&test, true, None), [ended(idle)]);
+    assert!(test.rooms().is_empty());
+    assert!(end(&test, true, None).is_empty());
+    assert_eq!(confirmed(&mut test, busy), [ended(busy)]);
+    assert!(test.front.state().subscriptions.is_empty());
     // An `Unwatch` of one without a leader answers at once, goes no further, and nothing more
     // comes of it, also with a confirmation.
     let mut test = Test::new();
@@ -676,7 +681,10 @@ fn without_a_leader_a_subscription_lives_on_and_ends_once_a_leader_serves_the_ta
     test.send(Request::Room(room_b.clone(), RoomCall::Close))
         .unwrap();
     let closing = test.last;
-    assert_eq!(replies(&end(&test, false, None)), [(closing, Err(gone()))]);
+    assert_eq!(
+        replies(&end(&test, false, None)),
+        [(closing, Ok(Answer::Done))]
+    );
     assert_eq!(test.rooms(), HashSet::from([room("room-a")]));
     assert_eq!(confirmed(&mut test, left), [ended(left)]);
     let subscriptions = test
@@ -707,11 +715,9 @@ fn without_a_leader_each_subscription_gets_in_use_once_after_the_value_it_has_an
     assert!(confirmed(&mut test, busy).is_empty());
     assert!(test.came(|| test.front.tell()).is_empty());
     assert_eq!(test.front.state().subscriptions.len(), 2);
-    // Once a leader serves the tab, they end without `InUse` again: the page has it.
-    assert_eq!(
-        test.came(|| drop(test.front.found())),
-        [ended(idle), ended(busy)]
-    );
+    // Once a leader serves the tab, nothing comes of them until their room is restored.
+    assert!(test.came(|| drop(test.front.found())).is_empty());
+    assert_eq!(test.front.state().subscriptions.len(), 2);
 }
 
 #[test]
@@ -865,10 +871,11 @@ fn without_a_leader_the_front_answers_a_close_a_mode_and_a_key_from_its_registry
     assert_eq!(test.keys.0.lock().unwrap().len(), 4);
     // A key after a removal of its room takes its place in the registry.
     assert_eq!(test.send(Request::Key(room_c.clone())), None);
-    // The registry: its keys, the removals that it gave without a leader, which leave it, and its
-    // modes go to the next leader, and the front answers nothing more itself.
+    // The registry: its keys, the removals that it gave without a leader, which leave it, its
+    // rooms and the modes of those closed go to the next leader, and the front answers nothing
+    // more itself.
     let restored = test.front.found();
-    let restored = restored.into_iter().map(|(request, ())| request);
+    let restored = restored.into_iter().map(|(_, request, ())| request);
     let restored = restored.collect::<Vec<_>>();
     let keys = [
         Request::RemoveKey(room_b.clone()),
@@ -876,7 +883,7 @@ fn without_a_leader_the_front_answers_a_close_a_mode_and_a_key_from_its_registry
     ];
     assert!(keys.iter().all(|key| restored[..2].contains(key)));
     let mode = call(&room_c, RoomCall::SetFreshness(Freshness::Live));
-    assert_eq!(restored[2..], [mode]);
+    assert_eq!(restored[2..], [call(&room_b, RoomCall::Open), mode]);
     let registry = test.front.state().keys.keys().cloned().collect::<Vec<_>>();
     assert_eq!(registry, std::slice::from_ref(&room_c));
     assert!(test.send(call(&room_c, RoomCall::Close)).is_some());
@@ -889,4 +896,140 @@ fn without_a_leader_the_front_answers_a_close_a_mode_and_a_key_from_its_registry
     test.answer(shutdown, Ok(Answer::Done));
     let mode = call(&room_c, RoomCall::SetFreshness(Freshness::Periodic));
     assert_eq!(test.send(mode), None);
+}
+
+#[test]
+fn a_subscription_restored_keeps_its_id_and_one_that_does_not_subscribe_again_ends_with_its_error_or_is_let_go(
+) {
+    let mut test = Test::new();
+    let room_a = room("room-a");
+    test.open(&room_a, Ok(Answer::Done));
+    let kept = subscribed(&mut test, 60);
+    let failing = subscribed(&mut test, 70);
+    let unwatched = subscribed(&mut test, 80);
+    end(&test, false, None);
+    // The next leader: the room goes first, and what the page sends of it waits for its reply.
+    let restored = test.front.found();
+    let [(own, Request::Room(of, RoomCall::Open), ())] = &restored[..] else {
+        panic!("{restored:?}");
+    };
+    assert_eq!(*of, room_a);
+    let status = test.send(Request::Room(room_a.clone(), RoomCall::Status));
+    let status = status.unwrap();
+    assert!(test.front.waits(status));
+    let before = test.sent.lock().unwrap().len();
+    assert_eq!(test.answer(*own, Ok(Answer::Done)), []);
+    assert!(!test.front.waits(status));
+    // Once it answered, the three subscribe again, in their order.
+    let again = test.sent.lock().unwrap()[before..].to_vec();
+    let watch = Request::Watch(notes(&room_a), Watch::Rows(Scan::new()));
+    assert_eq!(again.len(), 3, "{again:?}");
+    assert!(again.iter().all(|(_, request)| *request == watch));
+    // The page lets go of the third meanwhile, at once, as it has no leader yet.
+    assert_eq!(test.send(Request::Unwatch(unwatched)), None);
+    // The first has its id in the leader: its value comes with its own id.
+    assert_eq!(test.answer(again[0].0, Ok(Answer::Subscription(90))), []);
+    let value = Message::Notice(Notice::Value {
+        tab: PAGE,
+        subscription: kept,
+        value: Ok(Answer::Row(None)),
+    });
+    assert_eq!(test.publish(value_of(90)), [value]);
+    // The second does not subscribe again: its error is its value, and it ends once confirmed.
+    let refused = ClientError::Storage("It does not subscribe".to_string());
+    let failed = Message::Notice(Notice::Value {
+        tab: PAGE,
+        subscription: failing,
+        value: Err(refused.clone()),
+    });
+    assert_eq!(test.answer(again[1].0, Err(refused)), [failed]);
+    assert_eq!(confirmed(&mut test, failing), [ended(failing)]);
+    // The third subscribed again once the page let go of it: the leader lets go of it.
+    let before = test.sent.lock().unwrap().len();
+    assert_eq!(test.answer(again[2].0, Ok(Answer::Subscription(100))), []);
+    let sent = test.sent.lock().unwrap()[before..].to_vec();
+    assert!(matches!(sent[..], [(_, Request::Unwatch(100))]), "{sent:?}");
+    let watching = (90, notes(&room_a), Watch::Rows(Scan::new()));
+    assert_eq!(test.subscriptions(), HashMap::from([(kept, watching)]));
+}
+
+#[test]
+fn a_restoration_that_got_no_reply_starts_over_with_the_next_leader_and_a_late_reply_changes_nothing(
+) {
+    let mut test = Test::new();
+    let room_a = room("room-a");
+    test.open(&room_a, Ok(Answer::Done));
+    subscribed(&mut test, 60);
+    end(&test, false, None);
+    let first = test.front.found();
+    // That leader goes away before it answers: the next one gets the room again.
+    assert_eq!(end(&test, false, None), []);
+    let second = test.front.found();
+    let open = Request::Room(room_a.clone(), RoomCall::Open);
+    let ([(late, of_first, ())], [(own, of_second, ())]) = (&first[..], &second[..]) else {
+        panic!("{first:?} {second:?}");
+    };
+    assert_eq!((of_first, of_second), (&open, &open));
+    assert_ne!(late, own);
+    // The late reply of the first goes nowhere; that of the next restores the subscription.
+    let before = test.sent.lock().unwrap().len();
+    assert_eq!(test.answer(*late, Ok(Answer::Done)), []);
+    assert_eq!(test.sent.lock().unwrap().len(), before);
+    assert_eq!(test.answer(*own, Ok(Answer::Done)), []);
+    let watch = Request::Watch(notes(&room_a), Watch::Rows(Scan::new()));
+    let sent = test.sent.lock().unwrap()[before..].to_vec();
+    assert!(
+        matches!(&sent[..], [(_, request)] if *request == watch),
+        "{sent:?}"
+    );
+}
+
+/// A subscription of `room-a` whose value the page did not confirm, past the 10 s without a leader,
+/// and whose room the next leader restored, so that it subscribes again once the page confirms:
+/// its id in the front.
+fn waits_for_its_confirmation(test: &mut Test) -> u64 {
+    test.open(&room("room-a"), Ok(Answer::Done));
+    let subscription = subscribed(test, 60);
+    assert_eq!(test.publish(value_of(60)).len(), 1);
+    end(test, false, None);
+    // Its `InUse` waits for that confirmation.
+    assert!(test.came(|| test.front.tell()).is_empty());
+    let restored = test.front.found();
+    let [(own, ..)] = &restored[..] else {
+        panic!("{restored:?}");
+    };
+    assert_eq!(test.answer(*own, Ok(Answer::Done)), []);
+    subscription
+}
+
+#[test]
+fn a_subscription_that_waits_for_a_confirmation_to_subscribe_again_gets_no_in_use_of_before_and_ends_with_a_close_or_a_release_of_its_room(
+) {
+    // Once the page confirms, it subscribes again, without the `InUse` of the 10 s.
+    let mut test = Test::new();
+    let subscription = waits_for_its_confirmation(&mut test);
+    let page = test.page.lock().unwrap().len();
+    let own = test.send(Request::Confirm(subscription)).unwrap();
+    assert_eq!(replies(&test.since(page)), [(test.last, Ok(Answer::Done))]);
+    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new()));
+    assert_eq!(last_request(&test), watch);
+    assert_eq!(test.answer(own, Ok(Answer::Subscription(90))), []);
+    // A `close` of its room that answers, or a `Released` of it, ends it once the page confirms,
+    // and it does not subscribe again.
+    for released in [false, true] {
+        let mut test = Test::new();
+        let subscription = waits_for_its_confirmation(&mut test);
+        let room_id = room("room-a");
+        if released {
+            let notice = Message::Notice(Notice::Released { tab: 1, room_id });
+            assert_eq!(test.publish(notice), []);
+        } else {
+            let close = test.send(Request::Room(room_id, RoomCall::Close));
+            let closed = test.answer(close.unwrap(), Ok(Answer::Done));
+            assert_eq!(replies(&closed), [(test.last, Ok(Answer::Done))]);
+        }
+        assert!(test.rooms().is_empty());
+        assert_eq!(confirmed(&mut test, subscription), [ended(subscription)]);
+        assert!(test.front.state().subscriptions.is_empty());
+    }
 }

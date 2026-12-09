@@ -210,7 +210,10 @@ pub enum Notice {
     /// A subscription of the tab ended with its stream, once its value in flight, if any, was
     /// confirmed: its room closed or was discarded, the client shut down, or an error took the
     /// room out of the client; for the page of a tab that follows a leader, also once the tab shut
-    /// down, or once the leader went away, after a last value `InUse`. No notice of a subscription
+    /// down, once the leader went away with the `close` or the `discard` of its room in flight,
+    /// and, after the error as its last value, once its room did not open again with the next
+    /// leader, it did not subscribe again there, or the open of the tab failed once the directory
+    /// came. No notice of a subscription
     /// comes once the reply to its [`Request::Unwatch`] came, nor once the reply to the
     /// [`Request::Left`] of its tab did.
     Ended { tab: u64, subscription: u64 },
