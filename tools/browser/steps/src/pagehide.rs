@@ -2,17 +2,20 @@
 //! which the runner runs at once in two pages of one context, with the same run id (by hand: two
 //! tabs of one window). The page of `pagehide_lead` terminates its Worker on its `pagehide` event,
 //! with the Workers of the SDK that it started, as a page of the SDK terminates the Worker of the
-//! SDK, and goes to another page and comes back (the action `away` of the page). The steps of the
-//! two pages wait for each other at barriers of the test server.
+//! SDK, and goes to another page and comes back (the action `away` of the page; the runner brings
+//! it back once the follower said that it leads). The steps of the two pages wait for each other
+//! at barriers of the test server.
 //!
 //! The leader writes and applies, and goes with its page; the follower in the other page, the
-//! first in the queue of the directory, leads, with what the leader applied, without network; and
-//! the page that came back starts another Worker, which follows the new leader.
+//! first in the queue of the directory, leads while that page is away, with what the leader
+//! applied, without network; and the page that came back starts another Worker, which follows
+//! the new leader.
 
 use crate::accept::{
     barrier, expect, named, native_close, native_name, native_open, native_write, offline, scanned,
     LIMIT_MS,
 };
+use crate::client::note;
 use crate::files::check;
 use crate::handover::{created, keep, kept, queued};
 use crate::js::within;
@@ -84,7 +87,8 @@ async fn follow(run: &str) -> Result<(), JsError> {
     Ok(())
 }
 
-/// In the other page, once the page of the leader went away: the follower leads, and its replica,
+/// In the other page, once the page of the leader went away: the follower leads, which it says
+/// (the runner waits for it before it takes the page that went away back), and its replica,
 /// without network, has what the leader applied; with the network, it writes the row 4. Once
 /// the page that went away came back and read through it, it shuts down.
 #[wasm_bindgen]
@@ -96,6 +100,7 @@ async fn led(run: &str) -> Result<(), JsError> {
     let room_id = created(run, NAME)?;
     let (tab, _) = kept("pagehide-follower")?;
     queued(&lock_name(run, NAME), 0).await?;
+    note("pagehide_led: the tab of the follower leads");
     offline(async { expect(&tab, &room_id, &named(1, 3), 3, false).await }).await?;
     tab.ok(on_room(&room_id, RoomCall::Sync)).await?;
     tab.ok(on_users(&room_id, TableCall::Insert(user(4))))

@@ -57,6 +57,11 @@ const SYNC_WAIT_MS: f64 = 30_000.0;
 /// ways, one in the middle of a batch.
 const CUT_ATTEMPTS: usize = 4;
 
+/// How long `accept_cut` waits between two looks at the batches served and the head, in
+/// milliseconds: short against a batch, so that the cut comes soon after what it waits for, and
+/// without many requests that compete with the sync it looks at.
+const POLL_MS: i32 = 5;
+
 thread_local! {
     /// The tab of `accept_write`, which the reload of the page ends.
     static UNTIL_RELOAD: RefCell<Option<Sdk>> = const { RefCell::new(None) };
@@ -170,9 +175,29 @@ pub(crate) async fn offline<T>(
     with: impl Future<Output = Result<T, JsError>>,
 ) -> Result<T, JsError> {
     set_network(false).await?;
+    let mut cut = Cut { restored: false };
     let done = with.await;
     set_network(true).await?;
+    cut.restored = true;
     done
+}
+
+/// The network cut by [`offline`], which restores it once its step ends: if the step ended before
+/// `offline` restored it (its limit dropped it), as it drops, in a task of its own.
+struct Cut {
+    restored: bool,
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        if !self.restored {
+            wasm_bindgen_futures::spawn_local(async {
+                if let Err(err) = set_network(true).await {
+                    note(&format!("the network was not restored: {err:?}"));
+                }
+            });
+        }
+    }
 }
 
 /// The scenario of the reload.
@@ -291,10 +316,12 @@ async fn cut(run: &str) -> Result<(), JsError> {
             if matches!(synced, Some(Err(_))) || now()? >= deadline {
                 let saw = requests(&id).await?;
                 return Err(fail(format!(
-                    "the sync did not get that far: the batches served ended at {ends:?}; the \
-                     reply of the sync: {synced:?}; the requests of the via: {saw}"
+                    "the sync of the Worker {attempt} did not get that far: the batches served \
+                     ended at {ends:?}; the reply of the sync: {synced:?}; the requests of the \
+                     via: {saw}"
                 )));
             }
+            sleep(POLL_MS).await?;
         }
         drop(tab);
         let (tab, head) = offline(async {

@@ -10,6 +10,17 @@
 //! - `rows` `{"name", "head"}`: once its writes in the background ended, syncs until its replica
 //!   reaches `head`, within [`ROWS_WAIT`], and answers `{"head", "rows": [[id, "name"], ...]}`;
 //! - `close` `{"name"}`: shuts it down.
+//!
+//! Each opens its room with an anchor beside it, another client that registers in the room at 0
+//! and never syncs, and closes it with it. The server prunes the log, on each `Ack`, down to the
+//! lowest cursor of the clients connected (its sealed segments: by default, each of 1000
+//! operations, as in `accept_cut`); the first heartbeat of a client goes at a random
+//! instant of its interval, and an `Ack` of its head follows it. Without the anchor, a native
+//! client alone in its room whose first heartbeat came while it wrote, before a tab registered,
+//! would prune the log down to its head: the tab would register behind the log, and wait for a
+//! snapshot that the native client, in `Manual`, hears it should upload only at its next
+//! heartbeat, a minute later. A tab that registers once the native client wrote has to get its
+//! rows from the log, by syncing, as the steps check.
 
 use crate::{text, Harness, AUTH_SECRET};
 use async_trait::async_trait;
@@ -45,6 +56,8 @@ pub(crate) struct Natives(Mutex<HashMap<String, Arc<Native>>>);
 struct Native {
     client: ZemdbClient,
     room: RoomHandle,
+    /// The anchor of its room ([`Natives`]), with the handle of its room, which keeps it open.
+    anchor: (ZemdbClient, RoomHandle),
     background: Mutex<Option<JoinHandle<Result<(), String>>>>,
 }
 
@@ -139,7 +152,8 @@ impl Natives {
             "rows" => native.rows(asked.head.unwrap_or(0)).await,
             "close" => {
                 self.0.lock().await.remove(&asked.name);
-                match native.client.shutdown().await {
+                let shut = native.client.shutdown().await;
+                match shut.and(native.anchor.0.shutdown().await) {
                     Ok(()) => text(StatusCode::OK, String::new()),
                     Err(err) => failed(err),
                 }
@@ -160,25 +174,46 @@ impl Natives {
         let mut config = ClientConfig::new("harness");
         config.freshness = Freshness::Manual;
         config.heartbeat_interval = Duration::from_secs(59);
-        let transport = InProcess(harness.router.clone());
-        let (storage, metadata) = (MemoryStorageEngine::new(), MemoryMetadata::default());
-        let client = ZemdbClient::open(config, storage, metadata, transport, Tokens, None).await;
-        let client = match client {
-            Ok(client) => client,
+        // The anchor registers first, at 0, before the native client can write.
+        let anchor = match enter(harness, config.clone(), &room_id).await {
+            Ok(anchor) => anchor,
             Err(err) => return failed(err),
         };
-        let room = match client.room(room_id).await {
-            Ok(room) => room,
-            Err(err) => return failed(err),
+        let (client, room) = match enter(harness, config, &room_id).await {
+            Ok(entered) => entered,
+            Err(err) => {
+                drop(anchor.0.shutdown().await);
+                return failed(err);
+            }
         };
         let background = Mutex::default();
         let native = Native {
             client,
             room,
+            anchor,
             background,
         };
         natives.insert(asked.name, Arc::new(native));
         text(StatusCode::OK, String::new())
+    }
+}
+
+/// A client of `config` over the router of the harness, and its room `room_id`, open, which
+/// registers it, at the head of its replica: 0.
+async fn enter(
+    harness: &Harness,
+    config: ClientConfig,
+    room_id: &RoomId,
+) -> Result<(ZemdbClient, RoomHandle), zemdb_client::ClientError> {
+    let transport = InProcess(harness.router.clone());
+    let (storage, metadata) = (MemoryStorageEngine::new(), MemoryMetadata::default());
+    let client = ZemdbClient::open(config, storage, metadata, transport, Tokens, None).await?;
+    match client.room(room_id.clone()).await {
+        Ok(room) => Ok((client, room)),
+        Err(err) => {
+            drop(client.shutdown().await);
+            Err(err)
+        }
     }
 }
 

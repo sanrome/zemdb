@@ -78,8 +78,14 @@ const DEADLINE_LATE_MS: f64 = 150.0;
 /// How much earlier than its interval a request may reach the transport after the one before:
 /// the worker counts its interval from the instant before it sends a request, which reaches the
 /// transport a moment later, and that moment varies by about a millisecond (a request that came
-/// later than that does not count against the one after it: [`early`]).
+/// later than that does not count against the one after it, up to [`LATE_REQUEST_MS`]:
+/// [`early`]).
 const SKEW_MS: f64 = 5.0;
+
+/// How much earlier than its interval a request may reach the transport after one that reached
+/// it late by as much, in milliseconds: with the machine loaded, a request reached it up to 10 ms
+/// late, which made the gap after it shorter by as much ([`early`]).
+const LATE_REQUEST_MS: f64 = 15.0;
 
 thread_local! {
     /// The client of the suite, its transport and the handle of its room, which a step keeps
@@ -710,20 +716,21 @@ pub(crate) fn gaps(times: &[f64]) -> Vec<f64> {
     times.windows(2).map(|pair| pair[1] - pair[0]).collect()
 }
 
-/// The first of the gaps between requests, `every`, that came before its interval, by more than
-/// [`SKEW_MS`], counted from each request before it. The worker counts its interval from the
-/// instant before it sends a request, which may reach the transport late, with the machine
-/// loaded (by up to 10 ms, the third heartbeat of `client_heartbeats`): then the gap before it is
-/// longer, and the one after it shorter, by as much. A request that comes early after one that
-/// came late is not early after the ones before; one that the worker sends early is, after each.
+/// The first of the gaps between requests, `every`, that came before its interval by more than
+/// [`SKEW_MS`]: unless by [`LATE_REQUEST_MS`] at most, after a gap that was longer than the
+/// interval by at least as much (within [`SKEW_MS`]). The worker counts its interval from the
+/// instant before it sends a request, which may reach the transport late, with the machine loaded
+/// (by up to 10 ms, the third heartbeat of `client_heartbeats`): then the gap before it is
+/// longer, and the one after it shorter, by as much. A request that the worker sends early, also
+/// after one that it sent late, comes early after the one before by more, or after a gap that
+/// does not make up for it.
 fn early(every: &[f64], interval: f64) -> Option<f64> {
-    (0..every.len()).find_map(|last| {
-        let mut since = 0.0;
-        let in_time = (0..=last).rev().any(|first| {
-            since += every[first];
-            since >= (last - first + 1) as f64 * interval - SKEW_MS
-        });
-        (!in_time).then_some(every[last])
+    let mut before: Option<f64> = None;
+    every.iter().copied().find(|&gap| {
+        let lacks = interval - gap;
+        let made_up = before.is_some_and(|before| before + gap >= 2.0 * interval - SKEW_MS);
+        before = Some(gap);
+        lacks > SKEW_MS && (lacks > LATE_REQUEST_MS || !made_up)
     })
 }
 

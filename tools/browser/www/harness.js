@@ -7,6 +7,9 @@
 import { defaults, suites } from './suites.js';
 
 const STORAGE_KEY = 'zemdb-harness';
+// The ids of the `away` actions in which the page terminated its Worker on its `pagehide` event,
+// which its result says (`terminated`), across its reloads.
+const TERMINATED_KEY = 'zemdb-harness-terminated';
 // The longest a step may take; the runner has its own limit for the whole run.
 const STEP_TIMEOUT_MS = 60_000;
 const PEER_OPEN_TIMEOUT_MS = 10_000;
@@ -18,6 +21,8 @@ let worker = null;
 // the Workers of the SDK that the Worker started, as a page of the SDK terminates the Worker of
 // the SDK.
 let terminatesOnPagehide = false;
+// The id of the `away` action in progress.
+let leaving = null;
 let peer = null;
 let peerReady = null;
 let nextId = 1;
@@ -40,6 +45,15 @@ window.addEventListener('pagehide', () => {
   if (terminatesOnPagehide) {
     worker?.terminate();
     worker = null;
+  }
+});
+
+// Once the listener before it ran: whether the page went away without its Worker. The runner runs
+// a pair again, after Chromium did not keep the page in the bfcache only for a lock, only if the
+// page terminated its Worker on its `pagehide`.
+window.addEventListener('pagehide', () => {
+  if (leaving !== null && worker === null) {
+    sessionStorage.setItem(TERMINATED_KEY, JSON.stringify([...terminated(), leaving]));
   }
 });
 
@@ -138,8 +152,10 @@ async function away(state, name) {
   render(state, `${name}: go to another page, and come back`);
   // With an id of its own: Chromium gives the console of a page again once it comes back from the
   // bfcache, and the runner goes away once for each id.
-  console.log(`harness away ${crypto.randomUUID()}`);
+  leaving = crypto.randomUUID();
+  console.log(`harness away ${leaving}`);
   await back;
+  leaving = null;
   terminatesOnPagehide = false;
   state.away = false;
   state.back.push('bfcache');
@@ -149,6 +165,14 @@ async function away(state, name) {
 function randomId() {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function terminated() {
+  try {
+    return JSON.parse(sessionStorage.getItem(TERMINATED_KEY)) ?? [];
+  } catch {
+    return [];
+  }
 }
 
 function load() {
@@ -259,8 +283,10 @@ function finish(state, harnessError = null) {
     suites: state.suites,
     results: state.results,
     back: state.back ?? [],
+    terminated: terminated(),
     failed,
   };
+  sessionStorage.removeItem(TERMINATED_KEY);
   window.harnessResult = result;
   document.body.dataset.status = result.status;
   render(state, null, result);

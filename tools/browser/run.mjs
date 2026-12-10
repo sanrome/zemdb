@@ -20,7 +20,8 @@
 // `harness lifecycle: ` and a state (`frozen` or `active`), which the runner gives the second page
 // of its context through CDP (`Page.setWebLifecycleState`), and then posts the state on the
 // `BroadcastChannel` LIFECYCLE_CHANNEL, or why it could not set it. A page that prints
-// `harness away ` and an id (the action `away`) is taken to away.html, and back. --self-check
+// `harness away ` and an id (the action `away`) is taken to away.html, and back: in a pair, once
+// the other page said that it leads (LED), so that it leads while this one is away. --self-check
 // checks the runner itself: a run of each of the suites `fails`, `fails_in_peer` and `panics`,
 // whose step fails or panics on purpose, has to fail, naming the step and giving its error.
 import { spawn } from 'node:child_process';
@@ -52,10 +53,19 @@ const LIFECYCLE_CHANNEL = 'zemdb-harness-lifecycle';
 // The start of a console message of a page that asks to go to another page and come back, with
 // an id: Chromium gives the console of a page again once it comes back from the bfcache.
 const AWAY = 'harness away ';
+// What the runner says of a page whose result says that it terminated its Worker on its
+// `pagehide` event in each `away` (`terminated`, their ids); a page that went away without it
+// fails.
+const SAID_TERMINATED = '[runner] the page terminated its Worker on its pagehide';
+// The note of the step of the other page of `pagehide` once its tab leads, and how long the page
+// that went away waits for it at away.html, longer than the step waits to lead.
+const LED = `${NOTE}pagehide_led: the tab of the follower leads`;
+const LED_WAIT_MS = 20_000;
 // Why Chromium did not keep a page in the bfcache when another tab asked for a lock that the
 // Worker that the page terminated on its `pagehide` still held: a race with the end of that
-// Worker, which a page cannot wait for (some 1 run in 15). A pair that failed only for it runs
-// again, with another run id, CONTENTION_RUNS times at most.
+// Worker, which a page cannot wait for (some 1 run in 20). A pair that failed only for it, whose
+// page terminated its Worker on its `pagehide` (SAID_TERMINATED), runs again, with another run id,
+// CONTENTION_RUNS times at most.
 const CONTENTION = '[runner] the page did not stay in the bfcache: WebLocksContention';
 const CONTENTION_RUNS = 3;
 // The pages that run at once, each pair with its suites, and whether each page has a context of
@@ -229,18 +239,24 @@ async function pairOnce(browser, name, base) {
       opened.push(await (own ?? browser).newContext());
     }
     console.log(`${name}: ${suites.join(' and ')}, at once, in ${contexts === 1 ? 'one context' : `${contexts} contexts`}`);
+    // What the pages of the pair said on their console, for the page that goes away.
+    const said = new Set();
     const results = await Promise.all(suites.map((suite, i) => {
       const url = `${base}&suites=${suite}`;
-      return runPage(opened[i % contexts], url, { alone: true });
+      return runPage(opened[i % contexts], url, { alone: true, said });
     }));
     let contended = results.every((result) => result.status === 'pass');
     for (const result of results) {
+      if (result.trip?.length > 0) {
+        console.log(`${name}: ${result.trip.join('; ')}`);
+      }
       if (result.status === 'pass' && result.back.length > 0) {
         const back = result.back.join(', ');
         if (own !== null && back !== 'bfcache') {
           result.status = 'fail';
           result.failed = { step: 'the page that went away', error: `came back ${back}, not from the bfcache` };
-          contended &&= back === 'loaded' && result.log.includes(CONTENTION);
+          contended &&= back === 'loaded' && result.log.includes(CONTENTION)
+            && result.log.includes(SAID_TERMINATED);
         } else {
           console.log(`${name}: the page that went away came back: ${back}`);
         }
@@ -260,9 +276,14 @@ async function pairOnce(browser, name, base) {
 // page, of its Worker and of the second page is printed if the run fails. With `quota`, the
 // quota of the origin in the context is that many bytes, set through CDP before the page opens.
 // `alone`, a page that shares its context with another one that runs at once: the runner watches
-// only its own page, which opens no second page.
-async function runPage(context, url, { quota, alone = false } = {}) {
+// only its own page, which opens no second page. `said`, the console messages of the pages of a
+// pair, in which a page that goes away waits at away.html for the other one to lead (LED).
+async function runPage(context, url, { quota, alone = false, said } = {}) {
   const log = [];
+  // Why the page failed when it went away, if it did, whatever its steps say; and what the runner
+  // saw while it was away, which it prints.
+  let awayFailed = null;
+  const trip = [];
   // The first page, and the second, once the first opens it, with its session of CDP.
   let first = null;
   let second = null;
@@ -290,6 +311,7 @@ async function runPage(context, url, { quota, alone = false } = {}) {
   const watch = (page, name) => {
     page.on('console', (message) => {
       log.push(`[${name}] ${message.type()}: ${message.text()}`);
+      said?.add(message.text());
       if (message.text().startsWith(NOTE)) {
         console.log(`note (${name}): ${message.text().slice(NOTE.length)}`);
       } else if (message.text().startsWith(LIFECYCLE)) {
@@ -316,6 +338,19 @@ async function runPage(context, url, { quota, alone = false } = {}) {
         });
       }
       await page.goto(new URL('away.html', url).href);
+      if (said !== undefined) {
+        const deadline = Date.now() + LED_WAIT_MS;
+        while (!said.has(LED) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        if (said.has(LED)) {
+          trip.push('the other page led while this one was away');
+        } else {
+          awayFailed = `the other page did not lead within ${LED_WAIT_MS / 1000} s of this one going away`;
+          trip.push(awayFailed);
+        }
+      }
+      log.push(...trip.map((line) => `[runner] ${line}`));
       await page.goBack({ waitUntil: 'commit' });
       log.push('[runner] the page went to away.html and back');
     } catch (error) {
@@ -356,8 +391,24 @@ async function runPage(context, url, { quota, alone = false } = {}) {
         result.status = 'fail';
         result.failed = { step: second.step, error: 'ran in a second page, but the context never opened one' };
       }
+      if (result.status === 'pass' && awayFailed !== null) {
+        result.status = 'fail';
+        result.failed = { step: 'the page that went away', error: awayFailed };
+      }
+      const ids = [...away].map((said) => said.slice(AWAY.length));
+      if (ids.length > 0 && ids.every((id) => result.terminated?.includes(id))) {
+        trip.push(SAID_TERMINATED.slice('[runner] '.length));
+        log.push(SAID_TERMINATED);
+      } else if (ids.length > 0 && result.status === 'pass') {
+        // A page that goes away terminates its Worker on its `pagehide` event, as a page of the
+        // SDK: one that terminates it a moment later (in a task after the event) may do it before
+        // the browser freezes the page, and then the other tab leads while it is away all the same.
+        result.status = 'fail';
+        result.failed = { step: 'the page that went away', error: 'it did not terminate its Worker on its pagehide' };
+      }
       // Printed if the run fails, also once a pair fails a page that passed.
       result.log = log;
+      result.trip = trip;
       return result;
     }
     if (page.isClosed() || Date.now() > deadline) {
