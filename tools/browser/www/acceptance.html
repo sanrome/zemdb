@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZemDB browser harness: the acceptance by hand</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; max-width: 760px; }
+  code { word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>The acceptance of the client, by hand</h1>
+<p>
+  For a browser without Playwright (Safari, with <code>open -a Safari</code>), or to watch it in
+  Firefox. Start the test server in a terminal, in the foreground (it stops when its input
+  closes): <code>tools/browser/target/debug/zemdb-browser-server --www tools/browser/www</code>,
+  after <code>sh tools/browser/build.sh</code>, and open this page from the URL that it prints
+  (<code>…/acceptance.html</code>). Each link runs its suites with the run id of this page,
+  <code id="run"></code>: reload this page for another one. Each page says
+  <strong>PASS</strong> or <strong>FAIL</strong> at its top. The native client of each room is a
+  client of the test server, which the steps drive themselves: nothing else coordinates them.
+</p>
+<h2>1. One page</h2>
+<p>
+  <a data-suites="accept" href="#">The suite <code>accept</code></a>: a replica across a reload,
+  a Worker terminated in the middle of a batch, and two tabs in two pages with an encrypted column.
+  It opens a second page, a pop-up: let the browser open it.
+</p>
+<h2>2. Two contexts at once</h2>
+<p>
+  <a data-suites="converge" href="#">The suite <code>converge</code></a>: open this link in this
+  window, and the same one (copy it) in a private window, which has a storage of its own, within
+  45 s of each other. Two browsers and the native client write in one room, and converge: both
+  pages say PASS.
+</p>
+<h2>3. A page that goes away</h2>
+<p>
+  <a data-suites="pagehide_lead" href="#">The page of the leader</a> and
+  <a data-suites="pagehide_follow" href="#">the page of the follower</a>: open each in a tab of its
+  own of this window (not a private one), within 45 s of each other. Once the page of the leader
+  says <em>go to another page, and come back</em>, go to any other page in its tab and press Back,
+  within 45 s. That page terminates its Worker on <code>pagehide</code>; the other page leads, and
+  the page that came back starts another Worker. Its PASS says how it came back: from the bfcache,
+  or loaded again.
+</p>
+<script type="module">
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const run = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  document.getElementById('run').textContent = run;
+  for (const link of document.querySelectorAll('a[data-suites]')) {
+    link.href = `index.html?suites=${link.dataset.suites}&run=${run}`;
+    link.target = '_blank';
+    link.rel = 'noopener';
+  }
+</script>
+</body>
+</html>

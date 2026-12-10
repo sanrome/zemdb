@@ -2,7 +2,8 @@
 // defaults of suites.js without it), with the run id of the URL (`?run=`) or a new one. It keeps
 // its progress in sessionStorage across its reloads, and leaves the result in the page: in the
 // list of steps, in `data-status` of the body (`pass` or `fail`) and in `window.harnessResult`,
-// which the runner reads. A run stops at its first failing step.
+// which the runner reads. A run stops at its first failing step. Once an `away` action ran, the
+// result says how the page came back each time (`back`): from the bfcache, or loaded again.
 import { defaults, suites } from './suites.js';
 
 const STORAGE_KEY = 'zemdb-harness';
@@ -13,6 +14,10 @@ const PEER_OPEN_TIMEOUT_MS = 10_000;
 const PAGE = `first page ${crypto.randomUUID()}`;
 
 let worker = null;
+// Set by an `away` action: the page terminates its Worker on its `pagehide` event, and with it
+// the Workers of the SDK that the Worker started, as a page of the SDK terminates the Worker of
+// the SDK.
+let terminatesOnPagehide = false;
 let peer = null;
 let peerReady = null;
 let nextId = 1;
@@ -31,12 +36,24 @@ window.addEventListener('message', (event) => {
   }
 });
 
+window.addEventListener('pagehide', () => {
+  if (terminatesOnPagehide) {
+    worker?.terminate();
+    worker = null;
+  }
+});
+
 main().catch((error) => finish(load() ?? fresh(), `the harness failed: ${describe(error)}`));
 
 async function main() {
   let state = load();
   if (state === null || state.url !== location.href) {
     state = fresh();
+  } else if (state.away) {
+    // The page went away in an `away` action and was loaded again: not from the bfcache.
+    state.away = false;
+    state.back.push('loaded');
+    save(state);
   }
   const unknown = state.suites.filter((name) => !(name in suites));
   if (unknown.length > 0) {
@@ -66,6 +83,8 @@ async function main() {
       peer = null;
     } else if (action.reloadPeer) {
       await reloadPeer();
+    } else if (action.away) {
+      await away(state, name);
     } else {
       const step = action.run ?? action.peer;
       const label = `${name}/${step}`;
@@ -100,7 +119,31 @@ function fresh() {
     suite: 0,
     action: 0,
     results: [],
+    away: false,
+    back: [],
   };
+}
+
+// The page goes to another page and comes back: the runner takes it there and back once the page
+// says `harness away` and an id on its console, or a person does it by hand. Back from the
+// bfcache, the page goes on here, without the Worker that it terminated on `pagehide`; loaded
+// again, `main` goes on with the next action.
+async function away(state, name) {
+  terminatesOnPagehide = true;
+  state.away = true;
+  save(state);
+  const back = new Promise((resolve) => {
+    window.addEventListener('pageshow', (event) => event.persisted && resolve());
+  });
+  render(state, `${name}: go to another page, and come back`);
+  // With an id of its own: Chromium gives the console of a page again once it comes back from the
+  // bfcache, and the runner goes away once for each id.
+  console.log(`harness away ${crypto.randomUUID()}`);
+  await back;
+  terminatesOnPagehide = false;
+  state.away = false;
+  state.back.push('bfcache');
+  save(state);
 }
 
 function randomId() {
@@ -215,6 +258,7 @@ function finish(state, harnessError = null) {
     run: state.run,
     suites: state.suites,
     results: state.results,
+    back: state.back ?? [],
     failed,
   };
   window.harnessResult = result;
@@ -239,7 +283,8 @@ function render(state, current = null, result = null) {
     status.textContent = `Running ${state.suites.join(', ')}${current === null ? '' : `: ${current}`}…`;
   } else if (result.status === 'pass') {
     status.className = 'ok';
-    status.textContent = `PASS: ${state.results.length} steps of ${state.suites.join(', ')} (run ${state.run}).`;
+    const back = result.back.length === 0 ? '' : ` It came back: ${result.back.join(', ')}.`;
+    status.textContent = `PASS: ${state.results.length} steps of ${state.suites.join(', ')} (run ${state.run}).${back}`;
   } else {
     status.className = 'fail';
     status.textContent = `FAIL at ${result.failed.step}: ${result.failed.error}`;

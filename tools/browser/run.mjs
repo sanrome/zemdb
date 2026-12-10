@@ -8,13 +8,19 @@
 // Without --suites it runs the default suites of the page, then the suite `isolation` in
 // another context of the browser, with the same run id, the suite `rooms` in a third one, and in
 // Chromium the suite `quota` in a fourth context, whose quota it makes small through CDP, and the
-// suite `frozen` in a fifth, whose second page it freezes through CDP when a step asks.
-// `--suites quota` and `--suites frozen` run that suite alone, and only in Chromium. --executable
-// runs another build of the browser than the one of Playwright. A step can print a console message
-// that starts with `harness note: `, which the runner prints as a note of the run, or with
+// suite `frozen` in a fifth, whose second page it freezes through CDP when a step asks; and then
+// the pairs (PAIRS), each two pages at once with the same run id: `converge` in two contexts, and
+// `pagehide` in two pages of one context, in Chromium in a browser of its own with the bfcache,
+// which the browser of Playwright turns off (and again, twice at most, if Chromium did not keep
+// its page in the bfcache only for a lock: CONTENTION). `--suites quota` and `--suites frozen`
+// run that suite alone, and only in Chromium; `--suites converge` and `--suites pagehide`, that
+// pair. --executable runs another build of the browser than the one of Playwright. A step can
+// print a console message that starts with `harness note: `, which the runner prints as a note of
+// the run, or with
 // `harness lifecycle: ` and a state (`frozen` or `active`), which the runner gives the second page
 // of its context through CDP (`Page.setWebLifecycleState`), and then posts the state on the
-// `BroadcastChannel` LIFECYCLE_CHANNEL, or why it could not set it. --self-check
+// `BroadcastChannel` LIFECYCLE_CHANNEL, or why it could not set it. A page that prints
+// `harness away ` and an id (the action `away`) is taken to away.html, and back. --self-check
 // checks the runner itself: a run of each of the suites `fails`, `fails_in_peer` and `panics`,
 // whose step fails or panics on purpose, has to fail, naming the step and giving its error.
 import { spawn } from 'node:child_process';
@@ -43,6 +49,21 @@ const NOTE = 'harness note: ';
 // and the channel on which the runner answers.
 const LIFECYCLE = 'harness lifecycle: ';
 const LIFECYCLE_CHANNEL = 'zemdb-harness-lifecycle';
+// The start of a console message of a page that asks to go to another page and come back, with
+// an id: Chromium gives the console of a page again once it comes back from the bfcache.
+const AWAY = 'harness away ';
+// Why Chromium did not keep a page in the bfcache when another tab asked for a lock that the
+// Worker that the page terminated on its `pagehide` still held: a race with the end of that
+// Worker, which a page cannot wait for (some 1 run in 15). A pair that failed only for it runs
+// again, with another run id, CONTENTION_RUNS times at most.
+const CONTENTION = '[runner] the page did not stay in the bfcache: WebLocksContention';
+const CONTENTION_RUNS = 3;
+// The pages that run at once, each pair with its suites, and whether each page has a context of
+// its own; `pagehide` needs the bfcache.
+const PAIRS = {
+  converge: { suites: ['converge', 'converge'], contexts: 2 },
+  pagehide: { suites: ['pagehide_lead', 'pagehide_follow'], contexts: 1, bfcache: true },
+};
 // The suites that run alone, and only in Chromium: what they need is set through CDP.
 const CDP_SUITES = ['quota', 'frozen'];
 
@@ -108,7 +129,8 @@ async function run() {
     const runId = randomBytes(8).toString('hex');
     const quotaPage = { query: `?suites=quota&run=${runId}`, quota: QUOTA_BYTES };
     const frozenPage = { query: `?suites=frozen&run=${runId}`, freezable: true };
-    let pages = options.suites === null
+    const pair = PAIRS[options.suites];
+    let pages = pair !== undefined ? [] : options.suites === null
       ? [
         { query: `?run=${runId}` },
         { query: `?suites=isolation&run=${runId}` },
@@ -134,7 +156,7 @@ async function run() {
       // freezes its second page.
       const own = freezable ? await freezableBrowser() : null;
       const context = own?.context ?? await browser.newContext();
-      const result = await runPage(context, `${server.url}${query}`, quota).finally(async () => {
+      const result = await runPage(context, `${server.url}${query}`, { quota }).finally(async () => {
         await (own === null ? context.close() : own.close());
       });
       // The isolation is checked with the run id of the URL: a page that took another one would
@@ -149,6 +171,13 @@ async function run() {
         break;
       }
     }
+    const pairs = pair !== undefined ? [options.suites] : options.suites === null ? Object.keys(PAIRS) : [];
+    for (const name of failed ? [] : pairs) {
+      if (!(await runPair(browser, name, server.url, runId))) {
+        failed = true;
+        break;
+      }
+    }
   } finally {
     await browser?.close();
     if (!(await server.stop())) {
@@ -159,10 +188,80 @@ async function run() {
   return failed ? 1 : 0;
 }
 
+// Runs the pair `name` (PAIRS) at the test server `url`: its two pages at once, with the run id
+// `runId`. In Chromium,
+// `pagehide` runs in a browser of its own: the Chromium of Playwright (not its shell without a
+// window, which has no bfcache) without the flag with which Playwright turns the bfcache off, and
+// its page that goes away has to come back from the bfcache; in another browser the runner says
+// how it came back. A pair that failed only because Chromium did not keep the page in the bfcache
+// for CONTENTION runs again. Whether both pages passed.
+async function runPair(browser, name, url, runId) {
+  for (let run = 1; ; run += 1) {
+    const { results, contended } = await pairOnce(browser, name, `${url}?run=${runId}`);
+    if (contended && run < CONTENTION_RUNS) {
+      console.log(`${name}: the page that went away came back loaded (WebLocksContention); again, with another run id (${run + 1} of ${CONTENTION_RUNS})`);
+      runId = randomBytes(8).toString('hex');
+      continue;
+    }
+    let passed = true;
+    for (const result of results) {
+      report(result);
+      passed &&= result.status === 'pass';
+    }
+    return passed;
+  }
+}
+
+// Runs the pair `name` once, with the run id of `base`: the results of its pages, and whether
+// they failed only for CONTENTION.
+async function pairOnce(browser, name, base) {
+  const { suites, contexts, bfcache } = PAIRS[name];
+  const own = bfcache && options.browser === 'chromium'
+    ? await playwright.chromium.launch({
+      headless: !options.headed,
+      executablePath: options.executable ?? playwright.chromium.executablePath(),
+      ignoreDefaultArgs: ['--disable-back-forward-cache'],
+    })
+    : null;
+  const opened = [];
+  try {
+    for (let i = 0; i < contexts; i += 1) {
+      opened.push(await (own ?? browser).newContext());
+    }
+    console.log(`${name}: ${suites.join(' and ')}, at once, in ${contexts === 1 ? 'one context' : `${contexts} contexts`}`);
+    const results = await Promise.all(suites.map((suite, i) => {
+      const url = `${base}&suites=${suite}`;
+      return runPage(opened[i % contexts], url, { alone: true });
+    }));
+    let contended = results.every((result) => result.status === 'pass');
+    for (const result of results) {
+      if (result.status === 'pass' && result.back.length > 0) {
+        const back = result.back.join(', ');
+        if (own !== null && back !== 'bfcache') {
+          result.status = 'fail';
+          result.failed = { step: 'the page that went away', error: `came back ${back}, not from the bfcache` };
+          contended &&= back === 'loaded' && result.log.includes(CONTENTION);
+        } else {
+          console.log(`${name}: the page that went away came back: ${back}`);
+        }
+      }
+    }
+    contended &&= results.some((result) => result.status !== 'pass');
+    return { results, contended };
+  } finally {
+    for (const context of opened) {
+      await context.close();
+    }
+    await own?.close();
+  }
+}
+
 // Opens `url` and waits for its result, across the reloads of the page. The console of the
 // page, of its Worker and of the second page is printed if the run fails. With `quota`, the
 // quota of the origin in the context is that many bytes, set through CDP before the page opens.
-async function runPage(context, url, quota) {
+// `alone`, a page that shares its context with another one that runs at once: the runner watches
+// only its own page, which opens no second page.
+async function runPage(context, url, { quota, alone = false } = {}) {
   const log = [];
   // The first page, and the second, once the first opens it, with its session of CDP.
   let first = null;
@@ -195,13 +294,36 @@ async function runPage(context, url, quota) {
         console.log(`note (${name}): ${message.text().slice(NOTE.length)}`);
       } else if (message.text().startsWith(LIFECYCLE)) {
         lifecycle(message.text().slice(LIFECYCLE.length));
+      } else if (message.text().startsWith(AWAY) && !away.has(message.text())) {
+        away.add(message.text());
+        goAway(page);
       }
     });
     page.on('pageerror', (error) => log.push(`[${name}] uncaught: ${error.message}`));
     page.on('crash', () => log.push(`[${name}] crashed`));
   };
+  // Back from the bfcache there is no `load`: the page shows once the navigation commits.
+  const away = new Set();
+  const goAway = async (page) => {
+    try {
+      // In Chromium, why the page did not stay in the bfcache, if it did not.
+      if (options.browser === 'chromium') {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('Page.enable');
+        cdp.on('Page.backForwardCacheNotUsed', ({ notRestoredExplanations }) => {
+          const why = notRestoredExplanations.map(({ reason }) => reason).join(', ');
+          log.push(`[runner] the page did not stay in the bfcache: ${why}`);
+        });
+      }
+      await page.goto(new URL('away.html', url).href);
+      await page.goBack({ waitUntil: 'commit' });
+      log.push('[runner] the page went to away.html and back');
+    } catch (error) {
+      log.push(`[runner] the page did not go away and back: ${error.message}`);
+    }
+  };
   let pages = 0;
-  context.on('page', (page) => {
+  const opens = (page) => {
     watch(page, pages === 0 ? 'page' : 'second page');
     if (pages === 0) {
       first = page;
@@ -209,8 +331,14 @@ async function runPage(context, url, quota) {
       [second, secondCdp] = [page, null];
     }
     pages += 1;
-  });
+  };
+  if (!alone) {
+    context.on('page', opens);
+  }
   const page = await context.newPage();
+  if (alone) {
+    opens(page);
+  }
   if (quota !== undefined) {
     const cdp = await context.newCDPSession(page);
     await cdp.send('Storage.overrideQuotaForOrigin', { origin: new URL(url).origin, quotaSize: quota });
@@ -228,9 +356,8 @@ async function runPage(context, url, quota) {
         result.status = 'fail';
         result.failed = { step: second.step, error: 'ran in a second page, but the context never opened one' };
       }
-      if (result.status !== 'pass') {
-        result.log = log;
-      }
+      // Printed if the run fails, also once a pair fails a page that passed.
+      result.log = log;
       return result;
     }
     if (page.isClosed() || Date.now() > deadline) {

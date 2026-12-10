@@ -1496,6 +1496,7 @@ dependencies = [
 name = "zemdb-browser-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "bytes",
  "futures",
@@ -1508,6 +1509,7 @@ dependencies = [
  "tokio",
  "tower 0.4.13",
  "tracing-subscriber",
+ "zemdb-client",
  "zemdb-core",
  "zemdb-server",
  "zemdb-storage",

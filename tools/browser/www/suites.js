@@ -6,7 +6,11 @@
 //                        the page opens the first time;
 //   { terminate: true }  terminates the Worker of the page (the next `run` starts another one);
 //   { closePeer: true }  closes the second page;
-//   { reloadPeer: true } reloads the second page, and waits until it is ready again.
+//   { reloadPeer: true } reloads the second page, and waits until it is ready again;
+//   { away: true }       the page terminates its Worker on its `pagehide` event, as a page of
+//                        the SDK does, and goes to another page and comes back: the runner takes
+//                        it (or a person, by hand); back from the bfcache it starts another Worker
+//                        for the next `run`, and loaded again it goes on as after a reload.
 // A suite does not reload while its second page is open: the page would lose it.
 export const suites = {
   reload: [{ run: 'reload_write' }, { reload: true }, { run: 'reload_read' }],
@@ -228,6 +232,23 @@ export const suites = {
     { closePeer: true },
     { run: 'leader_page_closed' },
   ],
+  // The acceptance, through the entry point of the Worker of the SDK as in `worker`, against the
+  // test server, with a native client of the server as the other client of each room: a replica
+  // across a reload, which opens without network from its metadata and then catches up; a Worker
+  // terminated in the middle of a batch, whose room opens again at a prefix of the log; and two
+  // tabs in two pages, the second through the leader in the second page, which closes: the first
+  // in the queue leads, with what the leader applied; and an encrypted column, in the clear only
+  // for the tab that asked, never in a request, a file of the server or one of the replica.
+  accept: [
+    { run: 'accept_write' },
+    { reload: true },
+    { run: 'accept_offline' },
+    { run: 'accept_cut' },
+    { peer: 'accept_lead' },
+    { run: 'accept_follow' },
+    { closePeer: true },
+    { run: 'accept_led' },
+  ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
   // that its steps have the time of a page of their own; `quota` in Chromium, in another context
@@ -240,6 +261,15 @@ export const suites = {
   // checks that a step that fails, in either page, or that panics, fails the run with its name and
   // its error.
   isolation: [{ run: 'reload_isolated' }],
+  // Only the runner runs these, each in two pages at once, with the same run id: `converge` in two
+  // contexts, each with its own storage (two browsers and a native client write in one room, and
+  // converge); `pagehide_lead` and `pagehide_follow` in two pages of one context (the page of the
+  // leader terminates its Worker on its `pagehide` event and goes away: the follower in the other
+  // page leads, with what the leader applied, and the page that came back starts another Worker,
+  // which follows it). By hand: acceptance.html.
+  converge: [{ run: 'converge_meet' }, { run: 'converge' }],
+  pagehide_lead: [{ run: 'pagehide_lead' }, { away: true }, { run: 'pagehide_back' }],
+  pagehide_follow: [{ run: 'pagehide_follow' }, { run: 'pagehide_led' }],
   rooms: [{ run: 'engine_rooms_10' }, { run: 'engine_rooms_30' }, { run: 'engine_rooms_60' }],
   quota: [
     { run: 'client_quota' },
@@ -262,5 +292,5 @@ export const suites = {
 // The suites of a page whose URL names none.
 export const defaults = [
   'reload', 'tabs', 'server', 'files', 'handles', 'engine', 'client', 'fetch', 'lock', 'crypto',
-  'worker', 'leader',
+  'worker', 'leader', 'accept',
 ];

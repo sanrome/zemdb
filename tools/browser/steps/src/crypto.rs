@@ -228,13 +228,13 @@ pub(crate) async fn marked_via(id: &str) -> Result<String, JsError> {
 }
 
 /// The marks of the body of `request`, as the via recorded them.
-fn marks(request: &Json) -> Vec<&str> {
+pub(crate) fn marks(request: &Json) -> Vec<&str> {
     let marks = request["marks"].as_array().into_iter().flatten();
     marks.filter_map(Json::as_str).collect()
 }
 
 /// The requests that the via `id` saw whose body holds [`SEALED`]: none, or the step fails.
-fn none_sealed(saw: &Json) -> Result<usize, JsError> {
+pub(crate) fn none_sealed(saw: &Json) -> Result<usize, JsError> {
     let requests = saw["requests"].as_array().into_iter().flatten();
     let requests: Vec<&Json> = requests.collect();
     let sealed: Vec<&&Json> = (requests.iter())

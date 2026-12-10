@@ -77,7 +77,8 @@ const DEADLINE_LATE_MS: f64 = 150.0;
 
 /// How much earlier than its interval a request may reach the transport after the one before:
 /// the worker counts its interval from the instant before it sends a request, which reaches the
-/// transport a moment later, and that moment varies by about a millisecond.
+/// transport a moment later, and that moment varies by about a millisecond (a request that came
+/// later than that does not count against the one after it: [`early`]).
 const SKEW_MS: f64 = 5.0;
 
 thread_local! {
@@ -358,12 +359,21 @@ impl Frames {
         }
     }
 
-    pub(crate) fn fail(&self, kind: ClientMessageKind, failing: bool) {
+    /// Makes the requests of `kind` fail, or not, from the next one on: how many requests came
+    /// before, so that a step counts those after it ([`times`](Self::times)), which see the
+    /// change: the transport reads it as it records each request.
+    pub(crate) fn fail(&self, kind: ClientMessageKind, failing: bool) -> usize {
         let mut wire = self.0.borrow_mut();
         match failing {
             true => wire.failing.insert(kind),
             false => wire.failing.remove(&kind),
         };
+        wire.requests.len()
+    }
+
+    /// How many requests came so far.
+    fn sent(&self) -> usize {
+        self.0.borrow().requests.len()
     }
 
     fn hold(&self, kind: ClientMessageKind, holding: bool) {
@@ -374,18 +384,19 @@ impl Frames {
         };
     }
 
-    /// The instants of the requests of `kind` that came at `since` or after it.
-    fn times(&self, kind: ClientMessageKind, since: f64) -> Vec<f64> {
+    /// The instants of the requests of `kind` after the first `after` requests.
+    fn times(&self, kind: ClientMessageKind, after: usize) -> Vec<f64> {
         let wire = self.0.borrow();
         let of = wire
             .requests
             .iter()
-            .filter(|(of, at)| *of == kind && *at >= since);
+            .skip(after)
+            .filter(|(of, _)| *of == kind);
         of.map(|(_, at)| *at).collect()
     }
 
     fn count(&self, kind: ClientMessageKind) -> usize {
-        self.times(kind, f64::NEG_INFINITY).len()
+        self.times(kind, 0).len()
     }
 
     /// The cursor and the incarnation of each registration.
@@ -699,6 +710,23 @@ pub(crate) fn gaps(times: &[f64]) -> Vec<f64> {
     times.windows(2).map(|pair| pair[1] - pair[0]).collect()
 }
 
+/// The first of the gaps between requests, `every`, that came before its interval, by more than
+/// [`SKEW_MS`], counted from each request before it. The worker counts its interval from the
+/// instant before it sends a request, which may reach the transport late, with the machine
+/// loaded (by up to 10 ms, the third heartbeat of `client_heartbeats`): then the gap before it is
+/// longer, and the one after it shorter, by as much. A request that comes early after one that
+/// came late is not early after the ones before; one that the worker sends early is, after each.
+fn early(every: &[f64], interval: f64) -> Option<f64> {
+    (0..every.len()).find_map(|last| {
+        let mut since = 0.0;
+        let in_time = (0..=last).rev().any(|first| {
+            since += every[first];
+            since >= (last - first + 1) as f64 * interval - SKEW_MS
+        });
+        (!in_time).then_some(every[last])
+    })
+}
+
 /// The median of `values`, which are not empty.
 pub(crate) fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
@@ -746,7 +774,10 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
     let zemdb = facade(&scenario(run, "heartbeats"), &frames, config).await?;
     zemdb.room(room_id.clone()).await.map_err(client("room"))?;
     let beat = ClientMessageKind::Heartbeat;
-    let started = now()?;
+    // Each phase counts the heartbeats after its change, which see it, by their order: a
+    // heartbeat that the timer of the worker sends in the millisecond of the change may come
+    // before it.
+    let started = frames.sent();
     sleep(3000).await?;
     // From the first, which comes at a random moment of the first interval.
     let beats = frames.times(beat, started);
@@ -754,11 +785,9 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
     check(every.len() >= 6, || {
         format!("{} heartbeats in 3 s, every {INTERVAL} ms", beats.len())
     })?;
-    let early = every.iter().find(|gap| **gap < INTERVAL - SKEW_MS);
-    check(early.is_none(), || {
-        format!(
-            "a heartbeat came {early:?} ms after the one before, before its interval: {every:?}"
-        )
+    let soon = early(&every, INTERVAL);
+    check(soon.is_none(), || {
+        format!("a heartbeat came {soon:?} ms after the one before, before its interval: {every:?}")
     })?;
     let usual = median(&every);
     check(usual <= INTERVAL + MEDIAN_LATE_MS, || {
@@ -769,11 +798,10 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
         format!("a heartbeat came {late:?} ms after the one before, past its interval: {every:?}")
     })?;
 
-    frames.fail(beat, true);
-    let failing = now()?;
+    let failing = frames.fail(beat, true);
     sleep(1500).await?;
-    frames.fail(beat, false);
     let retried = frames.times(beat, failing);
+    let recovered = frames.fail(beat, false);
     let backoff = gaps(&retried);
     check(backoff.len() >= 5, || {
         format!(
@@ -785,12 +813,10 @@ async fn heartbeats(run: &str) -> Result<(), JsError> {
     // a retry that waited for it would take.
     expect_backoff(&backoff, &RETRY)?;
 
-    let recovered = now()?;
     sleep(1500).await?;
     let back = frames.times(beat, recovered);
     let back = gaps(&back);
-    let early = back.iter().find(|gap| **gap < INTERVAL - SKEW_MS);
-    check(back.len() >= 2 && early.is_none(), || {
+    check(back.len() >= 2 && early(&back, INTERVAL).is_none(), || {
         format!("after the backoff the heartbeats come every {back:?} ms, not every {INTERVAL}")
     })?;
     note(&format!(
@@ -850,7 +876,7 @@ async fn write_deadline(run: &str) -> Result<(), JsError> {
         )
     })?;
 
-    frames.fail(commit, true);
+    let before = frames.fail(commit, true);
     let started = now()?;
     let written = core.write(room_id.clone(), insert(2, &name(2))).await;
     let failing = now()? - started;
@@ -866,7 +892,7 @@ async fn write_deadline(run: &str) -> Result<(), JsError> {
             )
         },
     )?;
-    let attempts = frames.times(commit, started);
+    let attempts = frames.times(commit, before);
     let late = attempts.iter().find(|at| **at - started >= DEADLINE);
     check(late.is_none(), || {
         format!("a commit went {late:?} ms after the start of its write, past its deadline")

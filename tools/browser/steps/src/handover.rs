@@ -66,12 +66,12 @@ thread_local! {
 }
 
 /// Keeps `tab` for a later step of this page, as `name`.
-fn keep(name: &'static str, tab: Sdk, number: u64) {
+pub(crate) fn keep(name: &'static str, tab: Sdk, number: u64) {
     KEPT.with(|kept| kept.borrow_mut().push((name, tab, number)));
 }
 
 /// The tab `name` that an earlier step of this page kept, with its number.
-fn kept(name: &str) -> Result<(Sdk, u64), JsError> {
+pub(crate) fn kept(name: &str) -> Result<(Sdk, u64), JsError> {
     let found = KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         let at = kept.iter().position(|(kept, ..)| *kept == name);
@@ -83,12 +83,12 @@ fn kept(name: &str) -> Result<(Sdk, u64), JsError> {
 }
 
 /// The room of the scenario `name` of the run, which a step of the other page created.
-fn created(run: &str, name: &str) -> Result<RoomId, JsError> {
+pub(crate) fn created(run: &str, name: &str) -> Result<RoomId, JsError> {
     room_id(&format!("w-{run}-{name}"))
 }
 
 /// Waits until the lock `lock` of a directory is held, and `waiting` requests wait in its queue.
-async fn queued(lock: &str, waiting: usize) -> Result<(), JsError> {
+pub(crate) async fn queued(lock: &str, waiting: usize) -> Result<(), JsError> {
     let why = format!("the lock of the directory held, and {waiting} waiting for it");
     until(&why, || async { Ok(locks(lock).await? == (1, waiting)) }).await
 }
