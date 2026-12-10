@@ -403,7 +403,8 @@ impl<B: Clone + Default> Front<B> {
         restored.extend(Vec::from_iter(
             closed.map(|(room_id, of)| mode(room_id, of)),
         ));
-        for of in state.subscriptions.values_mut() {
+        // One that ends keeps its last value, its error, for once the page confirms.
+        for of in state.subscriptions.values_mut().filter(|of| !of.ending) {
             of.next = None;
         }
         restored

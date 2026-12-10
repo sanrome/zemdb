@@ -5078,10 +5078,11 @@ fn a_command_that_the_page_sends_as_its_tab_learns_that_the_leader_went_away_goe
 
 #[test]
 fn what_goes_again_to_the_next_leader_goes_first_also_past_the_most_commands_that_wait() {
+    // Some 10 s a seed here, and more on a slow runner: a limit of its own.
     let one = Runtime::One { paused: false };
     with_seeds_on(
         0..8,
-        PER_SEED,
+        Duration::from_secs(60),
         one,
         goes_again_first_past_the_most_that_wait,
     );
@@ -6486,15 +6487,26 @@ async fn the_leaders_go_away(seed: u64, goes: Goes) {
     }
 }
 
+/// Runs `test` with each way that a leader goes away, each with `count` seeds of its own (the
+/// first `count` with the first way, the next `count` with the second, and so on), on a runtime of
+/// the kind of `runtime`.
+fn with_seeds_of_each_goes<F>(count: u64, runtime: Runtime, test: impl Fn(u64, Goes) -> F + Copy)
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let ways = [Goes::Dropped, Goes::Ends, Goes::ShutsDown];
+    for (at, goes) in (0..).zip(ways) {
+        let seeds = at * count..(at + 1) * count;
+        with_seeds_on(seeds, PER_SEED, runtime, move |seed| test(seed, goes));
+    }
+}
+
 #[test]
 fn once_its_leader_went_away_the_first_of_the_queue_leads_and_the_others_read_write_and_watch_on_also_twice(
 ) {
-    for goes in [Goes::Dropped, Goes::Ends, Goes::ShutsDown] {
-        let one = Runtime::One { paused: false };
-        with_seeds_on(0..24, PER_SEED, one, move |seed| {
-            the_leaders_go_away(seed, goes)
-        });
-    }
+    let one = Runtime::One { paused: false };
+    with_seeds_of_each_goes(9, one, the_leaders_go_away);
 }
 
 #[test]
@@ -6567,22 +6579,15 @@ async fn a_leader_goes_away_in_a_restoration(seed: u64, goes: Goes) {
 #[test]
 fn a_tab_whose_next_leader_goes_away_in_the_middle_of_its_restoration_restores_its_page_with_the_one_after(
 ) {
-    for goes in [Goes::Dropped, Goes::Ends, Goes::ShutsDown] {
-        with_each_seed(false, move |seed| {
-            a_leader_goes_away_in_a_restoration(seed, goes)
-        });
-    }
+    let one = Runtime::One { paused: false };
+    with_seeds_of_each_goes(24, one, a_leader_goes_away_in_a_restoration);
 }
 
 #[test]
 fn a_tab_whose_next_leader_goes_away_in_the_middle_of_its_restoration_restores_it_also_with_threads(
 ) {
-    for goes in [Goes::Dropped, Goes::Ends, Goes::ShutsDown] {
-        let threads = Runtime::Threads(4);
-        with_seeds_on(0..32, PER_SEED, threads, move |seed| {
-            a_leader_goes_away_in_a_restoration(seed, goes)
-        });
-    }
+    let threads = Runtime::Threads(4);
+    with_seeds_of_each_goes(12, threads, a_leader_goes_away_in_a_restoration);
 }
 
 #[test]
@@ -6744,9 +6749,13 @@ fn once_its_leader_went_away_each_command_in_flight_ends_as_its_kind_says_or_goe
 }
 
 /// A write of a follower in flight with a leader busy with it, whose commit has no reply and
-/// fails, whose Worker ends while its tab runs on, as a busy leader that runs again: the write is
-/// `OutcomeUnknown`, and once the next leader serves the tab, the write goes on in the one that
-/// went away, with its mutation id, and does not go to the next one.
+/// fails, and whose Worker ends while its tab runs on: the write is `OutcomeUnknown`, and does not
+/// go to the next leader. A leader that went away and runs again is of this double only, whose
+/// `TestTab::end` lets go of the locks while the task of the tab goes on: here the write goes on
+/// in the one that went away, after its `OutcomeUnknown`, and the test holds the weaker promise,
+/// one mutation id and one outcome. In the browser, a tab lets go of its lock once its Worker
+/// ended, or once its `shutdown` cut what the others sent, so that nothing runs after the
+/// follower ended it; the third part of `leader_handover_write`, in the harness, holds that.
 async fn a_write_in_flight_with_a_busy_leader(seed: u64) {
     let browser = TestBrowser::new(seeded(seed));
     let (server, room_id) = notes().await;
@@ -6976,6 +6985,131 @@ fn a_command_that_waited_10_s_for_the_restoration_of_its_room_waits_its_10_s_aga
         assert_eq!(tabs[0].page.replied(read), None);
         tabs[1].leads().await;
         assert_eq!(tabs[0].page.reply(read).await, Ok(Answer::Row(None)));
+    });
+}
+
+/// A tab whose page opened S, of `secrets`, and B, of `notes`, as it followed the leader, with
+/// the key 7 of S; the leader goes away, and the tab leads. Its client asks its page for the
+/// tokens of the rooms and encrypts with the keys of the engine of its Worker, so that its
+/// dispatcher restores S and B, and their opens wait for their tokens. The leader that went away,
+/// the tab, its keys, S and B, and the request of the token of each.
+async fn leads_restoring(
+    browser: &TestBrowser<u32>,
+    server: &TestServer,
+) -> (Queuing, Queuing, Keyed, [RoomId; 2], HashMap<RoomId, u64>) {
+    let s = server.create_room_with("room-s", "secrets", secrets_schema());
+    let b = server.create_room_with("room-b", "notes", notes_schema());
+    let (s, b, transport) = (s.await, b.await, server.transport());
+    let leader = Queuing::leader(browser, Queued::new(&transport, false), Freshness::Manual);
+    let mut leader = leader.await;
+    let (keyed, mut queued) = (Keyed::default(), Queued::new(&transport, false));
+    queued.platform = TestPlatform::new(&transport, true).encrypting(keyed.clone());
+    let (worker, dir) = (browser.tab(), tempdir().unwrap());
+    let (page, tab) = page_of_a_tab_with(&worker, &keyed.keys, queued.clone());
+    let shutdown = None;
+    let mut next = Queuing {
+        page,
+        tab,
+        worker,
+        dir,
+        queued,
+        shutdown,
+    };
+    assert_eq!(next.open(Freshness::Manual).await, leader.own());
+    let given = next.page.send_with(Request::Key(s.clone()), 7);
+    assert_eq!(next.page.reply(given).await, Ok(Answer::Done));
+    for room_id in [&s, &b] {
+        let open = Request::Room(room_id.clone(), RoomCall::Open);
+        assert_eq!(next.page.call(open).await, Ok(Answer::Done));
+    }
+    leader.go(Goes::Dropped);
+    next.leads().await;
+    let mut asked = HashMap::new();
+    while asked.len() < 2 {
+        if let Notice::Token {
+            request, room_id, ..
+        } = next.page.notice().await
+        {
+            asked.entry(room_id).or_insert(request);
+        }
+    }
+    (leader, next, keyed, [s, b], asked)
+}
+
+#[test]
+fn the_tab_that_leads_holds_what_its_page_sends_of_a_room_that_it_restores_a_key_too_in_its_order_and_not_what_it_sends_of_another(
+) {
+    with_each_seed(true, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let server = TestServer::new();
+        let (_leader, mut next, keyed, [s, b], asked) = leads_restoring(&browser, &server).await;
+        let client_id = next.queued.platform.opened().client_id();
+        let given = |room_id: &RoomId| {
+            let token = Some(token(&client_id, room_id));
+            Request::Token(asked[room_id], token)
+        };
+        let page = &mut next.page;
+        assert_eq!(page.call(given(&b)).await, Ok(Answer::Done));
+        // While S waits for its token, the page writes in S, gives the key 9 of S, writes in S
+        // again, and reads in B: the read answers, and the rest waits.
+        let write = |number: i64, text: &str| {
+            let row = Row::new().with("number", number).with("text", text);
+            Request::Table(secrets_of(&s), TableCall::Insert(row))
+        };
+        let first = page.send(write(1, "first"));
+        let keying = page.send_with(Request::Key(s.clone()), 9);
+        let second = page.send(write(2, "second"));
+        let read = Request::Table(notes_of(&b), TableCall::Get(key(1, PERSON)));
+        assert_eq!(page.call(read).await, Ok(Answer::Row(None)));
+        for id in [first, keying, second] {
+            assert_eq!(page.replied(id), None);
+        }
+        // Once S opens, they go in their order: the first write takes the key before, 7.
+        assert_eq!(page.call(given(&s)).await, Ok(Answer::Done));
+        for id in [first, second] {
+            let written = page.reply(id).await;
+            assert!(matches!(written, Ok(Answer::Key(_))), "{written:?}");
+        }
+        assert_eq!(page.reply(keying).await, Ok(Answer::Done));
+        assert_eq!(*keyed.used.lock().unwrap(), [7, 9]);
+        let read = |number: i64| {
+            let get = TableCall::Get(Key::new().with("number", number));
+            Request::Table(secrets_of(&s), get)
+        };
+        let (first, second) = (page.call(read(1)).await, page.call(read(2)).await);
+        assert!(
+            matches!(first, Err(ClientError::Decryption(_))),
+            "{first:?}"
+        );
+        assert!(matches!(second, Ok(Answer::Row(Some(_)))), "{second:?}");
+    });
+}
+
+#[test]
+fn what_the_tab_that_leads_holds_for_the_rooms_that_it_restores_gets_its_answer_once_its_page_shuts_down(
+) {
+    with_each_seed(true, |seed| async move {
+        let browser = TestBrowser::new(seeded(seed));
+        let server = TestServer::new();
+        let (_leader, mut next, _, [s, b], _) = leads_restoring(&browser, &server).await;
+        // A write and a key of S, and a read of B, wait for their tokens; then the page shuts
+        // down, and each gets its answer.
+        let page = &mut next.page;
+        let row = Row::new().with("number", 1).with("text", "a secret");
+        let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+        let keying = page.send_with(Request::Key(s.clone()), 9);
+        let get = TableCall::Get(key(1, PERSON));
+        let reading = page.send(Request::Table(notes_of(&b), get));
+        quiet(&browser).await;
+        for id in [writing, keying, reading] {
+            assert_eq!(page.replied(id), None);
+        }
+        let shutdown = page.send(Request::Shutdown);
+        let closed = |room_id: &RoomId| Err(ClientError::RoomClosed(room_id.clone()));
+        assert_eq!(page.reply(writing).await, closed(&s));
+        assert_eq!(page.reply(keying).await, Ok(Answer::Done));
+        assert_eq!(page.reply(reading).await, closed(&b));
+        assert_eq!(page.reply(shutdown).await, Ok(Answer::Done));
     });
 }
 

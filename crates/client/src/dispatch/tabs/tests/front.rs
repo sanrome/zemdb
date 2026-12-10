@@ -984,6 +984,35 @@ fn a_restoration_that_got_no_reply_starts_over_with_the_next_leader_and_a_late_r
     );
 }
 
+#[test]
+fn a_subscription_whose_room_does_not_open_again_keeps_its_error_as_its_last_value_also_once_another_leader_serves_the_tab_before_the_confirmation(
+) {
+    let mut test = Test::new();
+    test.open(&room("room-a"), Ok(Answer::Done));
+    let subscription = subscribed(&mut test, 60);
+    // A value that the page does not confirm yet; the leader goes away, and the room does not open
+    // again with the next: its error waits for the confirmation.
+    assert_eq!(test.publish(value_of(60)).len(), 1);
+    end(&test, false, None);
+    let restored = test.front.found();
+    let [(own, ..)] = &restored[..] else {
+        panic!("{restored:?}");
+    };
+    let refused = ClientError::Storage("It does not open".to_string());
+    assert_eq!(test.answer(*own, Err(refused.clone())), []);
+    // That leader goes away too, and another serves the tab before the page confirms.
+    end(&test, false, None);
+    let again = test.front.found();
+    assert!(again.is_empty(), "{again:?}");
+    let failed = Message::Notice(Notice::Value {
+        tab: PAGE,
+        subscription,
+        value: Err(refused),
+    });
+    assert_eq!(confirmed(&mut test, subscription), [failed]);
+    assert_eq!(confirmed(&mut test, subscription), [ended(subscription)]);
+}
+
 /// A subscription of `room-a` whose value the page did not confirm, past the 10 s without a leader,
 /// and whose room the next leader restored, so that it subscribes again once the page confirms:
 /// its id in the front.
@@ -1032,4 +1061,25 @@ fn a_subscription_that_waits_for_a_confirmation_to_subscribe_again_gets_no_in_us
         assert_eq!(confirmed(&mut test, subscription), [ended(subscription)]);
         assert!(test.front.state().subscriptions.is_empty());
     }
+}
+
+#[test]
+fn a_subscription_that_waits_for_its_confirmation_as_that_leader_goes_away_too_subscribes_once_with_the_one_after(
+) {
+    let mut test = Test::new();
+    let subscription = waits_for_its_confirmation(&mut test);
+    // That leader goes away too, and the page confirms without a leader.
+    end(&test, false, None);
+    let before = test.sent.lock().unwrap().len();
+    test.send(Request::Confirm(subscription));
+    // The one after restores the room, and the subscription subscribes once.
+    let restored = test.front.found();
+    let [(own, ..)] = &restored[..] else {
+        panic!("{restored:?}");
+    };
+    assert_eq!(test.answer(*own, Ok(Answer::Done)), []);
+    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new()));
+    let sent = test.sent.lock().unwrap()[before..].to_vec();
+    let watches = sent.iter().filter(|(_, request)| *request == watch).count();
+    assert_eq!(watches, 1, "{sent:?}");
 }
