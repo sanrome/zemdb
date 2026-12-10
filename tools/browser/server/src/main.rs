@@ -22,7 +22,11 @@
 //!     a client of the page to upload a snapshot ([`behind`]);
 //!   - `/harness/fault` and `/harness/fault/check`: the faults of a via, and what it saw ([`via`]);
 //!   - `/harness/cookie`: sets a cookie of the origin (`zemdb-harness=1`), which a request without
-//!     credentials does not carry.
+//!     credentials does not carry;
+//!   - `/harness/native/...`: native clients of the server itself, `ZemdbClient`s of
+//!     `zemdb-client` ([`native`]);
+//!   - `/harness/barrier`, where steps in several pages wait for each other, and `/harness/disk`,
+//!     which marks the files of the data directory hold ([`meeting`]).
 //! - the vias, `/harness/via/{id}/...`, of any method: the router under that path, with the faults
 //!   of the via, and nothing with the network cut ([`via`]).
 //!
@@ -71,6 +75,8 @@ use zemdb_storage::{
 };
 
 mod behind;
+mod meeting;
+mod native;
 mod via;
 
 /// The secret of the client tokens. The server only listens on `127.0.0.1`, for the tests.
@@ -143,6 +149,7 @@ impl Args {
 }
 
 async fn serve(config: ServerConfig, args: Args) -> Result<(), Box<dyn Error>> {
+    let data_dir = config.data_dir.clone();
     let state = state(config)?;
     let listener = TcpListener::bind(("127.0.0.1", args.port)).await?;
     let (network, _) = watch::channel(true);
@@ -151,6 +158,9 @@ async fn serve(config: ServerConfig, args: Args) -> Result<(), Box<dyn Error>> {
         www: args.www,
         network,
         vias: via::Vias::new(state.shutdown.clone()),
+        data_dir,
+        natives: native::Natives::default(),
+        barriers: meeting::Barriers::default(),
     });
     println!("listening on http://{}/", listener.local_addr()?);
 
@@ -278,6 +288,10 @@ struct Harness {
     /// Whether the network between the page and the router is up.
     network: watch::Sender<bool>,
     vias: via::Vias,
+    /// The data directory of the server.
+    data_dir: PathBuf,
+    natives: native::Natives,
+    barriers: meeting::Barriers,
 }
 
 impl Harness {
@@ -321,6 +335,12 @@ impl Harness {
             "fault" => self.vias.configure(&body),
             "fault/check" => self.vias.check(&body),
             "cookie" => cookie(),
+            "barrier" => self.barriers.arrive(&body).await,
+            "disk" => meeting::disk(self, &body).await,
+            native if native.starts_with("native/") => {
+                let route = native.trim_start_matches("native/");
+                self.natives.route(self, route, &body).await
+            }
             _ => status(StatusCode::NOT_FOUND),
         }
     }
@@ -407,8 +427,15 @@ impl Harness {
         let mut response = Response::new(Body::from(contents));
         let headers = response.headers_mut();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-        // Each load of the page gets the files of the last build.
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // Each load of the page gets the files of the last build: without a validator, `no-cache`
+        // fetches the page again each time, and unlike `no-store` it leaves it a place in the
+        // bfcache (a page with `no-store` whose scripts received a response with `no-store`, as
+        // those of the router, has none in Chromium).
+        let cache = match content_type {
+            "text/html; charset=utf-8" => "no-cache",
+            _ => "no-store",
+        };
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache));
         response
     }
 }

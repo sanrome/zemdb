@@ -8,7 +8,9 @@
 //! Worker, with `wasm-bindgen-test-runner`.
 #![cfg(target_arch = "wasm32")]
 
+mod accept;
 mod client;
+mod converge;
 mod crypto;
 mod engine;
 mod fetch;
@@ -19,6 +21,7 @@ mod js;
 mod leader;
 mod lock;
 mod opfs;
+mod pagehide;
 mod reload;
 mod server;
 mod tabs;

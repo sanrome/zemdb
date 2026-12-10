@@ -11,7 +11,8 @@
 //! `snapshot/chunk` or `events`), its method, its query, its `Authorization`, whether it carried a
 //! cookie, its `Content-Type`, the length of its body, when it came and when its response was
 //! ready (in milliseconds since the server started), its status and the length of its body, and
-//! the mutation id of a commit, so that a step sees each attempt of a write. The
+//! the mutation id of a commit, so that a step sees each attempt of a write, and the first and the
+//! last sequence of the operations that the response of a sync carries (`batch`). The
 //! via counts the requests of each endpoint in flight, and the most at once: a request is in
 //! flight until its response is ready, and an event stream until its body ends or its connection
 //! closes. A request whose connection closes before its response is ready counts as gone.
@@ -64,7 +65,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zemdb_core::{
-    decode_message, encode_message, ClientMessage, ErrorCode, RoomId, ServerMessage, MAX_FRAME_SIZE,
+    decode_message, encode_message, ClientMessage, ErrorCode, RoomId, SequencedOperation,
+    ServerMessage, MAX_FRAME_SIZE,
 };
 use zemdb_server::ShutdownSignal;
 use zemdb_storage::snapshot::decode_snapshot_envelope;
@@ -191,6 +193,8 @@ struct Record {
     snapshot: Option<Result<Vec<String>, String>>,
     /// Of a commit: its mutation id, in hexadecimal.
     mutation: Option<String>,
+    /// Of the response of a sync, once ready: the first and the last sequence of its operations.
+    batch: Option<(u64, u64)>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -294,6 +298,7 @@ impl Vias {
             marks: Vec::new(),
             snapshot: None,
             mutation: None,
+            batch: None,
         };
         let body = axum::body::to_bytes(body, MAX_FRAME_SIZE + MAX_HARNESS_BODY).await;
         let Ok(body) = body else {
@@ -395,6 +400,12 @@ impl Vias {
             return Err(Cut);
         };
         flight.ready(parts.status.as_u16(), Some(body.len()), self.millis());
+        if let Ok(ServerMessage::SyncBatch { ops, .. }) = decode_message(&body) {
+            let seq = |op: Option<&SequencedOperation>| op.map(|op| op.seq.get());
+            if let (Some(first), Some(last)) = (seq(ops.first()), seq(ops.last())) {
+                lock(&via.seen).requests[index].batch = Some((first, last));
+            }
+        }
         Ok(Response::from_parts(parts, Body::from(body)))
     }
 

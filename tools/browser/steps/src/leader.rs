@@ -190,7 +190,7 @@ impl Listener {
     }
 
     /// Whether a message that came holds `mark`.
-    fn holds(&self, mark: &str) -> bool {
+    pub(crate) fn holds(&self, mark: &str) -> bool {
         let came = self.came.borrow();
         let mark = mark.as_bytes();
         let mut bytes = came.iter().map(|(_, bytes)| bytes);
@@ -260,7 +260,7 @@ pub(crate) async fn next_value(
 }
 
 /// The status of `room_id` in `sdk`.
-async fn status(sdk: &Sdk, room_id: &RoomId) -> Result<RoomStatus, JsError> {
+pub(crate) async fn status(sdk: &Sdk, room_id: &RoomId) -> Result<RoomStatus, JsError> {
     match sdk.ok(on_room(room_id, RoomCall::Status)).await? {
         Answer::Status(status) => Ok(status),
         other => Err(fail(format!("the status gave {other:?}"))),

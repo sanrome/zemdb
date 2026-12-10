@@ -247,13 +247,25 @@ fn name(key: i64) -> String {
 }
 
 /// Waits until `done` is true, every 20 ms, for at most [`WAIT_MS`].
-pub(crate) async fn until<F>(what: &str, mut done: impl FnMut() -> F) -> Result<(), JsError>
+pub(crate) async fn until<F>(what: &str, done: impl FnMut() -> F) -> Result<(), JsError>
 where
     F: Future<Output = Result<bool, JsError>>,
 {
-    let deadline = now()? + WAIT_MS;
+    until_within(what, WAIT_MS, done).await
+}
+
+/// Waits until `done` is true, every 20 ms, for at most `wait_ms`.
+pub(crate) async fn until_within<F>(
+    what: &str,
+    wait_ms: f64,
+    mut done: impl FnMut() -> F,
+) -> Result<(), JsError>
+where
+    F: Future<Output = Result<bool, JsError>>,
+{
+    let deadline = now()? + wait_ms;
     while !done().await? {
-        check(now()? < deadline, || format!("{what} within {WAIT_MS} ms"))?;
+        check(now()? < deadline, || format!("{what} within {wait_ms} ms"))?;
         sleep(20).await?;
     }
     Ok(())
