@@ -5078,7 +5078,7 @@ fn a_command_that_the_page_sends_as_its_tab_learns_that_the_leader_went_away_goe
 
 #[test]
 fn what_goes_again_to_the_next_leader_goes_first_also_past_the_most_commands_that_wait() {
-    // Some 10 s a seed here, and more on a slow runner: a limit of its own.
+    // Some 1.5 s a seed on Linux, some 10 s on the Windows runner of the CI: a limit of its own.
     let one = Runtime::One { paused: false };
     with_seeds_on(
         0..8,
