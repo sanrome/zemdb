@@ -182,8 +182,11 @@ pub(crate) async fn offline<T>(
     done
 }
 
-/// The network cut by [`offline`], which restores it once its step ends: if the step ended before
-/// `offline` restored it (its limit dropped it), as it drops, in a task of its own.
+/// The network cut by [`offline`]: if the step ended before `offline` restored it (its limit
+/// dropped it), it restores it as it drops, in a task of its own, which nothing waits for. It
+/// does not run after a panic, which aborts the module, and the page may terminate the Worker
+/// before its task restores the network: the page restores it itself once a run fails, before it
+/// terminates the Worker (`finish` in `www/harness.js`).
 struct Cut {
     restored: bool,
 }

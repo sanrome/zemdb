@@ -22,7 +22,7 @@
 
 use crate::client::{note, room_id};
 use crate::crypto::{key, new_key, row, same, sealed};
-use crate::fetch::{fail, until, via};
+use crate::fetch::{fail, until, until_within, via};
 use crate::files::check;
 use crate::js::{failed, now, sleep, within};
 use crate::leader::{
@@ -91,6 +91,15 @@ pub(crate) fn created(run: &str, name: &str) -> Result<RoomId, JsError> {
 pub(crate) async fn queued(lock: &str, waiting: usize) -> Result<(), JsError> {
     let why = format!("the lock of the directory held, and {waiting} waiting for it");
     until(&why, || async { Ok(locks(lock).await? == (1, waiting)) }).await
+}
+
+/// As [`queued`], for at most `wait_ms`.
+pub(crate) async fn queued_within(lock: &str, waiting: usize, wait_ms: f64) -> Result<(), JsError> {
+    let why = format!("the lock of the directory held, and {waiting} waiting for it");
+    until_within(&why, wait_ms, || async {
+        Ok(locks(lock).await? == (1, waiting))
+    })
+    .await
 }
 
 /// The row `row`, read by `tab` in `room_id`.

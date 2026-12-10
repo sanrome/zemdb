@@ -87,6 +87,11 @@ const SKEW_MS: f64 = 5.0;
 /// late, which made the gap after it shorter by as much ([`early`]).
 const LATE_REQUEST_MS: f64 = 15.0;
 
+/// How many gaps before one that came early may make up for it ([`early`]): a request that reaches
+/// the transport late may come right after others that did too, and after three in a row, the
+/// longer gap is the third before the shorter one.
+const MADE_UP_GAPS: usize = 3;
+
 thread_local! {
     /// The client of the suite, its transport and the handle of its room, which a step keeps
     /// open, with the worker of the room, until the Worker ends.
@@ -145,9 +150,18 @@ pub(crate) fn store(what: &str) -> impl FnOnce(std::io::Error) -> JsError + '_ {
     move |err| JsError::new(&format!("{what}: {err}"))
 }
 
-/// Prints `what` as a note of the run, which the runner shows (`run.mjs`).
+/// Prints `what` as a note of the run, which the runner shows (`run.mjs`), and gives it to the
+/// page, which shows the notes of the step in course to a person who runs it by hand
+/// (`{ note }`, `www/harness.js`).
 pub(crate) fn note(what: &str) {
     web_sys::console::log_1(&format!("harness note: {what}").into());
+    let message = js_sys::Object::new();
+    let set = js_sys::Reflect::set(&message, &"note".into(), &what.into());
+    let scope = js_sys::global().dyn_into::<web_sys::DedicatedWorkerGlobalScope>();
+    if let (Ok(_), Ok(scope)) = (set, scope) {
+        // A note that the page does not get is still on the console.
+        let _ = scope.post_message(&message);
+    }
 }
 
 /// The incarnation of the rooms of a [`Frames`].
@@ -717,21 +731,35 @@ pub(crate) fn gaps(times: &[f64]) -> Vec<f64> {
 }
 
 /// The first of the gaps between requests, `every`, that came before its interval by more than
-/// [`SKEW_MS`]: unless by [`LATE_REQUEST_MS`] at most, after a gap that was longer than the
-/// interval by at least as much (within [`SKEW_MS`]). The worker counts its interval from the
-/// instant before it sends a request, which may reach the transport late, with the machine loaded
-/// (by up to 10 ms, the third heartbeat of `client_heartbeats`): then the gap before it is
-/// longer, and the one after it shorter, by as much. A request that the worker sends early, also
-/// after one that it sent late, comes early after the one before by more, or after a gap that
-/// does not make up for it.
+/// [`SKEW_MS`], unless by [`LATE_REQUEST_MS`] at most and the gaps before it make up for it.
+///
+/// The worker counts its interval from the instant before it sends a request, which may reach the
+/// transport late, with the machine loaded (by up to 10 ms, the third heartbeat of
+/// `client_heartbeats`): then the gap before it is longer, and the one after it shorter, by as
+/// much; if the requests before it came late too, the longer gap comes before the first of them.
+/// So the gaps before it make up for it if, with up to [`MADE_UP_GAPS`] of them, it lacks at most
+/// [`SKEW_MS`] of as many intervals; or at most [`LATE_REQUEST_MS`] from the first gap of
+/// `every`, whose first request may have come late with nothing before it to say so (and so the
+/// first gap alone).
+///
+/// A request that the worker sends early by more than [`LATE_REQUEST_MS`] fails, and so does one
+/// that it sends early by less, unless right after one that it sent late by as much, or as the
+/// second request of `every`: those pass, because from the transport they are a request that came
+/// late, with the same gaps.
 fn early(every: &[f64], interval: f64) -> Option<f64> {
-    let mut before: Option<f64> = None;
-    every.iter().copied().find(|&gap| {
-        let lacks = interval - gap;
-        let made_up = before.is_some_and(|before| before + gap >= 2.0 * interval - SKEW_MS);
-        before = Some(gap);
-        lacks > SKEW_MS && (lacks > LATE_REQUEST_MS || !made_up)
-    })
+    // How much the gaps from `first` to `last` lack of as many intervals.
+    let lacks = |first: usize, last: usize| {
+        (last + 1 - first) as f64 * interval - every[first..=last].iter().sum::<f64>()
+    };
+    let at = (0..every.len()).find(|&last| {
+        let made_up = (last.saturating_sub(MADE_UP_GAPS)..=last).any(|first| {
+            // From the first gap, its first request may have come late too.
+            let may_lack = if first == 0 { LATE_REQUEST_MS } else { SKEW_MS };
+            lacks(first, last) <= may_lack
+        });
+        lacks(last, last) > SKEW_MS && (lacks(last, last) > LATE_REQUEST_MS || !made_up)
+    });
+    at.map(|last| every[last])
 }
 
 /// The median of `values`, which are not empty.

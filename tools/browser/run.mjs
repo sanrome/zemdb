@@ -58,7 +58,9 @@ const AWAY = 'harness away ';
 // fails.
 const SAID_TERMINATED = '[runner] the page terminated its Worker on its pagehide';
 // The note of the step of the other page of `pagehide` once its tab leads, and how long the page
-// that went away waits for it at away.html, longer than the step waits to lead.
+// that went away waits for it at away.html: longer than the step waits to lead (15 s,
+// `LEAD_WAIT_MS` in steps/src/pagehide.rs), so that a tab that leads late, within the time of its
+// step, does not fail the page here, and one that does not lead fails its step first.
 const LED = `${NOTE}pagehide_led: the tab of the follower leads`;
 const LED_WAIT_MS = 20_000;
 // Why Chromium did not keep a page in the bfcache when another tab asked for a lock that the

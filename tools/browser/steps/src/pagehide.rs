@@ -17,7 +17,7 @@ use crate::accept::{
 };
 use crate::client::note;
 use crate::files::check;
-use crate::handover::{created, keep, kept, queued};
+use crate::handover::{created, keep, kept, queued, queued_within};
 use crate::js::within;
 use crate::leader::{opened, SECOND, THIRD};
 use crate::worker::{config, create_room, lock_name, on_room, on_users, user, Sdk};
@@ -28,8 +28,14 @@ use zemdb_client::dispatch::{Request, RoomCall, TableCall};
 const NAME: &str = "pagehide";
 
 /// How long a page waits for the other one at a barrier, in milliseconds: by hand, the time to
-/// open the other tab, or to go to another page and come back.
+/// open the other tab, or to come back to the page that went away.
 const BARRIER_MS: u32 = 45_000;
+
+/// How long the follower waits to lead once the page of the leader asks to go away, in
+/// milliseconds: by hand, the time to go to another page in its tab, which that page asks for.
+/// The runner waits longer at `away.html` for the note that says that the tab leads
+/// (`LED_WAIT_MS` of `run.mjs`).
+const LEAD_WAIT_MS: i32 = 15_000;
 
 fn at(run: &str, barrier: &str) -> String {
     format!("{run}/{NAME}/{barrier}")
@@ -87,19 +93,20 @@ async fn follow(run: &str) -> Result<(), JsError> {
     Ok(())
 }
 
-/// In the other page, once the page of the leader went away: the follower leads, which it says
-/// (the runner waits for it before it takes the page that went away back), and its replica,
-/// without network, has what the leader applied; with the network, it writes the row 4. Once
-/// the page that went away came back and read through it, it shuts down.
+/// In the other page, once the page of the leader went away: the follower leads, within
+/// [`LEAD_WAIT_MS`], which it says (the runner waits for it before it takes the page that went
+/// away back, and the page shows it, for a person), and its replica, without network, has what
+/// the leader applied; with the network, it writes the row 4. Once the page that went away came
+/// back and read through it, it shuts down. The step has [`LIMIT_MS`] after its wait to lead.
 #[wasm_bindgen]
 pub async fn pagehide_led(run: String) -> Result<(), JsError> {
-    within(LIMIT_MS, "pagehide_led", led(&run)).await
+    within(LEAD_WAIT_MS + LIMIT_MS, "pagehide_led", led(&run)).await
 }
 
 async fn led(run: &str) -> Result<(), JsError> {
     let room_id = created(run, NAME)?;
     let (tab, _) = kept("pagehide-follower")?;
-    queued(&lock_name(run, NAME), 0).await?;
+    queued_within(&lock_name(run, NAME), 0, f64::from(LEAD_WAIT_MS)).await?;
     note("pagehide_led: the tab of the follower leads");
     offline(async { expect(&tab, &room_id, &named(1, 3), 3, false).await }).await?;
     tab.ok(on_room(&room_id, RoomCall::Sync)).await?;

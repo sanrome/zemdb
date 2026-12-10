@@ -2,16 +2,19 @@
 // defaults of suites.js without it), with the run id of the URL (`?run=`) or a new one. It keeps
 // its progress in sessionStorage across its reloads, and leaves the result in the page: in the
 // list of steps, in `data-status` of the body (`pass` or `fail`) and in `window.harnessResult`,
-// which the runner reads. A run stops at its first failing step. Once an `away` action ran, the
-// result says how the page came back each time (`back`): from the bfcache, or loaded again.
+// which the runner reads. A run stops at its first failing step, and then restores the network
+// that a step may have left cut. The page shows the notes of the step in course. Once an `away`
+// action ran, the result says how the page came back each time (`back`): from the bfcache, or
+// loaded again.
 import { defaults, suites } from './suites.js';
 
 const STORAGE_KEY = 'zemdb-harness';
 // The ids of the `away` actions in which the page terminated its Worker on its `pagehide` event,
 // which its result says (`terminated`), across its reloads.
 const TERMINATED_KEY = 'zemdb-harness-terminated';
-// The longest a step may take; the runner has its own limit for the whole run.
-const STEP_TIMEOUT_MS = 60_000;
+// The longest a step may take: `pagehide_led`, 65 s (it waits 15 s at most to lead, and then
+// 50 s), and a margin; the runner has its own limit for the whole run.
+const STEP_TIMEOUT_MS = 75_000;
 const PEER_OPEN_TIMEOUT_MS = 10_000;
 // This load of the page, the name of its Workers: a step tells by it in which page it runs.
 const PAGE = `first page ${crypto.randomUUID()}`;
@@ -36,6 +39,8 @@ window.addEventListener('message', (event) => {
   }
   if (event.data.ready) {
     peerReady?.();
+  } else if (event.data.note !== undefined) {
+    noted(event.data.note);
   } else {
     settle(event.data, peer);
   }
@@ -103,6 +108,7 @@ async function main() {
       const step = action.run ?? action.peer;
       const label = `${name}/${step}`;
       window.harnessProgress.current = label;
+      document.getElementById('notes').replaceChildren();
       render(state, label);
       const started = performance.now();
       let error = null;
@@ -149,7 +155,11 @@ async function away(state, name) {
   const back = new Promise((resolve) => {
     window.addEventListener('pageshow', (event) => event.persisted && resolve());
   });
-  render(state, `${name}: go to another page, and come back`);
+  // The deadlines of the steps of the other page, by hand (`pagehide_led`, steps/src/pagehide.rs):
+  // it waits 15 s to lead, and then 45 s for this page.
+  document.getElementById('notes').replaceChildren();
+  render(state, `${name}: go to another page in this tab within 15 s; once the other page notes `
+    + 'that its tab leads, come back (Back) within 45 s');
   // With an id of its own: Chromium gives the console of a page again once it comes back from the
   // bfcache, and the runner goes away once for each id.
   leaving = crypto.randomUUID();
@@ -192,7 +202,7 @@ function ensureWorker() {
     return worker;
   }
   worker = new Worker('worker.js', { type: 'module', name: PAGE });
-  worker.onmessage = ({ data }) => settle(data, worker);
+  worker.onmessage = ({ data }) => (data.note === undefined ? settle(data, worker) : noted(data.note));
   // An error that no step caught (a failed allocation, say): the page terminates the Worker,
   // and its steps in flight fail.
   worker.onerror = (event) => {
@@ -271,12 +281,18 @@ function settle({ id, ok, error }, source) {
   }
 }
 
-function finish(state, harnessError = null) {
+async function finish(state, harnessError = null) {
   sessionStorage.removeItem(STORAGE_KEY);
-  worker?.terminate();
-  peer?.close();
   const failed = state.results.find((result) => !result.ok)
     ?? (harnessError === null ? null : { step: 'harness', error: harnessError });
+  if (failed !== null) {
+    // A step that failed with the network cut (its limit, or a panic) may have left it cut, for
+    // the runs that come after this one against the same test server: the page restores it
+    // before it terminates the Worker.
+    await restoreNetwork();
+  }
+  worker?.terminate();
+  peer?.close();
   const result = {
     status: failed === null ? 'pass' : 'fail',
     run: state.run,
@@ -290,6 +306,29 @@ function finish(state, harnessError = null) {
   window.harnessResult = result;
   document.body.dataset.status = result.status;
   render(state, null, result);
+}
+
+async function restoreNetwork() {
+  try {
+    const response = await fetch('/harness/network', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ up: true }),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+  } catch (error) {
+    console.error(`harness: the network was not restored: ${describe(error)}`);
+  }
+}
+
+// A note of the step in course (`harness note: ` on the console of its Worker, which the runner
+// prints): the page shows those of the step in course, for a person who runs the suites by hand.
+function noted(text) {
+  const item = document.createElement('li');
+  item.textContent = `note: ${text}`;
+  document.getElementById('notes').append(item);
 }
 
 function render(state, current = null, result = null) {
