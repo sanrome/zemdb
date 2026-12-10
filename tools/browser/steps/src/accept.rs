@@ -107,9 +107,11 @@ pub(crate) async fn native_close(native: &str) -> Result<(), JsError> {
 }
 
 /// Waits at the barrier `name` until `parties` came, within `wait_ms`: the order in which this
-/// one came, from 0.
+/// one came, from 0; past the wait, an error that says how many came. It comes with an id of its
+/// own (`party`), so that a request that the browser sends again does not come as another one.
 pub(crate) async fn barrier(name: &str, parties: usize, wait_ms: u32) -> Result<u64, JsError> {
-    let asked = json!({ "name": name, "parties": parties, "wait_ms": wait_ms });
+    let party = format!("{:x}", (js_sys::Math::random() * 2f64.powi(53)) as u64);
+    let asked = json!({ "name": name, "parties": parties, "wait_ms": wait_ms, "party": party });
     let came = harness("/harness/barrier", asked, 200).await?;
     let came: Json = serde_json::from_str(&came).map_err(|err| fail(err.to_string()))?;
     came["arrival"]

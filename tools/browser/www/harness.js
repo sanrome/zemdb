@@ -16,6 +16,9 @@ const TERMINATED_KEY = 'zemdb-harness-terminated';
 // 50 s), and a margin; the runner has its own limit for the whole run.
 const STEP_TIMEOUT_MS = 75_000;
 const PEER_OPEN_TIMEOUT_MS = 10_000;
+// The longest the page waits for the server to restore the network once a run failed: a server
+// that does not answer does not keep the result of the run from the runner.
+const RESTORE_TIMEOUT_MS = 5_000;
 // This load of the page, the name of its Workers: a step tells by it in which page it runs.
 const PAGE = `first page ${crypto.randomUUID()}`;
 
@@ -288,7 +291,7 @@ async function finish(state, harnessError = null) {
   if (failed !== null) {
     // A step that failed with the network cut (its limit, or a panic) may have left it cut, for
     // the runs that come after this one against the same test server: the page restores it
-    // before it terminates the Worker.
+    // before it terminates the Worker, within `RESTORE_TIMEOUT_MS`.
     await restoreNetwork();
   }
   worker?.terminate();
@@ -314,6 +317,7 @@ async function restoreNetwork() {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ up: true }),
+      signal: AbortSignal.timeout(RESTORE_TIMEOUT_MS),
     });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);

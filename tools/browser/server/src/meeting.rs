@@ -1,8 +1,11 @@
 //! The routes of the harness for steps in several pages at once, and for what the server keeps:
-//! - `POST /harness/barrier` `{"name", "parties", "wait_ms"}`: waits until `parties` requests
-//!   with that name came, within `wait_ms` (30 s by default, at most 120 s), and answers
-//!   `{"arrival": i}`, the order in which this one came, from 0; past the wait, 408, with how many
-//!   came;
+//! - `POST /harness/barrier` `{"name", "parties", "wait_ms", "party"}`: waits until `parties`
+//!   requests with that name came, within `wait_ms` (30 s by default, at most 120 s), and answers
+//!   `{"arrival": i}`, the order in which this one came, from 0; past the wait, 504, with how many
+//!   came. Not 408: a browser sends a request again once it gets a 408 over a connection that it
+//!   used before (Chromium does), and that one would come as another party, which lets the one
+//!   alone through. A request with the `party` of one before it (an id of the caller, optional)
+//!   does not come again: it waits as that one, with its arrival;
 //! - `POST /harness/disk` `{"marks": [...]}`: reads every file of the data directory of the
 //!   server, and answers `{"files": n, "marks": {"<mark>": k}}`, in how many files each mark is.
 
@@ -20,20 +23,28 @@ use tokio::sync::watch;
 const DEFAULT_WAIT_MS: u64 = 30_000;
 const MAX_WAIT_MS: u64 = 120_000;
 
-/// The barriers, by name: how many came to each.
+/// The barriers, by name.
 #[derive(Default)]
-pub(crate) struct Barriers(Mutex<HashMap<String, watch::Sender<usize>>>);
+pub(crate) struct Barriers(Mutex<HashMap<String, Barrier>>);
+
+/// How many came to a barrier, and the arrival of each that said its `party`.
+#[derive(Default)]
+struct Barrier {
+    came: watch::Sender<usize>,
+    parties: HashMap<String, usize>,
+}
 
 impl Barriers {
     pub(crate) async fn arrive(&self, body: &[u8]) -> Response<Body> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Barrier {
+        struct Arrive {
             name: String,
             parties: usize,
             wait_ms: Option<u64>,
+            party: Option<String>,
         }
-        let barrier = match serde_json::from_slice::<Barrier>(body) {
+        let barrier = match serde_json::from_slice::<Arrive>(body) {
             Ok(barrier) => barrier,
             Err(err) => return text(StatusCode::BAD_REQUEST, err.to_string()),
         };
@@ -42,13 +53,26 @@ impl Barriers {
                 .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let sender = barriers.entry(barrier.name.clone()).or_default();
-            let mut arrival = 0;
-            sender.send_modify(|came| {
-                arrival = *came;
-                *came += 1;
-            });
-            (arrival, sender.subscribe())
+            let at = barriers.entry(barrier.name.clone()).or_default();
+            let before = barrier
+                .party
+                .as_ref()
+                .and_then(|party| at.parties.get(party));
+            let arrival = match before {
+                Some(arrival) => *arrival,
+                None => {
+                    let mut arrival = 0;
+                    at.came.send_modify(|came| {
+                        arrival = *came;
+                        *came += 1;
+                    });
+                    arrival
+                }
+            };
+            if let Some(party) = barrier.party {
+                at.parties.insert(party, arrival);
+            }
+            (arrival, at.came.subscribe())
         };
         let wait = barrier.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
         let parties = barrier.parties;
@@ -60,7 +84,7 @@ impl Barriers {
                 let came = *came.borrow();
                 let (name, parties) = (barrier.name, barrier.parties);
                 let said = format!("{came} of {parties} came to the barrier {name} in {wait} ms");
-                text(StatusCode::REQUEST_TIMEOUT, said)
+                text(StatusCode::GATEWAY_TIMEOUT, said)
             }
         }
     }
@@ -117,3 +141,7 @@ fn count(dir: &Path, marks: &[String]) -> std::io::Result<(usize, BTreeMap<Strin
     }
     Ok((files, found))
 }
+
+#[cfg(test)]
+#[path = "tests/meeting.rs"]
+mod tests;

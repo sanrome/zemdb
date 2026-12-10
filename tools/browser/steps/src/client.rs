@@ -742,10 +742,15 @@ pub(crate) fn gaps(times: &[f64]) -> Vec<f64> {
 /// `every`, whose first request may have come late with nothing before it to say so (and so the
 /// first gap alone).
 ///
-/// A request that the worker sends early by more than [`LATE_REQUEST_MS`] fails, and so does one
-/// that it sends early by less, unless right after one that it sent late by as much, or as the
-/// second request of `every`: those pass, because from the transport they are a request that came
-/// late, with the same gaps.
+/// What passes: a request that the worker sends early by [`LATE_REQUEST_MS`] at most, right after
+/// one that it sent late by as much; among the second to the fifth request of `every`, those that
+/// it sends early by [`LATE_REQUEST_MS`] at most in all; and anywhere, one that it sends early by
+/// some 7 ms, [`SKEW_MS`] and the lateness of the timers of the gaps before it, which make up for
+/// it (under a millisecond each, more with the machine loaded). From the transport, those are
+/// requests that came late, with the same gaps. What fails: a request that the worker sends early
+/// by more than [`LATE_REQUEST_MS`], and one that it sends early again and again, with nothing to
+/// make up for it (every request at 9/10 of its interval, every other one 10 ms early, or the
+/// second to the fourth 7 ms early each).
 fn early(every: &[f64], interval: f64) -> Option<f64> {
     // How much the gaps from `first` to `last` lack of as many intervals.
     let lacks = |first: usize, last: usize| {
