@@ -314,6 +314,17 @@ impl Sdk {
         counts.map_err(|err| fail(format!("{touched}: {err}")))
     }
 
+    /// Makes the Worker busy for `ms` milliseconds, as a long work of the CPU, during which it
+    /// takes no message (a command of the steps, `www/sdk-worker.js`): once it is.
+    pub(crate) async fn busy(&self, ms: u32) -> Result<(), JsError> {
+        self.inbox
+            .borrow_mut()
+            .strings
+            .retain(|string| string != "busy");
+        self.post_raw(&Array::of2(&"busy".into(), &ms.into()), &Array::new())?;
+        self.string("busy").await.map(drop)
+    }
+
     /// A new id of a command.
     fn next(&self) -> u64 {
         self.last.set(self.last.get() + 1);

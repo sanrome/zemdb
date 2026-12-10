@@ -64,6 +64,8 @@ async function main() {
     } else if (action.closePeer) {
       peer?.close();
       peer = null;
+    } else if (action.reloadPeer) {
+      await reloadPeer();
     } else {
       const step = action.run ?? action.peer;
       const label = `${name}/${step}`;
@@ -153,6 +155,19 @@ async function ensurePeer() {
   }
   await ready;
   return peer;
+}
+
+// Reloads the second page, and waits until it is ready again.
+async function reloadPeer() {
+  if (peer === null || peer.closed) {
+    throw new Error('there is no second page to reload');
+  }
+  const ready = new Promise((resolve, reject) => {
+    peerReady = resolve;
+    setTimeout(() => reject(new Error('the second page did not load again')), PEER_OPEN_TIMEOUT_MS);
+  });
+  peer.location.reload();
+  await ready;
 }
 
 function call(target, step, run) {

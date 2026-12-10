@@ -5,7 +5,8 @@
 //   { peer: 'step' }     runs a step in the Worker of a second page of the same context, which
 //                        the page opens the first time;
 //   { terminate: true }  terminates the Worker of the page (the next `run` starts another one);
-//   { closePeer: true }  closes the second page.
+//   { closePeer: true }  closes the second page;
+//   { reloadPeer: true } reloads the second page, and waits until it is ready again.
 // A suite does not reload while its second page is open: the page would lose it.
 export const suites = {
   reload: [{ run: 'reload_write' }, { reload: true }, { run: 'reload_read' }],
@@ -202,7 +203,10 @@ export const suites = {
   // retries; followers of another person, server or version of the protocol; a follower that
   // shuts down, or terminates, with a write in flight; a key behind a write that waits for a
   // leader; a key of a follower that encrypts in the leader; and a `watch` of a follower whose key
-  // the leader gives and removes.
+  // the leader gives and removes. And the handover, once the leader goes away: the next tab leads,
+  // and the others go on; a write in flight with it, and one with a busy leader; a key behind a
+  // write during a handover, and a `watch` of an encrypted row; an open of the next tab that fails;
+  // and the page of the leader, in the second page, which reloads, and then closes.
   leader: [
     { run: 'leader_follow' },
     { run: 'leader_server' },
@@ -212,14 +216,29 @@ export const suites = {
     { run: 'leader_key_behind' },
     { run: 'leader_clear' },
     { run: 'leader_watch_decryption' },
+    { run: 'leader_handover' },
+    { run: 'leader_handover_write' },
+    { run: 'leader_handover_key' },
+    { run: 'leader_open_fails' },
+    { peer: 'leader_page_lead' },
+    { run: 'leader_page_follow' },
+    { reloadPeer: true },
+    { peer: 'leader_page_reloaded' },
+    { run: 'leader_page_led' },
+    { closePeer: true },
+    { run: 'leader_page_closed' },
   ],
   // Only the runner runs these: `isolation` in another context of the browser, with the run id
   // of a run of `reload`; `rooms`, the time of opening tens of rooms, in another context too, so
   // that its steps have the time of a page of their own; `quota` in Chromium, in another context
   // whose quota it makes small (a room of the client, the quota filled, and after the reload the
-  // room that does not open and its discard, which frees room; then a write over the quota); the
-  // other three in its self-check, which checks that a step that fails, in either page, or that
-  // panics, fails the run with its name and its error.
+  // room that does not open and its discard, which frees room; then a write over the quota);
+  // `frozen` in Chromium, in another context, whose runner freezes the second page through CDP
+  // when a step asks (the leader of a directory in the second page, frozen: a write of a follower
+  // waits, and runs once the page is active again; and frozen once the page terminates its Worker
+  // on its `freeze` event: the follower takes over); the other three in its self-check, which
+  // checks that a step that fails, in either page, or that panics, fails the run with its name and
+  // its error.
   isolation: [{ run: 'reload_isolated' }],
   rooms: [{ run: 'engine_rooms_10' }, { run: 'engine_rooms_30' }, { run: 'engine_rooms_60' }],
   quota: [
@@ -227,6 +246,13 @@ export const suites = {
     { reload: true },
     { run: 'client_quota_full' },
     { run: 'handles_quota' },
+  ],
+  frozen: [
+    { peer: 'frozen_lead' },
+    { run: 'frozen_waits' },
+    { peer: 'frozen_terminates' },
+    { run: 'frozen_handover' },
+    { closePeer: true },
   ],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],

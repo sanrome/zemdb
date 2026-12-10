@@ -39,9 +39,14 @@ impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 /// is not in the registry), unless a `room`, a `close` or a `discard` of its room waits, which it
 /// goes after; and a key, unless commands of its room wait, which it goes after: once they went,
 /// or ended without going. Its subscriptions live on: once the tab waited 10 s for a leader, or
-/// found one that does not serve it, each gets `InUse` as its value (`Front::tell`); once a
-/// leader serves the tab, or it leads, they end, and the rooms leave the registry, which is not
-/// restored but for its keys, the removals of keys that it gave, and its modes (`Front::found`).
+/// found one that does not serve it, each gets `InUse` as its value (`Front::tell`). Once a
+/// leader serves the tab, or it leads, the registry is restored there (`Front::found`): its keys
+/// and the removals of keys that it gave first; then, per room, its mode and its `room`, and once
+/// that answers, its subscriptions, each with its id, once the page confirmed the value it has;
+/// and the modes of the rooms that are closed. The commands of a room that is restored wait for
+/// its `room` to answer (`Front::waits`). A room that does not open again leaves the registry, and
+/// its subscriptions get the error as their value, and end; so does a subscription that does not
+/// subscribe again.
 ///
 /// It keeps the registry of the tab, what the leader confirmed to it: the rooms it opened (with a
 /// `room` that answered well), each once, until their `close`, their `discard` (whatever they
@@ -54,7 +59,8 @@ impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 /// `InUse` once without a leader, and an error once while it does not change.
 ///
 /// It knows what it sent on to the leader and got no reply: once the leader went away, or once the
-/// tab shut down, it ends it (`Front::end`).
+/// tab shut down, it ends it (`Front::end`), but for what goes again to the next leader once the
+/// leader went away.
 ///
 /// It holds no lock while it publishes or sends a command on: either may call it back. In the
 /// leader, the dispatcher publishes what is for the tab of its page with [`Front::publish`].
@@ -101,6 +107,15 @@ enum Sent<B> {
     Key(u64, u64, RoomId, Option<B>),
     /// A confirmation, or the answer to a request of a token, whose reply goes nowhere.
     Quiet,
+    /// A command of the restoration of the registry in a leader that serves the tab.
+    Restore(Restore),
+}
+
+/// A command of the restoration of the registry: the `room` of a room, or the `Watch` of a
+/// subscription.
+enum Restore {
+    Room(RoomId),
+    Watch(u64),
 }
 
 /// What the reply of a command of the page changes in the registry.
@@ -121,15 +136,21 @@ enum Unanswered {
     Unknown,
     /// An `Unwatch`: `Done`, as its subscription has no leader afterwards.
     Done,
-    /// Another command: `RoomClosed` of its room, if any, once the tab shut down, as after a
-    /// shutdown, and `InUse` once the leader went away.
-    Of,
+    /// A `close`: `Done` once the leader went away, as the room is not restored, and `RoomClosed`
+    /// of its room once the tab shut down.
+    Close,
+    /// Another command, which goes again to the next leader once the leader went away (and
+    /// whether it went to the tab for that, so that the tab drops the command of the page that it
+    /// did not take yet); once the tab shut down, `RoomClosed` of its room, if any, as after a
+    /// shutdown, and else `InUse`.
+    Again(Box<Request>, bool),
 }
 
 /// A subscription of the page: its id in the leader that serves it, if one does, what it reads,
 /// whether the page has a value of it to confirm, and the hash of the last value that the page
 /// got of it; the error that the front gives it next, as its value, once the page confirmed the
-/// one it has, and whether it ends then.
+/// one it has, and whether it ends then; and whether it subscribes again once the page confirms
+/// its value, as its room was restored.
 struct Subscription {
     leader: Option<u64>,
     watch: (Table, Watch),
@@ -137,6 +158,7 @@ struct Subscription {
     last: Option<[u8; 16]>,
     next: Option<ClientError>,
     ending: bool,
+    waits: bool,
 }
 
 impl<B: Clone + Default> Front<B> {
@@ -193,16 +215,22 @@ impl<B: Clone + Default> Front<B> {
                     return self.at_once(state, at, Ok(Answer::Done), None, beside);
                 };
                 of.pending = false;
-                let confirm = of.leader.map(Request::Confirm);
-                // What the front gives it next, if anything.
-                let next = state.step(subscription);
-                self.at_once(state, at, Ok(Answer::Done), confirm, beside);
-                return self.notify(next);
+                let (confirm, again) = (of.leader.map(Request::Confirm), of.waits && !of.ending);
+                of.waits = false;
+                // A subscription whose room was restored subscribes again; what the front gives
+                // it next, if anything.
+                let next = match again {
+                    true => Some(state.again(subscription)),
+                    false => confirm.map(|confirm| state.quiet(confirm)),
+                };
+                let notice = state.step(subscription);
+                self.at_once(state, at, Ok(Answer::Done), next, beside);
+                return self.notify(notice);
             }
             Request::Token(request, token) => {
                 let (leader, now) = (state.tokens.remove(&request), rt::now());
                 let leader = leader.filter(|(_, since)| waits(*since, now));
-                let answer = leader.map(|(leader, _)| Request::Token(leader, token));
+                let answer = leader.map(|(leader, _)| state.quiet(Request::Token(leader, token)));
                 return self.at_once(state, at, Ok(Answer::Done), answer, beside);
             }
             Request::Unwatch(subscription) => {
@@ -246,14 +274,20 @@ impl<B: Clone + Default> Front<B> {
         let message = match message {
             Message::Reply(Reply { id, result, .. }) => match state.sent.remove(&id) {
                 Some(Sent::Page(tab, id, _, change, _)) => {
+                    let left = match &change {
+                        Change::Leave(room_id) => state.orphans(&room_id.clone()),
+                        _ => Vec::new(),
+                    };
                     let result = state.change(change, result);
                     drop(state);
                     self.reply(tab, id, result);
+                    self.notify(left);
                     // Without a leader, a key may wait for it no more.
                     return self.settle();
                 }
                 // A key that does not go: past the most commands that wait.
                 Some(Sent::Key(tab, id, ..)) => Message::Reply(Reply { tab, id, result }),
+                Some(Sent::Restore(restore)) => return self.restored(state, restore, result),
                 _ => return,
             },
             Message::Notice(Notice::Value {
@@ -268,10 +302,8 @@ impl<B: Clone + Default> Front<B> {
                     Some(true) => {}
                     // The page has it: the leader gets its confirmation at once.
                     Some(false) => {
-                        let confirm = state.next_id();
-                        state.sent.insert(confirm, Sent::Quiet);
+                        let (confirm, request) = state.quiet(Request::Confirm(subscription));
                         drop(state);
-                        let request = Request::Confirm(subscription);
                         return (self.upstream)(confirm, request, B::default());
                     }
                     None => return,
@@ -310,7 +342,9 @@ impl<B: Clone + Default> Front<B> {
             }
             Message::Notice(Notice::Released { room_id, .. }) => {
                 state.rooms.remove(&room_id);
-                return;
+                let ended = state.orphans(&room_id);
+                drop(state);
+                return self.notify(ended);
             }
         };
         drop(state);
@@ -333,29 +367,79 @@ impl<B: Clone + Default> Front<B> {
         }
     }
 
-    /// Once a leader serves the tab, or it leads: the front answers nothing more itself, the
-    /// rooms leave the registry, and each subscription ends, with `InUse` as its last value, once
-    /// the page confirmed the one it has. Gives the keys of the registry, each with its key, the
-    /// removals that it gave without a leader, which leave it, and its modes, which go before the
-    /// commands that waited.
-    pub(super) fn found(&self) -> Vec<(Request, B)> {
+    /// Once a leader serves the tab, or it leads: the front answers nothing more itself, and gives
+    /// the restoration of its registry, in its order: its keys, each with its key, and the
+    /// removals that it gave without a leader, which leave it, with no id of a command; then, per
+    /// room, its mode, with no id, and its `room`, with an id whose reply restores the
+    /// subscriptions of the room (the commands of the room wait for it meanwhile); and the modes of
+    /// the rooms that are closed. A subscription gets no `InUse` without a leader any more.
+    pub(super) fn found(&self) -> Vec<(u64, Request, B)> {
         let mut state = self.state();
         state.alone = false;
-        state.rooms.clear();
-        let ended = state.set_next(|of| of.leader.is_none().then(|| (Some(gone()), true)));
+        let quiet = |request| (0, request, B::default());
         let keys = state.keys.iter().map(|(room_id, key)| match key {
-            Some(key) => (Request::Key(room_id.clone()), key.clone()),
-            None => (Request::RemoveKey(room_id.clone()), B::default()),
+            Some(key) => (0, Request::Key(room_id.clone()), key.clone()),
+            None => quiet(Request::RemoveKey(room_id.clone())),
         });
-        let modes = state.modes.iter().map(|(room_id, mode)| {
-            let mode = RoomCall::SetFreshness(*mode);
-            (Request::Room(room_id.clone(), mode), B::default())
-        });
-        let restored = keys.chain(modes).collect();
+        let mut restored = Vec::from_iter(keys);
         state.keys.retain(|_, key| key.is_some());
+        let mode = |room_id: &RoomId, mode: &Freshness| {
+            quiet(Request::Room(
+                room_id.clone(),
+                RoomCall::SetFreshness(*mode),
+            ))
+        };
+        for room_id in Vec::from_iter(state.rooms.iter().cloned()) {
+            restored.extend(state.modes.get(&room_id).map(|of| mode(&room_id, of)));
+            let own = state.next_id();
+            let room = Restore::Room(room_id.clone());
+            state.sent.insert(own, Sent::Restore(room));
+            restored.push((own, Request::Room(room_id, RoomCall::Open), B::default()));
+        }
+        let closed = state
+            .modes
+            .iter()
+            .filter(|(of, _)| !state.rooms.contains(*of));
+        restored.extend(Vec::from_iter(
+            closed.map(|(room_id, of)| mode(room_id, of)),
+        ));
+        // One that ends keeps its last value, its error, for once the page confirms.
+        for of in state.subscriptions.values_mut().filter(|of| !of.ending) {
+            of.next = None;
+        }
+        restored
+    }
+
+    /// Whether the command `own` of the page waits for the `room` that restores its room.
+    pub(super) fn waits(&self, own: u64) -> bool {
+        let state = self.state();
+        match state.sent.get(&own) {
+            Some(Sent::Page(_, _, Some(room_id), ..) | Sent::Key(_, _, room_id, _)) => {
+                state.restoring(room_id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the tab drops the command `own` of the page that it takes: the front ended it, or
+    /// gave it to the tab again to go to the next leader, before the tab took it.
+    pub(super) fn stale(&self, own: u64) -> bool {
+        let state = self.state();
+        match state.sent.get(&own) {
+            Some(Sent::Page(.., Unanswered::Again(_, requeued))) => *requeued,
+            sent => sent.is_none(),
+        }
+    }
+
+    /// Once the open of the tab failed after the directory came: the rooms leave the registry, and
+    /// each subscription ends, with `err` as its last value, once the page confirmed the one it
+    /// has.
+    pub(super) fn fail(&self, err: &ClientError) {
+        let mut state = self.state();
+        state.rooms.clear();
+        let ended = state.set_next(|_| Some((Some(err.clone()), true)));
         drop(state);
         self.notify(ended);
-        restored
     }
 
     /// Once the tab waited 10 s for a leader, or found one that does not serve it: each
@@ -371,12 +455,15 @@ impl<B: Clone + Default> Front<B> {
     /// Ends what it sent on and got no reply, but the commands that `kept` keeps, a `Shutdown`,
     /// which the dispatcher of the tab answers, and the keys of the page, which the tab gives back,
     /// once the leader went away or, with `shutdown`, once the tab shut down: each command as
-    /// [`Unanswered`] says, with what it changes in the registry. Its subscriptions have no leader
-    /// from then on, and those of a room that is not in the registry end, once the page confirmed
-    /// the value it has; once the tab shut down, the rooms leave the registry, and every
-    /// subscription ends. Once the leader went away, the front answers some commands itself. The
-    /// requests of a token leave the registry, and what the leader sends afterwards goes nowhere.
-    pub(super) fn end(&self, shutdown: bool, kept: impl Fn(u64) -> bool) {
+    /// [`Unanswered`] says, with what it changes in the registry, but those that go again to the
+    /// next leader once the leader went away, which it gives, in their order, and keeps until
+    /// their replies; and the restoration in flight, which starts over with the next leader. Its
+    /// subscriptions have no leader from then on, and those of a room that is not in the registry
+    /// end, once the page confirmed the value it has; once the tab shut down, the rooms leave the
+    /// registry, and every subscription ends. Once the leader went away, the front answers some
+    /// commands itself. The requests of a token leave the registry, and what the leader sends
+    /// afterwards goes nowhere.
+    pub(super) fn end(&self, shutdown: bool, kept: impl Fn(u64) -> bool) -> Vec<(u64, Request)> {
         let mut state = self.state();
         let ends =
             |sent: &Sent<B>| !matches!(sent, Sent::Page(.., Change::Shutdown, _) | Sent::Key(..));
@@ -387,8 +474,15 @@ impl<B: Clone + Default> Front<B> {
             .map(|(own, _)| *own)
             .collect::<Vec<_>>();
         ended.sort_unstable();
-        let mut messages = Vec::new();
+        let (mut messages, mut again) = (Vec::new(), Vec::new());
         for own in ended {
+            if let Some(Sent::Page(.., Unanswered::Again(request, requeued))) =
+                state.sent.get_mut(&own).filter(|_| !shutdown)
+            {
+                *requeued = true;
+                again.push((own, Request::clone(request)));
+                continue;
+            }
             let Some(Sent::Page(tab, id, room, change, unanswered)) = state.sent.remove(&own)
             else {
                 continue;
@@ -396,10 +490,9 @@ impl<B: Clone + Default> Front<B> {
             let result = match (unanswered, room) {
                 (Unanswered::Unknown, _) => Err(ClientError::OutcomeUnknown),
                 (Unanswered::Done, _) => Ok(Answer::Done),
-                (Unanswered::Of, Some(room_id)) if shutdown => {
-                    Err(ClientError::RoomClosed(room_id))
-                }
-                (Unanswered::Of, _) => Err(gone()),
+                (Unanswered::Close, _) if !shutdown => Ok(Answer::Done),
+                (_, Some(room_id)) => Err(ClientError::RoomClosed(room_id)),
+                (_, None) => Err(gone()),
             };
             let result = state.change(change, result);
             messages.push(Message::Reply(Reply { tab, id, result }));
@@ -412,13 +505,14 @@ impl<B: Clone + Default> Front<B> {
         }
         let rooms = state.rooms.clone();
         for of in state.subscriptions.values_mut() {
-            of.leader = None;
+            (of.leader, of.waits) = (None, false);
         }
         let left = |of: &Subscription| !rooms.contains(&of.watch.0.room_id);
         messages.extend(state.set_next(|of| left(of).then_some((None, true))));
         drop(state);
         self.notify(messages);
         self.settle();
+        again
     }
 
     /// Whether it still has the command `own` that it sent on: once it ended it, or gave a key,
@@ -442,22 +536,18 @@ impl<B: Clone + Default> Front<B> {
     }
 
     /// Answers the command `id` of `tab` with `result`, and then sends `request` on, if any, with
-    /// `beside` next to it, and an id whose reply goes nowhere.
+    /// its id and `beside` next to it.
     fn at_once(
         &self,
-        mut state: MutexGuard<State<B>>,
+        state: MutexGuard<State<B>>,
         (tab, id): (u64, u64),
         result: Outcome,
-        request: Option<Request>,
+        request: Option<(u64, Request)>,
         beside: B,
     ) {
-        let own = request.is_some().then(|| state.next_id());
-        if let Some(own) = own {
-            state.sent.insert(own, Sent::Quiet);
-        }
         drop(state);
         self.reply(tab, id, result);
-        if let Some((own, request)) = own.zip(request) {
+        if let Some((own, request)) = request {
             (self.upstream)(own, request, beside);
         }
     }
@@ -494,6 +584,60 @@ impl<B: Clone + Default> Front<B> {
         drop(state);
         self.reply(tab, id, result);
         changed.then_some(room_id)
+    }
+
+    /// Takes the reply `result` of `restore`, a command of the restoration: once the `room` of a
+    /// room answers well, its subscriptions subscribe again, each once the page confirmed the value
+    /// it has, and else the room leaves the registry, and its subscriptions get the error as their
+    /// value, and end; a subscription that subscribed again has its id in the leader, and one that
+    /// does not, gets the error as its value, and ends. One that subscribed again, which the page
+    /// no longer has, the leader lets go.
+    fn restored(&self, mut state: MutexGuard<State<B>>, restore: Restore, result: Outcome) {
+        let (mut again, mut notices) = (Vec::new(), Vec::new());
+        match (restore, result) {
+            (Restore::Room(room_id), Ok(_)) => {
+                state.rooms.insert(room_id.clone());
+                let of_room = state.subscriptions.iter_mut().filter(|(_, of)| {
+                    of.watch.0.room_id == room_id && of.leader.is_none() && !of.ending
+                });
+                let mut ready = Vec::new();
+                for (own, of) in of_room {
+                    of.waits = of.pending;
+                    if !of.pending {
+                        ready.push(*own);
+                    }
+                }
+                ready.sort_unstable();
+                again.extend(ready.into_iter().map(|own| state.again(own)));
+            }
+            (Restore::Room(room_id), Err(err)) => {
+                state.rooms.remove(&room_id);
+                let of_room = |of: &Subscription| of.watch.0.room_id == room_id;
+                let ended = state.set_next(|of| of_room(of).then(|| (Some(err.clone()), true)));
+                notices.extend(ended);
+            }
+            (Restore::Watch(own), Ok(Answer::Subscription(leader))) => {
+                match state.subscriptions.get_mut(&own).filter(|of| !of.ending) {
+                    Some(of) => {
+                        of.leader = Some(leader);
+                        state.of_leader.insert(leader, own);
+                    }
+                    None => again.push(state.quiet(Request::Unwatch(leader))),
+                }
+            }
+            (Restore::Watch(own), result) => {
+                if let Some(of) = state.subscriptions.get_mut(&own).filter(|of| !of.ending) {
+                    let err = result.err().unwrap_or_else(gone);
+                    (of.next, of.ending) = (Some(err), true);
+                    notices.extend(state.step(own));
+                }
+            }
+        }
+        drop(state);
+        self.notify(notices);
+        for (own, request) in again {
+            (self.upstream)(own, request, B::default());
+        }
     }
 
     /// Without a leader, gives the keys of the page that wait for nothing more: the commands of
@@ -536,7 +680,8 @@ fn unanswered(request: &Request) -> Unanswered {
         Request::Table(_, TableCall::Insert(_) | TableCall::Update(..)) => Unanswered::Unknown,
         Request::Table(_, TableCall::Delete(_)) => Unanswered::Unknown,
         Request::Unwatch(_) => Unanswered::Done,
-        _ => Unanswered::Of,
+        Request::Room(_, RoomCall::Close) => Unanswered::Close,
+        request => Unanswered::Again(Box::new(request.clone()), false),
     }
 }
 
@@ -567,6 +712,34 @@ impl<B> State<B> {
     fn next_id(&mut self) -> u64 {
         self.last += 1;
         self.last
+    }
+
+    /// `request`, with an id of its own whose reply goes nowhere.
+    fn quiet(&mut self, request: Request) -> (u64, Request) {
+        let own = self.next_id();
+        self.sent.insert(own, Sent::Quiet);
+        (own, request)
+    }
+
+    /// The `Watch` that subscribes the subscription `own` again, with its id.
+    fn again(&mut self, own: u64) -> (u64, Request) {
+        let (table, watch) = self.subscriptions[&own].watch.clone();
+        let id = self.next_id();
+        self.sent.insert(id, Sent::Restore(Restore::Watch(own)));
+        (id, Request::Watch(table, watch))
+    }
+
+    /// Whether the `room` that restores `room_id` is in flight.
+    fn restoring(&self, room_id: &RoomId) -> bool {
+        let of = |sent: &Sent<B>| matches!(sent, Sent::Restore(Restore::Room(of)) if of == room_id);
+        self.sent.values().any(of)
+    }
+
+    /// Ends the subscriptions of `room_id`, which left the registry, that no leader serves: those
+    /// that wait for their restoration. Gives the notices that they give now.
+    fn orphans(&mut self, room_id: &RoomId) -> Vec<Message> {
+        let of_room = |of: &Subscription| of.watch.0.room_id == *room_id && of.leader.is_none();
+        self.set_next(|of| of_room(of).then_some((None, true)))
     }
 
     /// Whether the front answers some commands itself: without a leader, and not after the
@@ -613,7 +786,7 @@ impl<B> State<B> {
         let of_room = |sent: &Sent<B>| match sent {
             Sent::Page(_, _, room, ..) => room.as_ref() == Some(room_id),
             Sent::Key(_, _, room, _) => room == room_id,
-            Sent::Quiet => false,
+            Sent::Quiet | Sent::Restore(_) => false,
         };
         self.sent
             .iter()
@@ -637,6 +810,7 @@ impl<B> State<B> {
                     last: None,
                     next: None,
                     ending: false,
+                    waits: false,
                 };
                 self.subscriptions.insert(own, subscription);
                 return Ok(Answer::Subscription(own));

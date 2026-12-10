@@ -527,8 +527,10 @@ impl Drop for HeldLock {
     }
 }
 
-/// The Web Lock `name`, if no one holds it (`ifAvailable`).
-pub(crate) async fn take_lock(name: &str) -> Result<Option<HeldLock>, JsError> {
+/// A request of the Web Lock `name`, which waits in its queue, or, if `if_available`, gets it only
+/// if no one holds it: the promise of what the browser grants (null for a lock that was not
+/// available), and the lock.
+fn request_lock(name: &str, if_available: bool) -> Result<(JsFuture, HeldLock), JsError> {
     let mut resolvers = None;
     let held = Promise::new(&mut |resolve, _| resolvers = Some(resolve));
     let mut answers = None;
@@ -542,20 +544,49 @@ pub(crate) async fn take_lock(name: &str) -> Result<Option<HeldLock>, JsError> {
         held
     });
     let options = Object::new();
-    Reflect::set(&options, &"ifAvailable".into(), &JsValue::TRUE).map_err(failed("ifAvailable"))?;
+    if if_available {
+        let set = Reflect::set(&options, &"ifAvailable".into(), &JsValue::TRUE);
+        set.map_err(failed("ifAvailable"))?;
+    }
     let navigator = Reflect::get(&js_sys::global(), &"navigator".into());
     let locks = navigator.and_then(|navigator| Reflect::get(&navigator, &"locks".into()));
     let locks: LockManager = locks.map_err(failed("navigator.locks"))?.unchecked_into();
     let request = locks
         .request(name, &options, callback.unchecked_ref())
         .map_err(failed("navigator.locks.request"))?;
-    let got = JsFuture::from(granted).await.map_err(failed("granted"))?;
-    let held = HeldLock { release, request };
+    Ok((JsFuture::from(granted), HeldLock { release, request }))
+}
+
+/// The Web Lock `name`, if no one holds it (`ifAvailable`).
+pub(crate) async fn take_lock(name: &str) -> Result<Option<HeldLock>, JsError> {
+    let (granted, held) = request_lock(name, true)?;
+    let got = granted.await.map_err(failed("granted"))?;
     if got.is_null() {
         held.release().await?;
         return Ok(None);
     }
     Ok(Some(held))
+}
+
+/// A request of a Web Lock that waits in its queue. Dropping it leaves the queue, or releases
+/// the lock once it comes.
+pub(crate) struct QueuedLock {
+    granted: JsFuture,
+    held: HeldLock,
+}
+
+impl QueuedLock {
+    /// The lock, once the browser grants it.
+    pub(crate) async fn held(self) -> Result<HeldLock, JsError> {
+        self.granted.await.map_err(failed("granted"))?;
+        Ok(self.held)
+    }
+}
+
+/// A request of the Web Lock `name`, in its queue from now on.
+pub(crate) fn queue_lock(name: &str) -> Result<QueuedLock, JsError> {
+    let (granted, held) = request_lock(name, false)?;
+    Ok(QueuedLock { granted, held })
 }
 
 /// Whether the Web Lock `name` is free: a request that does not wait gets it, and releases it.
@@ -590,7 +621,7 @@ async fn browser_dir(dir: &Path) -> Result<FileSystemDirectoryHandle, JsError> {
 
 /// Holds the entry `entry` of `dir` with a handle of the browser, without the lock of the
 /// directory, until [`let_go`].
-async fn hold(dir: &Path, entry: &str) -> Result<(), JsError> {
+pub(crate) async fn hold(dir: &Path, entry: &str) -> Result<(), JsError> {
     let file = file_handle(&browser_dir(dir).await?, entry, true)
         .await
         .map_err(failed(&format!("getFileHandle({entry})")))?;
@@ -602,7 +633,7 @@ async fn hold(dir: &Path, entry: &str) -> Result<(), JsError> {
 }
 
 /// Closes the handle of the browser on `entry`, and gives when, on the clock of the pages.
-fn let_go(entry: &str) -> Result<f64, JsError> {
+pub(crate) fn let_go(entry: &str) -> Result<f64, JsError> {
     let handle = RAW.with(|raw| {
         let mut raw = raw.borrow_mut();
         let found = raw.iter().position(|(name, _)| name == entry);

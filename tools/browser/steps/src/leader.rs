@@ -47,11 +47,11 @@ use zemdb_client::{ClientError, RoomStatus, Scan};
 use zemdb_core::{ClientId, RoomId, Value};
 
 /// The longest a step of the suite may take.
-const LIMIT_MS: i32 = 20_000;
+pub(crate) const LIMIT_MS: i32 = 20_000;
 
 /// The first ids of the commands of the second page and of the third: the first starts at 1.
-const SECOND: u64 = 1_000;
-const THIRD: u64 = 2_000;
+pub(crate) const SECOND: u64 = 1_000;
+pub(crate) const THIRD: u64 = 2_000;
 
 /// A version of the protocol between the tabs that the client does not speak, which a leader of
 /// the harness says.
@@ -59,7 +59,7 @@ const OTHER_VERSION: u32 = TABS_PROTOCOL_VERSION + 1;
 
 /// The idle timeout of the transport of a leader whose write the via holds, in milliseconds:
 /// past it, the client cuts the attempt, and retries the write.
-const IDLE_MS: i32 = 1500;
+pub(crate) const IDLE_MS: i32 = 1500;
 
 /// A `BroadcastChannel` of the Worker of the harness, of a name of the tabs, which keeps the bytes
 /// of each message that comes to it, with when it came. Dropping it closes it.
@@ -149,7 +149,7 @@ impl Listener {
 
     /// The first question that came of a tab that is not one of `known`: its tab, and what it
     /// asks.
-    async fn asked(&self, known: &[[u8; 16]]) -> Result<([u8; 16], Discovery), JsError> {
+    pub(crate) async fn asked(&self, known: &[[u8; 16]]) -> Result<([u8; 16], Discovery), JsError> {
         let found = self.first("question", |message| match &message.body {
             Body::Question(asked) if !known.contains(&message.from) => {
                 Some((message.from, asked.clone()))
@@ -157,6 +157,26 @@ impl Listener {
             _ => None,
         });
         Ok(found.await?.1)
+    }
+
+    /// The tab of the first announcement that came of a tab that is not one of `known`: the tab
+    /// that leads once they went away.
+    pub(crate) async fn led(&self, known: &[[u8; 16]]) -> Result<[u8; 16], JsError> {
+        let found = self.first("announcement of another leader", |message| {
+            match &message.body {
+                Body::Announce(_) if !known.contains(&message.from) => Some(message.from),
+                _ => None,
+            }
+        });
+        Ok(found.await?.1)
+    }
+
+    /// How many questions of the tab `tab` came.
+    pub(crate) fn questions_of(&self, tab: &[u8; 16]) -> usize {
+        let read = self.read().into_iter();
+        let of = read.filter(|(_, message)| message.from == *tab);
+        of.filter(|(_, message)| matches!(message.body, Body::Question(_)))
+            .count()
     }
 
     /// What the questions that came ask.
@@ -207,7 +227,7 @@ fn origin() -> Result<String, JsError> {
 }
 
 /// The client id that the `Open` of `config` gives in `sdk`.
-async fn opened(sdk: &Sdk, config: DispatchConfig) -> Result<ClientId, JsError> {
+pub(crate) async fn opened(sdk: &Sdk, config: DispatchConfig) -> Result<ClientId, JsError> {
     match sdk.ok(open(config)).await? {
         Answer::ClientId(client_id) => Ok(client_id),
         other => Err(fail(format!("the open gave {other:?}"))),
@@ -215,7 +235,7 @@ async fn opened(sdk: &Sdk, config: DispatchConfig) -> Result<ClientId, JsError> 
 }
 
 /// The subscription that `Watch` of `watch` of `table` gives in `sdk`.
-async fn watched(sdk: &Sdk, table: Table, watch: Watch) -> Result<u64, JsError> {
+pub(crate) async fn watched(sdk: &Sdk, table: Table, watch: Watch) -> Result<u64, JsError> {
     match sdk.ok(Request::Watch(table, watch)).await? {
         Answer::Subscription(subscription) => Ok(subscription),
         other => Err(fail(format!("the watch gave {other:?}"))),
@@ -223,7 +243,10 @@ async fn watched(sdk: &Sdk, table: Table, watch: Watch) -> Result<u64, JsError> 
 }
 
 /// The next notice of `sdk`, which has to be a value of `subscription`.
-async fn next_value(sdk: &Sdk, subscription: u64) -> Result<Result<Answer, ClientError>, JsError> {
+pub(crate) async fn next_value(
+    sdk: &Sdk,
+    subscription: u64,
+) -> Result<Result<Answer, ClientError>, JsError> {
     match sdk.notice().await?.2 {
         Notice::Value {
             tab: TAB,
@@ -246,7 +269,12 @@ async fn status(sdk: &Sdk, room_id: &RoomId) -> Result<RoomStatus, JsError> {
 
 /// Waits until `room_id` has `watches` subscriptions and `writes` writes in flight in the client
 /// of `sdk`, within [`WAIT_MS`].
-async fn holds(sdk: &Sdk, room_id: &RoomId, watches: usize, writes: usize) -> Result<(), JsError> {
+pub(crate) async fn holds(
+    sdk: &Sdk,
+    room_id: &RoomId,
+    watches: usize,
+    writes: usize,
+) -> Result<(), JsError> {
     let deadline = now()? + WAIT_MS;
     loop {
         let status = status(sdk, room_id).await?;
@@ -270,7 +298,7 @@ async fn tab_locks(why: &str, want: (usize, usize)) -> Result<(), JsError> {
 }
 
 /// The mutation ids of the commits that the via `id` saw, in the order they came.
-async fn mutations(id: &str) -> Result<Vec<String>, JsError> {
+pub(crate) async fn mutations(id: &str) -> Result<Vec<String>, JsError> {
     let saw = seen(id).await?;
     let commits = of(&saw, "commit").into_iter();
     let mutation =
