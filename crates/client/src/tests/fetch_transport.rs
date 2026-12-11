@@ -137,11 +137,7 @@ fn open(transport: &FetchTransport, body: &Response) -> (EventBlocks, web_sys::A
         reader: reader(&body.body().unwrap()),
         rest: None,
         url: "the stream of the test".to_string(),
-        _aborting: Aborting {
-            controller,
-            request: None,
-            response: None,
-        },
+        _aborting: Aborting(controller),
         _slot: Slot::take(&transport.streams),
     };
     (blocks(stream), signal)
