@@ -284,26 +284,6 @@ export const suites = {
     { run: 'frozen_handover' },
     { closePeer: true },
   ],
-  // De la revisión de cierre de 4.5 (revisor `b`): S2, punto 3, fuera de las de fábrica.
-  review_b: [{ run: 'review_b_abort_probe' }, { run: 'review_b_zombies' }],
-  // Segunda ronda: por qué fallan `fetch_streams` y `fetch_limits` en Safari si `review_b` pasa;
-  // cada paso en su suite, para que uno que falla no deje sin correr a los otros.
-  b2_streams: [{ run: 'review_b2_streams' }],
-  b2_seven: [{ run: 'review_b2_seven' }],
-  b2_limits: [{ run: 'review_b2_limits' }],
-  // Tercera ronda: si WebKit deja de oír el aborto de un `fetch` cuyo `Request` o `Response` se recolectó.
-  b3_request: [{ run: 'review_b3_request' }],
-  b3_starve: [{ run: 'review_b3_starve' }],
-  // Un paso de `fetch` solo, y los que siguen a `fetch_limits`, para comparar WebKit con y sin el cambio.
-  dropped_only: [{ run: 'fetch_dropped' }],
-  fetch_rest: [
-    { run: 'fetch_timeouts' },
-    { run: 'fetch_dropped' },
-    { run: 'fetch_stream' },
-    { run: 'fetch_refusals' },
-    { run: 'fetch_permits_syncs' },
-    { run: 'fetch_permits_uploads' },
-  ],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],
   panics: [{ run: 'panics_on_purpose' }],

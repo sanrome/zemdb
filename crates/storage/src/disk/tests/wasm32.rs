@@ -2,7 +2,8 @@
 //! System, in a dedicated Worker of a browser with `wasm-bindgen-test` (the native ones do not
 //! build there). They reach what a step of the browser harness does not: the levels of
 //! `zstd_level` there, the `.snap` that `ruzstd` compresses, the automatic compaction in a task
-//! that nobody awaits, and the names of the staged snapshots, which the recovery removes.
+//! that nobody awaits, the names of the staged snapshots, which the recovery removes, and a file
+//! of a room that another handle has open, which fails its opening with nothing changed.
 
 use super::*;
 use crate::disk::compactor::staged_snapshot_path;
@@ -179,4 +180,69 @@ async fn the_recovery_removes_a_staged_snapshot_left_behind() {
     engine.open_room(&room, schema()).await.unwrap();
     assert!(!OpfsFiles.exists(&staged).await.unwrap());
     assert!(OpfsFiles.exists(&snap).await.unwrap());
+}
+
+/// What the files of `room` that hold its data (`.snap`, `.wal` and `.wal.compacting`) hold, read
+/// through the layer.
+async fn data_of(engine: &DiskStorageEngine, room: &RoomId) -> Vec<Vec<u8>> {
+    let wal = engine.wal_file_path(room);
+    let compacting = crate::disk::compactor::compacting_wal_path(&wal);
+    let mut held = Vec::new();
+    for path in [engine.snap_file_path(room), wal, compacting] {
+        let file = OpfsFiles.open_read(&path).await.unwrap();
+        let len = file.size().await.unwrap() as usize;
+        held.push(file.read_at(0, len).await.unwrap());
+    }
+    held
+}
+
+/// On the real layer: with another handle (as one of a terminated Worker that the browser has not
+/// released yet) on each file of the room that an opening reads or removes (`.snap`,
+/// `.wal.compacting`, `.wal.compacting.tmp` and a staged snapshot), the opening fails with the
+/// error of a taken file (`createSyncAccessHandle` or `removeEntry` refused), which the client
+/// retries while it waits for the handles of the Worker that ended, with no file that holds data
+/// moved or changed; and once it is released, it opens with every row. No step asks for a
+/// `move()`, so a browser that moves a file another handle has open, as Safari does, gives the
+/// same.
+#[wasm_bindgen_test]
+async fn a_file_of_the_room_that_another_handle_has_open_fails_its_opening_and_changes_nothing() {
+    use crate::disk::compactor::{absorbing_wal_path, compacting_wal_path};
+    use crate::files::FileTaken;
+    let dir = fresh("held");
+    let options = DiskStorageOptions::new(&dir).auto_compact(false);
+    let room = RoomId::new("held").unwrap();
+    let engine = DiskStorageEngine::new(options.clone()).unwrap();
+    let (snap, wal) = (engine.snap_file_path(&room), engine.wal_file_path(&room));
+    let (compacting, absorbing) = (compacting_wal_path(&wal), absorbing_wal_path(&wal));
+    let staged = snap.with_extension("snap.tmp.0123456789abcdef0123456789abcdef");
+    let mut last = 0;
+    for held in [&snap, &compacting, &absorbing, &staged] {
+        engine.open_room(&room, schema()).await.unwrap();
+        apply_range(&engine, &room, last + 1..=last + 2).await;
+        fail_point::arm("compaction.phase2", &snap);
+        assert!(engine.compact_room(&room).await.is_err());
+        apply_range(&engine, &room, last + 3..=last + 3).await;
+        last += 3;
+        engine.close_room(&room).await.unwrap();
+        for temporary in [&absorbing, &staged] {
+            let file = OpfsFiles.create(temporary).await.unwrap();
+            file.write_at(0, b"partial".to_vec()).await.unwrap();
+        }
+        let before = data_of(&engine, &room).await;
+
+        let lingering = OpfsFiles.open_read(held).await.unwrap();
+        let other = DiskStorageEngine::new(options.clone()).unwrap();
+        let opened = other.open_room(&room, schema()).await;
+        assert!(
+            matches!(&opened, Err(StorageError::Io(err)) if FileTaken::is(err)),
+            "{held:?}: {opened:?}"
+        );
+        drop(lingering);
+        // The temporary files may have been removed before the one taken, which the opening of
+        // a room may do; the files that hold data may not have changed.
+        assert_eq!(data_of(&engine, &room).await, before, "{held:?}");
+        other.open_room(&room, schema()).await.unwrap();
+        assert_rows(&other, &room, last).await;
+        other.close_room(&room).await.unwrap();
+    }
 }

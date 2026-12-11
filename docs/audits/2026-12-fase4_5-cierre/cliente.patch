@@ -1,0 +1,1350 @@
+diff --git a/crates/client/src/fetch_transport.rs b/crates/client/src/fetch_transport.rs
+index e416187..dc8b5cd 100644
+--- a/crates/client/src/fetch_transport.rs
++++ b/crates/client/src/fetch_transport.rs
+@@ -154,7 +154,7 @@ impl FetchTransport {
+     ) -> Result<(Response, Aborting), TransportError> {
+         let failed =
+             |err| TransportError(format!("The request to {url} failed: {}", describe(&err)));
+-        let aborting = Aborting(AbortController::new().map_err(failed)?);
++        let mut aborting = Aborting(AbortController::new().map_err(failed)?, Vec::new());
+         let headers = Headers::new().map_err(failed)?;
+         headers
+             .set("authorization", &format!("Bearer {token}"))
+@@ -178,8 +178,12 @@ impl FetchTransport {
+         let request = Request::new_with_str_and_init(url, &init).map_err(failed)?;
+         drop(init);
+         let response = JsFuture::from(fetch(&request).map_err(failed)?);
++        // ARREGLO PROPUESTO (revisión de cierre de 4.5, revisor `b`, ronda 3): el guard retiene el
++        // `Request` y el `Response` del `fetch` hasta abortarlo.
++        aborting.1.push(request.into());
+         let response = rt::timeout(self.idle_timeout, response).await;
+         let response = response.map_err(|_| self.stalled(url))?.map_err(failed)?;
++        aborting.1.push(response.clone());
+         Ok((response.unchecked_into(), aborting))
+     }
+ 
+@@ -293,8 +297,10 @@ fn blocks(stream: Open) -> EventBlocks {
+ 
+ /// Aborts its request once dropped: a request whose caller stopped waiting, that went past its
+ /// timeout or whose response was too long, and an event stream that ended or was dropped. Once the
+-/// response was read whole, it changes nothing.
+-struct Aborting(AbortController);
++/// response was read whole, it changes nothing. Until then it holds the `Request` and the
++/// `Response` of its `fetch`: WebKit (Safari) lets the abort of a `fetch` of a `Request` go
++/// unheard once they are collected, and the request goes on (the review of 4.5, S2).
++struct Aborting(AbortController, Vec<JsValue>);
+ 
+ impl Drop for Aborting {
+     fn drop(&mut self) {
+@@ -386,3 +392,7 @@ pub(crate) fn describe(err: &JsValue) -> String {
+ #[cfg(test)]
+ #[path = "tests/fetch_transport.rs"]
+ mod tests;
++
++#[cfg(test)]
++#[path = "tests/review_b_fetch.rs"]
++mod review_b_tests;
+diff --git a/crates/client/src/tests/fetch_transport.rs b/crates/client/src/tests/fetch_transport.rs
+index c3b738d..6d9bc47 100644
+--- a/crates/client/src/tests/fetch_transport.rs
++++ b/crates/client/src/tests/fetch_transport.rs
+@@ -134,7 +134,7 @@ fn open(transport: &FetchTransport, body: &Response) -> (EventBlocks, web_sys::A
+         reader: reader(&body.body().unwrap()),
+         rest: None,
+         url: "the stream of the test".to_string(),
+-        _aborting: Aborting(controller),
++        _aborting: Aborting(controller, Vec::new()),
+         _slot: Slot::take(&transport.streams),
+     };
+     (blocks(stream), signal)
+diff --git a/crates/client/src/tests/review_b_fetch.rs b/crates/client/src/tests/review_b_fetch.rs
+new file mode 100644
+index 0000000..7617ff4
+--- /dev/null
++++ b/crates/client/src/tests/review_b_fetch.rs
+@@ -0,0 +1,196 @@
++//! Tests de la revisión de cierre de 4.5 (revisor `b`), unitarios en wasm32, en un Worker
++//! dedicado: lo que el navegador entrega distinto de una respuesta bien formada, y que el
++//! transporte del navegador (`FetchTransport`) tiene que tomar sin un pánico (INV-K12), sin
++//! aceptar como un frame lo que no lo es (INV-K1), y liberando lo que retiene (INV-K15, INV-K17):
++//! un cuerpo que el navegador corta a mitad (un error de red en medio del cuerpo), un bloque que no
++//! son bytes, un bloque vacío, un `Content-Length` que no es un número o que miente por arriba, y
++//! un stream que falla después de un bloque.
++
++use super::*;
++use futures::StreamExt;
++use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
++use web_sys::ResponseInit;
++use zemdb_core::decode_message;
++
++wasm_bindgen_test_configure!(run_in_dedicated_worker);
++
++fn transport() -> FetchTransport {
++    FetchTransport::new(FetchTransportConfig::new("/")).unwrap()
++}
++
++/// Un `ReadableStream` armado con el cuerpo de `source`, JavaScript que recibe su controlador
++/// `c` en `start` (por ejemplo, `c.enqueue(new Uint8Array([1])); c.close()`). Un error tiene que
++/// llegar después (con `setTimeout`): `c.error` en `start` descarta lo encolado antes.
++fn stream_of(source: &str) -> ReadableStream {
++    let make = js_sys::Function::new_no_args(&format!(
++        "return new ReadableStream({{ start(c) {{ {source} }} }});"
++    ));
++    make.call0(&JsValue::NULL).unwrap().unchecked_into()
++}
++
++/// Una respuesta armada en el Worker con el cuerpo de `source` y, si lo tiene, el
++/// `Content-Length` `length`.
++fn response_of(source: &str, length: Option<&str>) -> Response {
++    let init = ResponseInit::new();
++    if let Some(length) = length {
++        let headers = Headers::new().unwrap();
++        headers.set("content-length", length).unwrap();
++        init.set_headers(&headers);
++    }
++    Response::new_with_opt_readable_stream_and_init(Some(&stream_of(source)), &init).unwrap()
++}
++
++/// Los bloques de un stream abierto sobre `response`, y la señal de su pedido, como los arma
++/// `events` (el lugar, tomado del transporte).
++fn open(transport: &FetchTransport, response: &Response) -> (EventBlocks, web_sys::AbortSignal) {
++    let controller = AbortController::new().unwrap();
++    let signal = controller.signal();
++    let stream = Open {
++        reader: reader(&response.body().unwrap()),
++        rest: None,
++        url: "el stream del test".to_string(),
++        _aborting: Aborting(controller, Vec::new()),
++        _slot: Slot::take(&transport.streams),
++    };
++    (blocks(stream), signal)
++}
++
++/// INV-K12 e INV-K1: un cuerpo que el navegador corta a mitad (un error de red después de unos
++/// bytes) es un `TransportError` de la respuesta, sin un pánico, y no da los bytes que llegaron
++/// como si fueran la respuesta entera.
++#[wasm_bindgen_test]
++async fn review_b_a_body_cut_midway_is_a_transport_error_and_not_a_frame() {
++    let transport = transport();
++    let response = response_of(
++        "c.enqueue(new Uint8Array([0x5a, 0x44, 1, 0, 7])); \
++         setTimeout(() => c.error(new TypeError('network error')), 50);",
++        None,
++    );
++    let read = transport.read_frame(&response, "cut").await;
++    let Err(TransportError(err)) = read else {
++        panic!("un cuerpo cortado dio {read:?}");
++    };
++    assert!(
++        err.contains("failed") && err.contains("TypeError"),
++        "un cuerpo cortado dio el error {err}"
++    );
++}
++
++/// INV-K12: un bloque del cuerpo que no son bytes (que `fetch` nunca da, pero que un navegador o
++/// un polyfill podría) es un error, sin un pánico, en una respuesta y en un stream; el stream
++/// suelta su lugar y aborta su pedido.
++#[wasm_bindgen_test]
++async fn review_b_a_chunk_that_is_not_bytes_is_an_error_without_a_panic() {
++    let transport = transport();
++    let response = response_of("c.enqueue('no son bytes'); c.close();", None);
++    let read = transport.read_frame(&response, "text").await;
++    assert!(read.is_err(), "un bloque de texto dio {read:?}");
++
++    let response = response_of("c.enqueue({ length: 5 }); c.close();", None);
++    let (mut blocks, signal) = open(&transport, &response);
++    assert_eq!(transport.streams.get(), 1);
++    let first = blocks.next().await;
++    assert!(
++        matches!(first, Some(Err(_))),
++        "un bloque que no son bytes dio {first:?}"
++    );
++    assert!(blocks.next().await.is_none());
++    assert_eq!(transport.streams.get(), 0, "el lugar del stream sigue tomado");
++    assert!(signal.aborted(), "el pedido del stream que falló no se abortó");
++}
++
++/// INV-K12 e INV-K15: un bloque vacío no termina ni rompe la lectura: la respuesta sigue con los
++/// bloques siguientes, y el stream da un bloque vacío y sigue.
++#[wasm_bindgen_test]
++async fn review_b_an_empty_chunk_is_read_and_the_body_goes_on() {
++    let transport = transport();
++    let source = "c.enqueue(new Uint8Array(0)); c.enqueue(new Uint8Array([1, 2])); \
++                  c.enqueue(new Uint8Array(0)); c.close();";
++    let read = transport.read_frame(&response_of(source, None), "empty").await;
++    assert_eq!(read, Ok(vec![1, 2]));
++
++    let (blocks, _signal) = open(&transport, &response_of(source, None));
++    let blocks: Vec<Bytes> = blocks.map(Result::unwrap).collect().await;
++    assert_eq!(blocks.concat(), vec![1, 2]);
++    assert_eq!(transport.streams.get(), 0);
++}
++
++/// INV-K12: un `Content-Length` que no es un número, negativo, con espacios, en notación
++/// científica o repetido (dos headers que el navegador junta con una coma) no se toma como un
++/// largo, y la respuesta se lee igual con el tope de un frame; uno de más de un frame, aunque
++/// tenga espacios, falla sin leer el cuerpo.
++#[wasm_bindgen_test]
++async fn review_b_a_content_length_that_is_not_a_length_is_not_trusted() {
++    let transport = transport();
++    let ten = "c.enqueue(new Uint8Array(10)); c.close();";
++    for length in ["abc", "-1", "1e3", "10, 10", "0x10", ""] {
++        let read = transport.read_frame(&response_of(ten, Some(length)), length).await;
++        assert_eq!(
++            read.map(|read| read.len()),
++            Ok(10),
++            "con un Content-Length de {length:?}"
++        );
++    }
++    // Con espacios alrededor se toma: uno de más de un frame falla sin leer nada.
++    let announced = format!(" {} ", MAX_FRAME_SIZE + 1);
++    let silent = "/* nunca trae nada */";
++    let read = transport.read_frame(&response_of(silent, Some(&announced)), "spaces").await;
++    assert!(
++        read.as_ref().is_err_and(|err| err.0.contains("longer than a frame")),
++        "un Content-Length de {announced:?} dio {:?}",
++        read.map(|read| read.len())
++    );
++}
++
++/// INV-K1: un cuerpo más corto que su `Content-Length` (un navegador que da por terminado un
++/// cuerpo cortado) da lo que llegó, y lo que llegó, un prefijo propio de un frame, no decodifica:
++/// no se aplica nada de él.
++#[wasm_bindgen_test]
++async fn review_b_a_body_shorter_than_its_length_gives_what_came_which_does_not_decode() {
++    let transport = transport();
++    let frame = encode_message(&ServerMessage::HeartbeatAck {
++        correlation_id: zemdb_core::CorrelationId::new(1),
++        room_id: RoomId::new("room-a").unwrap(),
++        current_head_seq: zemdb_core::SequenceNumber::new(7),
++        snapshot_wanted: false,
++        active_snapshot_seq: None,
++        schema_version: 1,
++        schema_id: zemdb_core::SchemaId::new("schema-a").unwrap(),
++    })
++    .unwrap();
++    let cut = &frame[..frame.len() - 1];
++    let bytes = cut
++        .iter()
++        .map(u8::to_string)
++        .collect::<Vec<_>>()
++        .join(",");
++    let source = format!("c.enqueue(new Uint8Array([{bytes}])); c.close();");
++    let length = frame.len().to_string();
++    let read = transport.read_frame(&response_of(&source, Some(&length)), "short").await;
++    assert_eq!(read.as_deref(), Ok(cut));
++    let decoded = decode_message::<ServerMessage>(cut);
++    assert!(decoded.is_err(), "un frame cortado decodificó: {decoded:?}");
++}
++
++/// INV-K15 e INV-K17: un stream que falla después de un bloque da el bloque, después el error, y
++/// después termina; su lugar queda libre y su pedido abortado, así que el worker puede abrir otro.
++#[wasm_bindgen_test]
++async fn review_b_a_stream_that_fails_after_a_block_frees_its_place_and_aborts() {
++    let transport = transport();
++    let response = response_of(
++        "c.enqueue(new TextEncoder().encode(': open\\n\\n')); \
++         setTimeout(() => c.error(new TypeError('network error')), 50);",
++        None,
++    );
++    let (mut blocks, signal) = open(&transport, &response);
++    let first = blocks.next().await;
++    assert!(matches!(&first, Some(Ok(block)) if &block[..] == b": open\n\n"), "{first:?}");
++    let second = blocks.next().await;
++    assert!(
++        matches!(&second, Some(Err(TransportError(err))) if err.contains("failed")),
++        "{second:?}"
++    );
++    assert!(blocks.next().await.is_none());
++    assert_eq!(transport.streams.get(), 0);
++    assert!(signal.aborted());
++}
+diff --git a/tools/browser/steps/src/lib.rs b/tools/browser/steps/src/lib.rs
+index 2c3ab95..cd27b13 100644
+--- a/tools/browser/steps/src/lib.rs
++++ b/tools/browser/steps/src/lib.rs
+@@ -23,6 +23,9 @@ mod lock;
+ mod opfs;
+ mod pagehide;
+ mod reload;
++mod review_b;
++mod review_b2;
++mod review_b3;
+ mod server;
+ mod tabs;
+ mod worker;
+diff --git a/tools/browser/steps/src/review_b.rs b/tools/browser/steps/src/review_b.rs
+new file mode 100644
+index 0000000..149d22e
+--- /dev/null
++++ b/tools/browser/steps/src/review_b.rs
+@@ -0,0 +1,289 @@
++//! La suite `review_b`, de la revisión de cierre de 4.5 (revisor `b`), fuera de las de fábrica:
++//! S2, punto 3 (en Safari y WebKit, abortar un `fetch` con su respuesta en curso no cierra su
++//! conexión HTTP/1.1). `FetchTransport` (DC40) supone que sí: un stream de eventos que el worker
++//! suelta aborta su pedido, y con eso su conexión, así que con a lo sumo `max_streams` (2) streams
++//! abiertos a sus pedidos les quedan conexiones del origen (INV-K7, INV-K2, INV-K17).
++//!
++//! - `review_b_abort_probe` mide, con `fetch` a mano por una vía del servidor de prueba, si una
++//!   conexión se cierra después de abortar su pedido con la respuesta en curso, de tres maneras
++//!   (solo `abort()`, que es lo que hace el transporte; `reader.cancel()` y después `abort()`; y
++//!   solo `reader.cancel()`), en un stream de eventos del router y en una respuesta larga y finita
++//!   sin `Content-Length`. Falla nombrando cada manera que deja la conexión abierta, y anota, de la
++//!   respuesta finita, cuánto escribió el servidor (si el navegador la siguió leyendo para reusar
++//!   la conexión o la retuvo).
++//! - `review_b_zombies`: el transporte abre y suelta, de a uno, los streams de seis salas (nunca
++//!   más de uno a la vez, dentro de `max_streams`), y después un heartbeat tiene que responderse
++//!   enseguida. Si el navegador deja abierta la conexión de cada stream soltado, las seis
++//!   conexiones HTTP/1.1 del origen quedan tomadas y el heartbeat espera hasta que el servidor
++//!   termina esos streams, al vencer sus tokens.
++//!
++//! Los tokens de esta suite vencen a los [`TTL_SECS`]: un stream que queda abierto lo termina el
++//! servidor entonces, y un paso que falla espera eso antes de terminar, para no dejarle al
++//! siguiente las conexiones tomadas.
++
++use crate::client::{note, room_id, schema};
++use crate::fetch::{fail, seen, transport, via};
++use crate::files::check;
++use crate::js::{failed, now, sleep, within};
++use crate::server::harness;
++use futures::StreamExt;
++use serde_json::json;
++use wasm_bindgen::prelude::*;
++use wasm_bindgen_futures::JsFuture;
++use zemdb_client::{EventStream, TransportClient};
++use zemdb_core::{decode_message, ClientId, ClientMessage, CorrelationId, RoomId, ServerMessage};
++
++/// Lo más que tarda un paso de la suite.
++const LIMIT_MS: i32 = 45_000;
++
++/// La vida de los tokens de la suite, en segundos.
++const TTL_SECS: u64 = 12;
++
++/// Lo más que se espera que una conexión abortada se cierre, en milisegundos.
++const CLOSE_MS: f64 = 3000.0;
++
++/// El cliente de los tokens de la suite.
++const CLIENT: &str = "harness#review-b";
++
++/// La sala `name` de la corrida, creada por el Control Plane con el esquema de la suite `client`.
++async fn create_room(run: &str, name: &str) -> Result<RoomId, JsError> {
++    let id = format!("rb-{run}-{name}");
++    let schema = serde_json::to_value(schema()).map_err(|err| fail(err.to_string()))?;
++    let declared = json!({ "schema_id": id, "schema": schema });
++    harness("/harness/admin/schemas", declared, 201).await?;
++    let room = json!({ "room_id": id, "schema_id": id, "lifecycle": {} });
++    harness("/harness/admin/rooms", room, 201).await?;
++    room_id(&id)
++}
++
++/// Un token del servidor de prueba para el cliente de la suite en `room_id`, que vence a los
++/// [`TTL_SECS`].
++async fn token(room_id: &RoomId) -> Result<String, JsError> {
++    let asked = json!({ "client_id": CLIENT, "room_id": room_id.as_str(), "ttl_secs": TTL_SECS });
++    harness("/harness/token", asked, 200).await
++}
++
++/// Espera a que venzan los tokens de la suite, con un margen, para que el servidor termine los
++/// streams que el navegador dejó abiertos.
++async fn outlive_tokens() -> Result<(), JsError> {
++    sleep((TTL_SECS as i32 + 2) * 1000).await
++}
++
++/// Pide `url` con `fetch` a mano, con el header `authorization` si lo hay, lee su primer bloque y
++/// lo suelta de la manera `how`: `abort` (solo `abort()`, como el transporte), `cancel-abort`
++/// (`reader.cancel()` y después `abort()`) o `cancel` (solo `reader.cancel()`). Da el status y el
++/// largo del primer bloque.
++async fn probe(url: &str, authorization: &str, how: &str) -> Result<String, JsError> {
++    let body = r#"
++        return (async () => {
++            const controller = new AbortController();
++            const headers = authorization ? { authorization } : {};
++            const response = await fetch(url, {
++                headers, signal: controller.signal, cache: 'no-store', credentials: 'omit',
++            });
++            const reader = response.body.getReader();
++            const first = await reader.read();
++            const cancel = () => Promise.race([
++                reader.cancel().catch(() => {}),
++                new Promise((done) => setTimeout(done, 1000)),
++            ]);
++            if (how === 'abort') {
++                controller.abort();
++            } else if (how === 'cancel-abort') {
++                await cancel();
++                controller.abort();
++            } else if (how === 'cancel') {
++                await cancel();
++            }
++            return `${response.status}:${first.value ? first.value.length : -1}`;
++        })();
++    "#;
++    let probe = js_sys::Function::new_with_args("url, authorization, how", body);
++    let args = js_sys::Array::of3(
++        &JsValue::from_str(url),
++        &JsValue::from_str(authorization),
++        &JsValue::from_str(how),
++    );
++    let promise: js_sys::Promise = probe
++        .apply(&JsValue::NULL, &args)
++        .map_err(failed("the probe"))?
++        .unchecked_into();
++    let done = JsFuture::from(promise).await.map_err(failed("the probe"))?;
++    Ok(done.as_string().unwrap_or_default())
++}
++
++/// Las maneras de soltar un pedido con la respuesta en curso que mide `review_b_abort_probe`.
++const HOWS: [&str; 3] = ["abort", "cancel-abort", "cancel"];
++
++/// INV-K7, INV-K2 e INV-K17 en el navegador (S2, punto 3): una conexión HTTP/1.1 cuyo pedido se
++/// suelta con la respuesta en curso se cierra, de cada una de tres maneras, en un stream de
++/// eventos del router y en una respuesta larga y finita sin `Content-Length`. En Chromium pasa; en
++/// Safari y WebKit, S2 midió que solo `abort()` no la cierra: este paso dice si
++/// `reader.cancel()` antes la cierra, que sería el arreglo del transporte.
++#[wasm_bindgen]
++pub async fn review_b_abort_probe(run: String) -> Result<(), JsError> {
++    within(LIMIT_MS, "review_b_abort_probe", abort_probe(&run)).await
++}
++
++async fn abort_probe(run: &str) -> Result<(), JsError> {
++    let mut open = Vec::new();
++    let mut notes = Vec::new();
++
++    // Una respuesta finita, sin `Content-Length`, de 160 pedazos de 64 KiB cada 25 ms (4 s): una
++    // conexión abierta la sigue escribiendo hasta el final.
++    let len = 160 * 65536;
++    for how in HOWS {
++        let id = format!("rb-probe-long-{how}-{run}");
++        let fault = json!([{ "endpoint": "events", "times": 1, "fault": { "long": {
++            "len": len, "announce": false, "pace_ms": 25 } } }]);
++        let path = via(&id, fault).await?;
++        let first = probe(&format!("{path}/rooms/rb-none/events"), "", how).await?;
++        let started = now()?;
++        let (closed, written) = loop {
++            let saw = seen(&id).await?;
++            let request = &saw["requests"][0];
++            let written = request["written"].as_u64().unwrap_or(0);
++            if request["closed"] == true {
++                break (true, written);
++            }
++            if now()? - started > CLOSE_MS {
++                break (false, written);
++            }
++            sleep(50).await?;
++        };
++        if closed {
++            notes.push(format!("long/{how}: closed, {written} of {len} written ({first})"));
++        } else {
++            // Si sigue abierta: si el navegador la sigue leyendo, termina de escribirse.
++            sleep(4500).await?;
++            let saw = seen(&id).await?;
++            let later = saw["requests"][0]["written"].as_u64().unwrap_or(0);
++            let ended = saw["requests"][0]["closed"].clone();
++            notes.push(format!(
++                "long/{how}: open {CLOSE_MS} ms after, {written} of {len} written; 4.5 s later \
++                 {later} written, closed: {ended} ({first})"
++            ));
++            open.push(format!("long/{how}"));
++        }
++    }
++
++    // El stream de eventos del router, en una sala por manera (dos streams del mismo cliente en la
++    // misma sala harían que el servidor termine el más viejo al abrir el tercero).
++    for how in HOWS {
++        let room_id = create_room(run, &format!("probe-{how}")).await?;
++        let bearer = format!("Bearer {}", token(&room_id).await?);
++        let id = format!("rb-probe-events-{how}-{run}");
++        let path = via(&id, json!([])).await?;
++        let first = probe(&format!("{path}/rooms/{room_id}/events"), &bearer, how).await?;
++        let started = now()?;
++        let closed = loop {
++            let saw = seen(&id).await?;
++            if saw["in_flight"]["events"].as_u64().unwrap_or(0) == 0 {
++                break true;
++            }
++            if now()? - started > CLOSE_MS {
++                break false;
++            }
++            sleep(50).await?;
++        };
++        let took = now()? - started;
++        if closed {
++            notes.push(format!("events/{how}: closed within {took:.0} ms ({first})"));
++        } else {
++            notes.push(format!("events/{how}: open {took:.0} ms after ({first})"));
++            open.push(format!("events/{how}"));
++        }
++    }
++    note(&format!("review_b_abort_probe: {}", notes.join("; ")));
++    if !open.is_empty() {
++        outlive_tokens().await?;
++        return Err(fail(format!(
++            "these ways leave the connection open: {}; {}",
++            open.join(", "),
++            notes.join("; ")
++        )));
++    }
++    Ok(())
++}
++
++/// INV-K7 e INV-K2 en el navegador (S2, punto 3): el transporte abre y suelta, de a uno, los
++/// streams de seis salas, nunca más de uno a la vez (dentro de `max_streams`), y después un
++/// heartbeat de la primera sala se responde enseguida, y la vía no tiene streams en vuelo: el
++/// límite de streams del transporte le deja conexiones a sus pedidos. Si el navegador no cierra la
++/// conexión de un stream que el transporte aborta (Safari y WebKit con HTTP/1.1, según S2), las
++/// seis conexiones del origen quedan tomadas, y el heartbeat espera a que el servidor termine esos
++/// streams al vencer sus tokens: con el plazo de inactividad del transporte (3 s acá) es un
++/// `TransportError`, y una escritura de la fachada terminaría incierta en su plazo.
++#[wasm_bindgen]
++pub async fn review_b_zombies(run: String) -> Result<(), JsError> {
++    within(LIMIT_MS, "review_b_zombies", zombies(&run)).await
++}
++
++async fn zombies(run: &str) -> Result<(), JsError> {
++    // Todo lo que pide al servidor de prueba, antes: con las conexiones tomadas, esperaría también.
++    let mut rooms = Vec::new();
++    for index in 0..6 {
++        let room_id = create_room(run, &format!("zombie-{index}")).await?;
++        let token = token(&room_id).await?;
++        rooms.push((room_id, token));
++    }
++    let id = format!("rb-zombies-{run}");
++    let path = via(&id, json!([])).await?;
++    let transport = transport(&path, 3000.0, 2)?;
++
++    for (room_id, token) in &rooms {
++        let opened = transport.events(room_id, token).await;
++        let Ok(EventStream::Open(mut blocks)) = opened else {
++            return Err(fail(format!("the stream of {room_id} gave {opened:?}")));
++        };
++        let first = within(3000, "the first block of a stream", async {
++            Ok(blocks.next().await)
++        })
++        .await?;
++        check(matches!(first, Some(Ok(_))), || {
++            format!("the stream of {room_id} gave {first:?}")
++        })?;
++        drop(blocks);
++    }
++
++    let (room_id, token) = &rooms[0];
++    let beat = ClientMessage::Heartbeat {
++        correlation_id: CorrelationId::new(1),
++        room_id: room_id.clone(),
++        client_id: ClientId::new(CLIENT).map_err(|err| fail(err.to_string()))?,
++    };
++    let started = now()?;
++    let reply = transport.send(&beat, token).await;
++    let took = now()? - started;
++    let answered = reply
++        .as_ref()
++        .ok()
++        .and_then(|reply| decode_message::<ServerMessage>(reply).ok());
++    // Un cliente que no se registró recibe la negativa del servidor: igual es una respuesta.
++    if answered.is_none() || took > 2000.0 {
++        let reply = reply.map(|reply| reply.len()).map_err(|err| err.to_string());
++        outlive_tokens().await?;
++        return Err(fail(format!(
++            "after six streams opened and dropped one at a time, a heartbeat gave {reply:?} \
++             after {took:.0} ms"
++        )));
++    }
++
++    let started = now()?;
++    loop {
++        let saw = seen(&id).await?;
++        let in_flight = saw["in_flight"]["events"].as_u64().unwrap_or(0);
++        if in_flight == 0 {
++            break;
++        }
++        if now()? - started > CLOSE_MS {
++            outlive_tokens().await?;
++            return Err(fail(format!(
++                "{in_flight} dropped streams are still open {CLOSE_MS} ms after the heartbeat"
++            )));
++        }
++        sleep(50).await?;
++    }
++    note(&format!("review_b_zombies: the heartbeat answered in {took:.0} ms"));
++    Ok(())
++}
+diff --git a/tools/browser/steps/src/review_b2.rs b/tools/browser/steps/src/review_b2.rs
+new file mode 100644
+index 0000000..fc542e9
+--- /dev/null
++++ b/tools/browser/steps/src/review_b2.rs
+@@ -0,0 +1,455 @@
++//! La suite `review_b2`, de la revisión de cierre de 4.5 (revisor `b`, segunda ronda), fuera de las
++//! de fábrica: por qué fallan en Safari `fetch_streams` y `fetch_limits` si `review_b` pasa (Safari
++//! cierra la conexión de un `fetch` abortado poco después de abrirlo). Cada caso anota una línea
++//! corta (el driver del S2 corta las notas a 300 caracteres), y el paso falla nombrando los casos
++//! cuya conexión no se cerró.
++//!
++//! - `review_b2_streams`: el stream de eventos del router se suelta con una lectura pendiente (como
++//!   lo deja el worker, que siempre espera el bloque siguiente): a mano con `abort()`, a mano con
++//!   `reader.cancel()` y `abort()`, por `FetchTransport` con un `next()` pendiente, y por el worker
++//!   de un `Client` en memoria, en `Live`, que pasa a `Periodic` o cierra la sala después de que el
++//!   stream trajo un evento (como en `fetch_streams`). Cada caso, en su sala y su vía: se mide si
++//!   la vía deja de contar el stream en 3 s.
++//! - `review_b2_limits`: una respuesta de dos frames sin `Content-Length`, de a 64 KiB cada 10 ms
++//!   (la de `fetch_limits`), leída hasta pasar un frame y abortada: por `FetchTransport` (un
++//!   `POST`, como en `fetch_limits`), y a mano con `POST` y `GET` y con `cancel()` antes. De cada
++//!   una se anota cuánto escribió el servidor al abortar, 1, 3 y 6 s después, y si la conexión se
++//!   cerró: si lo escrito llega al total sin cerrarse, Safari la siguió leyendo hasta el final
++//!   (y la conexión queda libre en el pool); si se queda quieto, la retiene sin leerla.
++
++use crate::client::{insert, note, room_id, schema};
++use crate::fetch::{fail, seen, transport, via};
++use crate::js::{describe, failed, now, sleep, within};
++use crate::server::harness;
++use async_trait::async_trait;
++use futures::StreamExt;
++use serde_json::json;
++use std::sync::Arc;
++use wasm_bindgen::prelude::*;
++use wasm_bindgen_futures::JsFuture;
++use zemdb_client::{
++    Client, ClientConfig, EventStream, Freshness, MemoryMetadata, TokenError, TokenProvider,
++    TransportClient,
++};
++use zemdb_core::{ClientId, ClientMessage, CorrelationId, RoomId, MAX_FRAME_SIZE};
++use zemdb_storage::MemoryStorageEngine;
++
++/// Lo más que tarda un paso de la suite.
++const LIMIT_MS: i32 = 75_000;
++
++/// La vida de los tokens de la suite, en segundos.
++const TTL_SECS: u64 = 20;
++
++/// Lo más que se espera que la vía deje de contar un stream soltado, en milisegundos.
++const CLOSE_MS: f64 = 3000.0;
++
++/// El cliente de los tokens de los casos a mano y del transporte.
++const CLIENT: &str = "harness#review-b2";
++
++/// Los bytes de la respuesta larga: dos frames, como en `fetch_limits`.
++const LONG: usize = 2 * MAX_FRAME_SIZE;
++
++async fn create_room(run: &str, name: &str) -> Result<RoomId, JsError> {
++    let id = format!("rb2-{run}-{name}");
++    let schema = serde_json::to_value(schema()).map_err(|err| fail(err.to_string()))?;
++    let declared = json!({ "schema_id": id, "schema": schema });
++    harness("/harness/admin/schemas", declared, 201).await?;
++    let room = json!({ "room_id": id, "schema_id": id, "lifecycle": {} });
++    harness("/harness/admin/rooms", room, 201).await?;
++    room_id(&id)
++}
++
++async fn token_for(client_id: &str, room_id: &RoomId) -> Result<String, JsError> {
++    let asked =
++        json!({ "client_id": client_id, "room_id": room_id.as_str(), "ttl_secs": TTL_SECS });
++    harness("/harness/token", asked, 200).await
++}
++
++/// Los tokens del `Client` de los casos del worker, que vencen a los [`TTL_SECS`].
++#[derive(Debug, Clone, Default)]
++struct Short;
++
++#[async_trait(?Send)]
++impl TokenProvider for Short {
++    async fn token(&self, client_id: &ClientId, room_id: &RoomId) -> Result<String, TokenError> {
++        let token = token_for(client_id.as_str(), room_id).await;
++        token.map_err(|err| TokenError(describe(&JsValue::from(err))))
++    }
++}
++
++/// Corre `source`, el cuerpo de una función async de JavaScript con los argumentos `a`, `b` y
++/// `c`, y da lo que devuelve, como texto.
++async fn js(source: &str, a: &str, b: &str, c: &str) -> Result<String, JsError> {
++    let body = format!("return (async () => {{ {source} }})();");
++    let function = js_sys::Function::new_with_args("a, b, c", &body);
++    let args = js_sys::Array::of3(&a.into(), &b.into(), &c.into());
++    let promise: js_sys::Promise = function
++        .apply(&JsValue::NULL, &args)
++        .map_err(failed("the probe"))?
++        .unchecked_into();
++    let done = JsFuture::from(promise).await.map_err(failed("the probe"))?;
++    Ok(done.as_string().unwrap_or_else(|| format!("{done:?}")))
++}
++
++/// Cuántos streams tiene en vuelo la vía `id`.
++async fn streams(id: &str) -> Result<u64, JsError> {
++    Ok(seen(id).await?["in_flight"]["events"].as_u64().unwrap_or(0))
++}
++
++/// Espera a que la vía `id` tenga `count` streams en vuelo, a lo sumo `wait_ms`: cuánto tardó, o
++/// `None`.
++async fn reaches(id: &str, count: u64, wait_ms: f64) -> Result<Option<f64>, JsError> {
++    let started = now()?;
++    loop {
++        if streams(id).await? == count {
++            return Ok(Some(now()? - started));
++        }
++        if now()? - started > wait_ms {
++            return Ok(None);
++        }
++        sleep(25).await?;
++    }
++}
++
++/// Anota el caso `case` y lo suma a `open` si la vía no dejó de contar su stream.
++async fn settle(id: &str, case: &str, open: &mut Vec<String>) -> Result<(), JsError> {
++    match reaches(id, 0, CLOSE_MS).await? {
++        Some(took) => note(&format!("review_b2_streams {case}: closed within {took:.0} ms")),
++        None => {
++            let left = streams(id).await?;
++            note(&format!("review_b2_streams {case}: {left} open after {CLOSE_MS} ms"));
++            open.push(case.to_string());
++        }
++    }
++    Ok(())
++}
++
++/// El stream de eventos, soltado con una lectura pendiente: a mano (`abort` o `cancel-abort`).
++const PENDING: &str = r#"
++    const controller = new AbortController();
++    const response = await fetch(a, {
++        headers: { authorization: b }, signal: controller.signal, cache: 'no-store',
++        credentials: 'omit',
++    });
++    const reader = response.body.getReader();
++    const first = await reader.read();
++    reader.read().catch(() => {});
++    await new Promise((done) => setTimeout(done, 50));
++    if (c === 'cancel-abort') {
++        await Promise.race([
++            reader.cancel().catch(() => {}),
++            new Promise((done) => setTimeout(done, 1000)),
++        ]);
++    }
++    controller.abort();
++    return `${response.status}:${first.value ? first.value.length : -1}`;
++"#;
++
++/// INV-K7 (S2, punto 3, `fetch_streams`): un stream que se suelta con una lectura pendiente, a
++/// mano, por el transporte y por el worker, deja de contar en el servidor en 3 s.
++#[wasm_bindgen]
++pub async fn review_b2_streams(run: String) -> Result<(), JsError> {
++    within(LIMIT_MS, "review_b2_streams", streams_probe(&run)).await
++}
++
++async fn streams_probe(run: &str) -> Result<(), JsError> {
++    let mut open = Vec::new();
++
++    for how in ["abort", "cancel-abort"] {
++        let room_id = create_room(run, &format!("pending-{how}")).await?;
++        let bearer = format!("Bearer {}", token_for(CLIENT, &room_id).await?);
++        let id = format!("rb2-pending-{how}-{run}");
++        let path = via(&id, json!([])).await?;
++        let url = format!("{path}/rooms/{room_id}/events");
++        let first = js(PENDING, &url, &bearer, how).await?;
++        settle(&id, &format!("raw-pending-{how} ({first})"), &mut open).await?;
++    }
++
++    // Por el transporte: el primer bloque, y después un `next()` que queda pendiente.
++    let room_id = create_room(run, "transport").await?;
++    let token = token_for(CLIENT, &room_id).await?;
++    let id = format!("rb2-transport-{run}");
++    let path = via(&id, json!([])).await?;
++    let by = transport(&path, 60_000.0, 2)?;
++    let opened = by.events(&room_id, &token).await;
++    let Ok(EventStream::Open(mut blocks)) = opened else {
++        return Err(fail(format!("the stream gave {opened:?}")));
++    };
++    let first = within(3000, "the first block", async { Ok(blocks.next().await) }).await?;
++    let pending = futures::future::select(
++        blocks.next(),
++        JsFuture::from(crate::js::timer(100, JsValue::UNDEFINED)?),
++    )
++    .await;
++    let waited = matches!(pending, futures::future::Either::Right(_));
++    drop(pending);
++    drop(blocks);
++    let case = format!(
++        "transport-pending-drop (first {}, pending {waited})",
++        first.map_or(-1, |block| block.map_or(-2, |block| block.len() as i64))
++    );
++    settle(&id, &case, &mut open).await?;
++
++    // Por el worker de un `Client` en memoria: `Live`, un evento, y `Periodic` o el cierre.
++    for how in ["periodic", "close"] {
++        let room_id = create_room(run, &format!("worker-{how}")).await?;
++        let id = format!("rb2-worker-{how}-{run}");
++        let path = via(&id, json!([])).await?;
++        let config = ClientConfig::new("review-b2");
++        let (storage, metadata) = (MemoryStorageEngine::new(), MemoryMetadata::default());
++        let opened = Client::open(config, storage, metadata, transport(&path, 60_000.0, 2)?, Short);
++        let client = Arc::new(opened.await.map_err(|err| fail(format!("open: {err:?}")))?);
++        let token = token_for(client.client_id().as_str(), &room_id).await?;
++        let room = client.open_room(room_id.clone(), token).await;
++        room.map_err(|err| fail(format!("open_room: {err:?}")))?;
++        let live = client.set_freshness(room_id.clone(), Freshness::Live).await;
++        live.map_err(|err| fail(format!("set_freshness: {err:?}")))?;
++        if reaches(&id, 1, 5000.0).await?.is_none() {
++            return Err(fail(format!("worker-{how}: the stream did not open")));
++        }
++        let written = client.write(room_id.clone(), insert(1, "user 1")).await;
++        written.map_err(|err| fail(format!("write: {err:?}")))?;
++        sleep(300).await?;
++        if how == "periodic" {
++            let periodic = client.set_freshness(room_id.clone(), Freshness::Periodic).await;
++            periodic.map_err(|err| fail(format!("set_freshness: {err:?}")))?;
++        } else {
++            let closed = client.close_room(room_id.clone()).await;
++            closed.map_err(|err| fail(format!("close_room: {err:?}")))?;
++        }
++        settle(&id, &format!("worker-{how}"), &mut open).await?;
++        let _ = client.shutdown().await;
++    }
++
++    if !open.is_empty() {
++        sleep((TTL_SECS as i32 + 2) * 1000).await?;
++        return Err(fail(format!("streams still open: {}", open.join(", "))));
++    }
++    Ok(())
++}
++
++/// Si el worker de `room_id` tiene su stream abierto.
++async fn streaming(client: &Client, room_id: &RoomId) -> Result<bool, JsError> {
++    let status = client.status(room_id.clone()).await;
++    let status = status.map_err(|err| fail(format!("status: {err:?}")))?;
++    Ok(status.worker.is_some_and(|worker| worker.stream_open))
++}
++
++/// INV-K7 (S2, punto 3, `fetch_streams` tal cual, sin el OPFS): siete salas en `Live` de un
++/// `Client` en memoria, con heartbeats cada 300 ms, sobre dos streams; una sala cierra y otra pasa
++/// a `Periodic`, y se anota cuántos streams cuenta la vía cada medio segundo hasta 25 s (sus
++/// tokens vencen a los 20 s): si baja a 2 pronto, tarde, o recién al vencer los tokens.
++#[wasm_bindgen]
++pub async fn review_b2_seven(run: String) -> Result<(), JsError> {
++    within(LIMIT_MS, "review_b2_seven", seven(&run)).await
++}
++
++async fn seven(run: &str) -> Result<(), JsError> {
++    let id = format!("rb2-seven-{run}");
++    let path = via(&id, json!([])).await?;
++    let mut rooms = Vec::new();
++    for index in 0..7 {
++        rooms.push(create_room(run, &format!("seven-{index}")).await?);
++    }
++    let (storage, metadata) = (MemoryStorageEngine::new(), MemoryMetadata::default());
++    let config = crate::fetch::config(Freshness::Live);
++    let opened = Client::open(config, storage, metadata, transport(&path, 60_000.0, 2)?, Short);
++    let client = Arc::new(opened.await.map_err(|err| fail(format!("open: {err:?}")))?);
++    for room_id in &rooms {
++        let token = token_for(client.client_id().as_str(), room_id).await?;
++        let room = client.open_room(room_id.clone(), token).await;
++        room.map_err(|err| fail(format!("open_room: {err:?}")))?;
++        let live = client.set_freshness(room_id.clone(), Freshness::Live).await;
++        live.map_err(|err| fail(format!("set_freshness: {err:?}")))?;
++    }
++    let started = now()?;
++    let mut open = Vec::new();
++    while open.len() < 2 {
++        open.clear();
++        for (index, room_id) in rooms.iter().enumerate() {
++            if streaming(&client, room_id).await? {
++                open.push(index);
++            }
++        }
++        if now()? - started > 5000.0 {
++            return Err(fail(format!("seven: the streams open are {open:?}")));
++        }
++        sleep(50).await?;
++    }
++    for (key, room_id) in (1..).zip(&rooms) {
++        let written = client.write(room_id.clone(), insert(key, "user")).await;
++        written.map_err(|err| fail(format!("write: {err:?}")))?;
++    }
++    sleep(300).await?;
++    let before = streams(&id).await?;
++    let closed = client.close_room(rooms[open[0]].clone()).await;
++    closed.map_err(|err| fail(format!("close_room: {err:?}")))?;
++    let periodic = client.set_freshness(rooms[open[1]].clone(), Freshness::Periodic).await;
++    periodic.map_err(|err| fail(format!("set_freshness: {err:?}")))?;
++    let switched = now()?;
++    // Como en `fetch_streams`: dos de las otras cinco salas abren sus streams.
++    let others: Vec<&RoomId> = (0..7)
++        .filter(|index| *index != open[0] && *index != open[1])
++        .map(|index| &rooms[index])
++        .collect();
++    loop {
++        let mut streaming_now = 0;
++        for room_id in &others {
++            if streaming(&client, room_id).await? {
++                streaming_now += 1;
++            }
++        }
++        if streaming_now == 2 {
++            break;
++        }
++        if now()? - switched > 5000.0 {
++            return Err(fail(format!("seven: {streaming_now} other rooms opened their streams")));
++        }
++        sleep(50).await?;
++    }
++    let reopened = now()? - switched;
++    let switched = now()?;
++    let mut trace = Vec::new();
++    let mut last = u64::MAX;
++    let mut two_at = None;
++    while now()? - switched < 25_000.0 {
++        let count = streams(&id).await?;
++        let at = (now()? - switched) / 1000.0;
++        if count != last {
++            trace.push(format!("{at:.1}s:{count}"));
++            last = count;
++        }
++        if count == 2 && two_at.is_none() {
++            two_at = Some(at);
++        }
++        if count == 2 && at > 3.0 {
++            break;
++        }
++        sleep(500).await?;
++    }
++    let saw = seen(&id).await?;
++    let opens = saw["requests"]
++        .as_array()
++        .map_or(0, |all| all.iter().filter(|r| r["endpoint"] == "events").count());
++    note(&format!(
++        "review_b2_seven: streams {before} before; two others open {reopened:.0} ms after the \
++         switch, then {}; {opens} opens, gone {}",
++        trace.join(" "),
++        saw["gone"]
++    ));
++    let _ = client.shutdown().await;
++    match two_at {
++        Some(at) if at <= 1.0 => Ok(()),
++        _ => Err(fail(format!("seven: {}", trace.join(" ")))),
++    }
++}
++
++/// La respuesta larga, leída a mano hasta pasar `b` bytes y abortada (`c`: `abort` o
++/// `cancel-abort`), por `POST` si `a` termina en `#post`.
++const LONG_READ: &str = r#"
++    const [url, method] = a.split('#');
++    const controller = new AbortController();
++    const init = { method, signal: controller.signal, cache: 'no-store', credentials: 'omit' };
++    if (method === 'POST') {
++        init.body = new Uint8Array(46);
++    }
++    const response = await fetch(url, init);
++    const reader = response.body.getReader();
++    const limit = Number(b);
++    let read = 0;
++    while (read <= limit) {
++        const { done, value } = await reader.read();
++        if (done) {
++            break;
++        }
++        read += value.length;
++    }
++    if (c === 'cancel-abort') {
++        await Promise.race([
++            reader.cancel().catch(() => {}),
++            new Promise((done) => setTimeout(done, 1000)),
++        ]);
++    }
++    controller.abort();
++    return String(read);
++"#;
++
++/// Lo que escribió el servidor de la respuesta larga de la vía `id`, al abortar y 1, 3 y 6 s
++/// después: el texto de la nota, y si se cerró dentro del primer segundo.
++async fn follow(id: &str) -> Result<(String, bool), JsError> {
++    let started = now()?;
++    let mut parts = Vec::new();
++    let mut soon = false;
++    for at in [0.0, 1000.0, 3000.0, 6000.0] {
++        let wait = started + at - now()?;
++        if wait > 0.0 {
++            sleep(wait as i32).await?;
++        }
++        let saw = seen(id).await?;
++        let request = &saw["requests"][0];
++        let written = request["written"].as_u64().unwrap_or(0) >> 10;
++        let closed = request["closed"] == true;
++        parts.push(format!("+{}s {written}K{}", at / 1000.0, if closed { " closed" } else { "" }));
++        if closed {
++            soon = at <= 1000.0;
++            break;
++        }
++    }
++    Ok((parts.join(", "), soon))
++}
++
++/// INV-K7, INV-K15 (S2, punto 3, `fetch_limits`): una respuesta de dos frames sin
++/// `Content-Length`, abortada después de leer un frame, por el transporte y a mano, cierra su
++/// conexión en 1 s; la nota de cada caso dice qué escribió el servidor después.
++#[wasm_bindgen]
++pub async fn review_b2_limits(run: String) -> Result<(), JsError> {
++    within(LIMIT_MS, "review_b2_limits", limits_probe(&run)).await
++}
++
++async fn limits_probe(run: &str) -> Result<(), JsError> {
++    let mut open = Vec::new();
++    let long = |endpoint: &str| {
++        json!([{ "endpoint": endpoint, "times": 1, "fault": { "long": {
++            "len": LONG, "announce": false, "pace_ms": 10 } } }])
++    };
++
++    // Por el transporte, como en `fetch_limits`.
++    let id = format!("rb2-lt-{run}");
++    let path = via(&id, long("heartbeat")).await?;
++    let transport = transport(&path, 60_000.0, 2)?;
++    let room_id = room_id("rb2-none")?;
++    let beat = ClientMessage::Heartbeat {
++        correlation_id: CorrelationId::new(1),
++        room_id,
++        client_id: ClientId::new(CLIENT).map_err(|err| fail(err.to_string()))?,
++    };
++    let started = now()?;
++    let reply = transport.send(&beat, "none").await;
++    let took = now()? - started;
++    let (timeline, soon) = follow(&id).await?;
++    let reply = reply.map(|reply| reply.len()).map_err(|err| err.0.chars().take(40).collect::<String>());
++    note(&format!("review_b2_limits transport: {reply:?} after {took:.0} ms; {timeline}"));
++    if !soon {
++        open.push("transport".to_string());
++    }
++
++    for (method, how) in [("POST", "abort"), ("GET", "abort"), ("POST", "cancel-abort")] {
++        let case = format!("{method}-{how}");
++        let id = format!("rb2-l-{case}-{run}");
++        let path = via(&id, long("heartbeat")).await?;
++        let url = format!("{path}/rooms/rb2-none/heartbeat#{method}");
++        let started = now()?;
++        let read = js(LONG_READ, &url, &MAX_FRAME_SIZE.to_string(), how).await?;
++        let took = now()? - started;
++        let (timeline, soon) = follow(&id).await?;
++        note(&format!("review_b2_limits {case}: read {read} in {took:.0} ms; {timeline}"));
++        if !soon {
++            open.push(case);
++        }
++    }
++
++    if !open.is_empty() {
++        return Err(fail(format!("not closed within 1 s: {}", open.join(", "))));
++    }
++    Ok(())
++}
+diff --git a/tools/browser/steps/src/review_b3.rs b/tools/browser/steps/src/review_b3.rs
+new file mode 100644
+index 0000000..35a1530
+--- /dev/null
++++ b/tools/browser/steps/src/review_b3.rs
+@@ -0,0 +1,291 @@
++//! La suite `b3_request`, de la revisión de cierre de 4.5 (revisor `b`, tercera ronda), fuera de las
++//! de fábrica. En Safari y WebKit, el `abort()` de `FetchTransport` no llega a su `fetch` en
++//! `b2_limits` (la respuesta se baja entera) ni en `b2_seven` (los streams soltados siguen hasta que
++//! vencen sus tokens), y el de un `fetch` a mano sí. El transporte pide con `fetch(new Request(url,
++//! init))` y suelta el `Request` en el acto, y de un stream retiene solo el lector, no el
++//! `Response`; a mano se pide con `fetch(url, init)` y el `Response` sigue vivo. La hipótesis: WebKit
++//! deja de oír el aborto una vez que un recolector se lleva el `Request` (la señal del `Request`
++//! sigue a la del controlador por una referencia débil) o el `Response`.
++//!
++//! Cada caso pide a mano, con el mismo `init` que el transporte (`authorization`, `content-type`,
++//! `redirect: "manual"`, `credentials: "omit"`, `cache: "no-store"`, un cuerpo de 46 bytes en un
++//! `POST`), lee un poco, fuerza al recolector (asigna y suelta 384 MiB) y aborta:
++//! - de una respuesta de dos frames sin `Content-Length`, a 64 KiB cada 10 ms: `url-init`
++//!   (`fetch(url, init)`), `request-dropped` (`fetch(new Request(url, init))`, sin retener el
++//!   `Request`) y `request-kept` (reteniéndolo); se anota lo que escribió el servidor al abortar y
++//!   1, 3 y 6 s después;
++//! - de un stream de eventos del router: `stream-request-dropped` (sin retener el `Request`) y
++//!   `stream-response-dropped` (`fetch(url, init)`, reteniendo solo el lector); se anota en cuánto
++//!   deja de contar la vía, hasta 25 s (sus tokens vencen a los 20 s).
++
++use crate::client::{insert, note, room_id, schema};
++use crate::fetch::{fail, seen, transport, via};
++use crate::js::{describe, failed, now, sleep, within};
++use crate::server::harness;
++use async_trait::async_trait;
++use serde_json::json;
++use std::sync::Arc;
++use std::time::Duration;
++use wasm_bindgen::prelude::*;
++use wasm_bindgen_futures::JsFuture;
++use zemdb_client::{Client, Freshness, MemoryMetadata, TokenError, TokenProvider};
++use zemdb_core::{ClientId, RoomId, MAX_FRAME_SIZE};
++use zemdb_storage::MemoryStorageEngine;
++
++const LIMIT_MS: i32 = 150_000;
++const TTL_SECS: u64 = 20;
++const CLIENT: &str = "harness#review-b3";
++
++async fn create_room(run: &str, name: &str) -> Result<RoomId, JsError> {
++    let id = format!("rb3-{run}-{name}");
++    let schema = serde_json::to_value(schema()).map_err(|err| fail(err.to_string()))?;
++    let declared = json!({ "schema_id": id, "schema": schema });
++    harness("/harness/admin/schemas", declared, 201).await?;
++    let room = json!({ "room_id": id, "schema_id": id, "lifecycle": {} });
++    harness("/harness/admin/rooms", room, 201).await?;
++    room_id(&id)
++}
++
++/// El pedido a mano: `a` es la URL, `b` el token (vacío para la respuesta larga) y `c` el caso.
++const PROBE: &str = r#"
++    const controller = new AbortController();
++    const post = b === '';
++    const headers = { authorization: `Bearer ${b || 'none'}` };
++    headers[post ? 'content-type' : 'accept'] =
++        post ? 'application/octet-stream' : 'text/event-stream';
++    const init = {
++        method: post ? 'POST' : 'GET', headers, credentials: 'omit', cache: 'no-store',
++        redirect: 'manual', signal: controller.signal,
++    };
++    if (post) {
++        init.body = new Uint8Array(46);
++    }
++    const kept = [];
++    const start = () => {
++        if (c === 'url-init' || c === 'stream-response-dropped') {
++            return fetch(a, init);
++        }
++        const request = new Request(a, init);
++        if (c === 'request-kept') {
++            kept.push(request);
++        }
++        return fetch(request);
++    };
++    const reader = await (async () => {
++        const response = await start();
++        if (c !== 'stream-response-dropped') {
++            kept.push(response);
++        }
++        return response.body.getReader();
++    })();
++    let read = 0;
++    const limit = post ? 4 << 20 : 1;
++    while (read < limit) {
++        const { done, value } = await reader.read();
++        if (done) {
++            break;
++        }
++        read += value.length;
++    }
++    for (let i = 0; i < 48; i++) {
++        new ArrayBuffer(8 << 20);
++        await new Promise((done) => setTimeout(done, 5));
++    }
++    controller.abort();
++    return `${read} read, ${kept.length} kept`;
++"#;
++
++async fn probe(url: &str, token: &str, case: &str) -> Result<String, JsError> {
++    let body = format!("return (async () => {{ {PROBE} }})();");
++    let function = js_sys::Function::new_with_args("a, b, c", &body);
++    let args = js_sys::Array::of3(&url.into(), &token.into(), &case.into());
++    let promise: js_sys::Promise = function
++        .apply(&JsValue::NULL, &args)
++        .map_err(failed("the probe"))?
++        .unchecked_into();
++    let done = JsFuture::from(promise).await.map_err(failed("the probe"))?;
++    Ok(done.as_string().unwrap_or_default())
++}
++
++/// INV-K7 (S2, punto 3): por qué el aborto del transporte no llega a su `fetch` en WebKit, y el de
++/// un pedido a mano sí. Falla nombrando los casos cuya conexión no se cerró pronto.
++#[wasm_bindgen]
++pub async fn review_b3_request(run: String) -> Result<(), JsError> {
++    within(LIMIT_MS, "review_b3_request", request_probe(&run)).await
++}
++
++async fn request_probe(run: &str) -> Result<(), JsError> {
++    let mut open = Vec::new();
++    let long = json!([{ "endpoint": "heartbeat", "times": 1, "fault": { "long": {
++        "len": 2 * MAX_FRAME_SIZE, "announce": false, "pace_ms": 10 } } }]);
++    for case in ["url-init", "request-dropped", "request-kept"] {
++        let id = format!("rb3-{case}-{run}");
++        let path = via(&id, long.clone()).await?;
++        let did = probe(&format!("{path}/rooms/rb3-none/heartbeat"), "", case).await?;
++        let started = now()?;
++        let mut parts = Vec::new();
++        let mut soon = false;
++        for at in [0.0, 1000.0, 3000.0, 6000.0] {
++            let wait = started + at - now()?;
++            if wait > 0.0 {
++                sleep(wait as i32).await?;
++            }
++            let request = &seen(&id).await?["requests"][0];
++            let written = request["written"].as_u64().unwrap_or(0) >> 10;
++            let closed = request["closed"] == true;
++            parts.push(format!("+{}s {written}K{}", at / 1000.0, if closed { " closed" } else { "" }));
++            if closed {
++                soon = at <= 1000.0;
++                break;
++            }
++        }
++        note(&format!("review_b3 {case} ({did}): {}", parts.join(", ")));
++        if !soon {
++            open.push(case.to_string());
++        }
++    }
++    for case in ["stream-request-dropped", "stream-response-dropped"] {
++        let room_id = create_room(run, case).await?;
++        let asked = json!({ "client_id": CLIENT, "room_id": room_id.as_str(), "ttl_secs": TTL_SECS });
++        let token = harness("/harness/token", asked, 200).await?;
++        let id = format!("rb3-{case}-{run}");
++        let path = via(&id, json!([])).await?;
++        let did = probe(&format!("{path}/rooms/{room_id}/events"), &token, case).await?;
++        let started = now()?;
++        let took = loop {
++            let saw = seen(&id).await?;
++            if saw["in_flight"]["events"].as_u64().unwrap_or(0) == 0 {
++                break Some(now()? - started);
++            }
++            if now()? - started > 25_000.0 {
++                break None;
++            }
++            sleep(100).await?;
++        };
++        let said = took.map_or("open after 25 s".to_string(), |took| format!("closed within {took:.0} ms"));
++        note(&format!("review_b3 {case} ({did}): {said}"));
++        if !took.is_some_and(|took| took < 3000.0) {
++            open.push(case.to_string());
++        }
++    }
++    if !open.is_empty() {
++        return Err(fail(format!("not closed soon: {}", open.join(", "))));
++    }
++    Ok(())
++}
++
++/// Los tokens del `Client` de `review_b3_starve`, que vencen a los [`TTL_SECS`].
++#[derive(Debug, Clone, Default)]
++struct Short;
++
++#[async_trait(?Send)]
++impl TokenProvider for Short {
++    async fn token(&self, client_id: &ClientId, room_id: &RoomId) -> Result<String, TokenError> {
++        let asked = json!({
++            "client_id": client_id.as_str(), "room_id": room_id.as_str(), "ttl_secs": TTL_SECS,
++        });
++        let token = harness("/harness/token", asked, 200).await;
++        token.map_err(|err| TokenError(describe(&JsValue::from(err))))
++    }
++}
++
++/// Lo que hace una aplicación que asigna memoria: 384 MiB que se asignan y se sueltan, para que
++/// pase el recolector.
++async fn churn() -> Result<(), JsError> {
++    let body = "return (async () => { for (let i = 0; i < 48; i++) { new ArrayBuffer(8 << 20); \
++                await new Promise((done) => setTimeout(done, 5)); } })();";
++    let promise: js_sys::Promise = js_sys::Function::new_no_args(body)
++        .call0(&JsValue::NULL)
++        .map_err(failed("churn"))?
++        .unchecked_into();
++    JsFuture::from(promise).await.map_err(failed("churn"))?;
++    Ok(())
++}
++
++/// Las salas de `rooms` cuyo worker tiene el stream abierto, una vez que son dos, dentro de 5 s.
++async fn two_streaming(client: &Client, rooms: &[RoomId]) -> Result<Option<Vec<usize>>, JsError> {
++    let started = now()?;
++    loop {
++        let mut open = Vec::new();
++        for (index, room_id) in rooms.iter().enumerate() {
++            let status = client.status(room_id.clone()).await;
++            let status = status.map_err(|err| fail(format!("status: {err:?}")))?;
++            if status.worker.is_some_and(|worker| worker.stream_open) {
++                open.push(index);
++            }
++        }
++        if open.len() == 2 {
++            return Ok(Some(open));
++        }
++        if now()? - started > 5000.0 {
++            return Ok(None);
++        }
++        sleep(50).await?;
++    }
++}
++
++/// INV-K7 e INV-K2 en el navegador (S2, punto 3, con carga): cuatro salas de un `Client` en
++/// memoria, con heartbeats cada 300 ms, sobre dos streams; cuatro veces, las dos que tienen stream
++/// pasan a `Periodic` (después de que la aplicación asigna memoria) y las otras dos a `Live`, como
++/// una aplicación que muestra de a dos salas. Después, una escritura (plazo de 4 s) se confirma
++/// en menos de 2 s. Si el navegador no oye el aborto de los streams soltados, quedan abiertos
++/// hasta que vencen sus tokens (20 s): con dos por sala (el servidor termina el tercero), ocho, más
++/// que las seis conexiones HTTP/1.1 del origen, y la escritura no sale.
++#[wasm_bindgen]
++pub async fn review_b3_starve(run: String) -> Result<(), JsError> {
++    within(LIMIT_MS, "review_b3_starve", starve(&run)).await
++}
++
++async fn starve(run: &str) -> Result<(), JsError> {
++    let id = format!("rb3-starve-{run}");
++    let path = via(&id, json!([])).await?;
++    let mut rooms = Vec::new();
++    for index in 0..4 {
++        rooms.push(create_room(run, &format!("starve-{index}")).await?);
++    }
++    let mut config = crate::fetch::config(Freshness::Live);
++    config.write_timeout = Duration::from_secs(4);
++    let (storage, metadata) = (MemoryStorageEngine::new(), MemoryMetadata::default());
++    let opened = Client::open(config, storage, metadata, transport(&path, 60_000.0, 2)?, Short);
++    let client = Arc::new(opened.await.map_err(|err| fail(format!("open: {err:?}")))?);
++    for room_id in &rooms {
++        let token = Short.token(&client.client_id(), room_id).await;
++        let token = token.map_err(|err| fail(err.0))?;
++        let room = client.open_room(room_id.clone(), token).await;
++        room.map_err(|err| fail(format!("open_room: {err:?}")))?;
++        let live = client.set_freshness(room_id.clone(), Freshness::Live).await;
++        live.map_err(|err| fail(format!("set_freshness: {err:?}")))?;
++    }
++    let mut rounds = 0;
++    for _ in 0..4 {
++        let Some(open) = two_streaming(&client, &rooms).await? else {
++            break;
++        };
++        rounds += 1;
++        churn().await?;
++        for (index, room_id) in rooms.iter().enumerate() {
++            let freshness = if open.contains(&index) { Freshness::Periodic } else { Freshness::Live };
++            let set = client.set_freshness(room_id.clone(), freshness).await;
++            set.map_err(|err| fail(format!("set_freshness: {err:?}")))?;
++        }
++        sleep(200).await?;
++    }
++    let started = now()?;
++    let written = client.write(rooms[0].clone(), insert(1, "user 1")).await;
++    let took = now()? - started;
++    let saw = seen(&id).await;
++    let streams = saw.as_ref().map_or(-1, |saw| saw["in_flight"]["events"].as_i64().unwrap_or(0));
++    let most = saw.as_ref().map_or(-1, |saw| saw["max_in_flight"]["events"].as_i64().unwrap_or(0));
++    let said = format!(
++        "review_b3_starve: {rounds} rounds; a write gave {written:?} after {took:.0} ms; the via \
++         has {streams} streams in flight, {most} at most"
++    );
++    note(&said);
++    if written.is_err() || took > 2000.0 {
++        sleep((TTL_SECS as i32 + 2) * 1000).await?;
++        let _ = client.shutdown().await;
++        return Err(fail(said));
++    }
++    let _ = client.shutdown().await;
++    Ok(())
++}
+diff --git a/tools/browser/www/suites.js b/tools/browser/www/suites.js
+index f3ae115..6e5017f 100644
+--- a/tools/browser/www/suites.js
++++ b/tools/browser/www/suites.js
+@@ -284,6 +284,16 @@ export const suites = {
+     { run: 'frozen_handover' },
+     { closePeer: true },
+   ],
++  // De la revisión de cierre de 4.5 (revisor `b`): S2, punto 3, fuera de las de fábrica.
++  review_b: [{ run: 'review_b_abort_probe' }, { run: 'review_b_zombies' }],
++  // Segunda ronda: por qué fallan `fetch_streams` y `fetch_limits` en Safari si `review_b` pasa;
++  // cada paso en su suite, para que uno que falla no deje sin correr a los otros.
++  b2_streams: [{ run: 'review_b2_streams' }],
++  b2_seven: [{ run: 'review_b2_seven' }],
++  b2_limits: [{ run: 'review_b2_limits' }],
++  // Tercera ronda: si WebKit deja de oír el aborto de un `fetch` cuyo `Request` o `Response` se recolectó.
++  b3_request: [{ run: 'review_b3_request' }],
++  b3_starve: [{ run: 'review_b3_starve' }],
+   fails: [{ run: 'fails_on_purpose' }],
+   fails_in_peer: [{ peer: 'fails_on_purpose' }],
+   panics: [{ run: 'panics_on_purpose' }],

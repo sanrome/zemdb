@@ -5,7 +5,9 @@
 //! a taken file for `create` and `open_read`). It renames an open file as the layer on the OPFS
 //! does: it closes the handle, moves the file and opens it again, and if it cannot open it again,
 //! the handle is dead. Its paths are virtual, mapped to a real directory, and nothing exists at
-//! them: an operation of the engine on its files that does not go through the layer fails.
+//! them: an operation of the engine on its files that does not go through the layer fails. It can
+//! also move a file as Safari moves one: a move of a file that another handle has open, or onto
+//! one, goes through, and is noted.
 
 use super::snapshot_with_rows;
 use super::support::*;
@@ -37,6 +39,9 @@ struct Handles {
     open: HashMap<PathBuf, usize>,
     refused: Vec<String>,
     opened: Vec<(PathBuf, &'static str)>,
+    /// Each move of a file that another handle has open, at the source or at the destination,
+    /// that the layer let go through as Safari does.
+    moved_open: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +56,10 @@ struct OpfsLikeFiles {
     /// the native layer, which fails one whose lock it cannot take for another reason than
     /// another handle.
     fail_staged_lock: Arc<AtomicBool>,
+    /// Moves a file as Safari 27.2 moves one: a move, by path or through the handle, of a file
+    /// that another handle has open goes through, and that handle follows the file (as a
+    /// descriptor of Unix does), and a move onto a file open replaces it.
+    moves_as_safari: Arc<AtomicBool>,
 }
 
 impl OpfsLikeFiles {
@@ -65,6 +74,7 @@ impl OpfsLikeFiles {
             handles: Arc::default(),
             fail_reopen: Arc::default(),
             fail_staged_lock: Arc::default(),
+            moves_as_safari: Arc::default(),
         }
     }
 
@@ -92,6 +102,21 @@ impl OpfsLikeFiles {
             let refusal = format!("NoModificationAllowedError: {what} {path:?}, open elsewhere");
             handles.refused.push(refusal.clone());
             return Err(FileTaken::error(refusal));
+        }
+        Ok(())
+    }
+
+    /// As [`refuse_if_open`](Self::refuse_if_open), for a move: where the layer moves as Safari
+    /// does, it lets the move go through, and notes it.
+    fn refuse_move_if_open(&self, what: &str, path: &Path, own: usize) -> io::Result<()> {
+        if !self.moves_as_safari.load(Ordering::SeqCst) {
+            return self.refuse_if_open(what, path, own);
+        }
+        let mut handles = self.handles();
+        if handles.open.get(path).copied().unwrap_or(0) > own {
+            handles
+                .moved_open
+                .push(format!("{what} {path:?}, open elsewhere"));
         }
         Ok(())
     }
@@ -198,8 +223,8 @@ impl RoomFiles for OpfsLikeFiles {
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.refuse_if_open("cannot move", from, 0)?;
-        self.refuse_if_open("cannot move to", to, 0)?;
+        self.refuse_move_if_open("cannot move", from, 0)?;
+        self.refuse_move_if_open("cannot move to", to, 0)?;
         self.native.rename(&self.real(from), &self.real(to)).await
     }
 
@@ -285,8 +310,9 @@ impl RoomFile for OpfsLikeFile {
     /// failed). If it cannot be opened again, the handle is dead.
     async fn rename(&mut self, to: &Path) -> io::Result<()> {
         self.native()?;
-        self.layer.refuse_if_open("cannot move", &self.path, 1)?;
-        self.layer.refuse_if_open("cannot move to", to, 0)?;
+        self.layer
+            .refuse_move_if_open("cannot move", &self.path, 1)?;
+        self.layer.refuse_move_if_open("cannot move to", to, 0)?;
         self.close();
         let layer = self.layer.clone();
         let moved = layer
@@ -847,4 +873,101 @@ async fn a_rollback_that_leaves_a_dead_handle_marks_the_room_failed() {
     let engine = reopen_on(engine, &layer, &room).await;
     assert_rows(&engine, &room, 6).await;
     assert_clean(engine, &layer, &room).await;
+}
+
+/// With a layer that moves a file as Safari 27.2 moves one (a move of a file that another handle
+/// has open goes through, and so does one onto a file open, which it replaces), the engine never
+/// asks for such a move. (a) Its cycle (compactions, an absorption that fails as it writes and as
+/// it renames its copy, the rollback of a rotation, a snapshot installed over a `.wal.compacting`
+/// left behind, a compaction cut while it stages its snapshot, and the recovery as it reopens)
+/// moves no file open, at the source or at the destination. (b) With a handle left open by another
+/// instance (as one of a terminated Worker that the browser has not released yet) on each file of
+/// the room that an opening reads or removes (`.snap`, `.wal.compacting`, `.wal.compacting.tmp`
+/// and a staged snapshot), the opening fails with the error of a taken file, which the client
+/// retries while it waits for the handles of the Worker that ended, with nothing moved and the
+/// files that hold data unchanged, and once it is released, it opens with every row. So what
+/// Safari moves that the other browsers refuse to is never reached.
+#[tokio::test]
+async fn the_engine_moves_no_open_file_also_with_a_layer_that_moves_it_as_safari_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = OpfsLikeFiles::new(dir.path());
+    layer.moves_as_safari.store(true, Ordering::SeqCst);
+    let room = RoomId::new("opfs-safari").unwrap();
+    let engine = open_on(&layer, &room).await;
+    let (snap_path, wal_path) = (engine.snap_file_path(&room), engine.wal_file_path(&room));
+
+    // (a) The cycle of the engine.
+    apply_range(&engine, &room, 1..=5).await;
+    engine.compact_room(&room).await.unwrap();
+    apply_range(&engine, &room, 6..=8).await;
+    fail_compaction_leaving_compacting_wal(&engine, &room).await;
+    apply_range(&engine, &room, 9..=10).await;
+    for point in ["compaction.absorb_write", "compaction.absorb_rename"] {
+        fail_point::arm(point, &wal_path);
+        assert!(engine.compact_room(&room).await.is_err(), "{point}");
+    }
+    engine.compact_room(&room).await.unwrap();
+    apply_range(&engine, &room, 11..=12).await;
+    fail_point::arm("compaction.rotate_open", &wal_path);
+    assert!(engine.compact_room(&room).await.is_err());
+    apply_range(&engine, &room, 13..=13).await;
+    fail_compaction_leaving_compacting_wal(&engine, &room).await;
+    let snapshot = snapshot_with_rows(&room, 1, 20).await;
+    let head = SequenceNumber::from(20u64);
+    engine
+        .apply_snapshot(&room, schema(), snapshot.into(), head)
+        .await
+        .unwrap();
+    apply_range(&engine, &room, 21..=21).await;
+    fail_point::arm("snapshot.stage_write", &snap_path);
+    assert!(engine.compact_room(&room).await.is_err());
+    let engine = reopen_on(engine, &layer, &room).await;
+    assert_rows(&engine, &room, 21).await;
+    engine.close_room(&room).await.unwrap();
+    drop(engine);
+    assert_eq!(layer.refused(), Vec::<String>::new());
+    assert_eq!(layer.handles().moved_open, Vec::<String>::new());
+
+    // (b) A handle left open on each file that an opening reads or removes.
+    let compacting = compacting_wal_path(&wal_path);
+    let absorbing = absorbing_wal_path(&wal_path);
+    let staged = snap_path.with_extension("snap.tmp.dead");
+    let data_dir = layer.real(&layer.virtual_root.join("data"));
+    let with_data = [&snap_path, &wal_path, &compacting].map(|path| layer.real(path));
+    let data = || {
+        file_contents(&data_dir)
+            .into_iter()
+            .filter(|(name, _)| with_data.iter().any(|path| path.ends_with(name)))
+            .collect::<Vec<_>>()
+    };
+    let mut last = 21;
+    for held in [&snap_path, &compacting, &absorbing, &staged] {
+        let engine = open_on(&layer, &room).await;
+        apply_range(&engine, &room, last + 1..=last + 2).await;
+        fail_compaction_leaving_compacting_wal(&engine, &room).await;
+        apply_range(&engine, &room, last + 3..=last + 3).await;
+        last += 3;
+        engine.close_room(&room).await.unwrap();
+        drop(engine);
+        for temporary in [&absorbing, &staged] {
+            let file = layer.create(temporary).await.unwrap();
+            file.write_at(0, b"partial".to_vec()).await.unwrap();
+        }
+        let before = data();
+        assert_eq!(before.len(), 3, "{before:?}");
+
+        let lingering = layer.open_read(held).await.unwrap();
+        let engine = engine_on(&layer);
+        let opened = engine.open_room(&room, schema()).await;
+        assert!(
+            matches!(&opened, Err(StorageError::Io(err)) if FileTaken::is(err)),
+            "{held:?}: {opened:?}"
+        );
+        drop(lingering);
+        assert_eq!(data(), before, "{held:?}");
+        engine.open_room(&room, schema()).await.unwrap();
+        assert_rows(&engine, &room, last).await;
+        engine.close_room(&room).await.unwrap();
+    }
+    assert_eq!(layer.handles().moved_open, Vec::<String>::new());
 }
