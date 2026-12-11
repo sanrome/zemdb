@@ -188,11 +188,18 @@ jobs:
       - name: The test server
         working-directory: tools/browser
         run: cargo build -p zemdb-browser-server
+      - name: The suites fetch and files, in Safari straight from the test server (without the proxy)
+        timeout-minutes: 12
+        continue-on-error: true
+        run: python3 spikes/fase4_5-s2/safari_setup.py direct tools/browser/target/debug/zemdb-browser-server tools/browser/www fetch files
       - name: The acceptance and the suites, in Safari
         timeout-minutes: 80
         run: |
           extra=""
-          if [ ! -f "$RUNNER_TEMP/s2-profile" ]; then extra="--converge private"; echo "no profile window: private windows only"; fi
+          if [ ! -f "$RUNNER_TEMP/s2-profile" ]; then
+            extra="--converge private"; ARGS=${ARGS/converge=3,/}
+            echo "no profile window: private windows only, and no converge (measured already)"
+          fi
           node spikes/fase4_5-s2/driver.mjs --browser safari \
             --server tools/browser/target/debug/zemdb-browser-server --www tools/browser/www $extra $ARGS
 

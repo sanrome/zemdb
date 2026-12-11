@@ -157,40 +157,92 @@ def file_menu():
     return top + ' | ' + (sub if rc2 == 0 else '')
 
 
+def settings_window():
+    """Safari > Settings…, as a person; the name of its window, or None."""
+    tell = 'tell application "System Events" to tell process "Safari"'
+    panes = ['General', 'Tabs', 'AutoFill', 'Passwords', 'Search', 'Security', 'Privacy', 'Websites', 'Profiles',
+             'Extensions', 'Advanced', 'Developer']
+    for item in ['Settings…', 'Settings...', 'Preferences…']:
+        osa('tell application "Safari" to activate\ndelay 0.5\n' + tell + f' to click menu item "{item}" of menu "Safari" of menu bar 1')
+        for _ in range(20):
+            time.sleep(0.5)
+            rc, out = sh(['osascript', '-e', tell + ' to return name of every window'], quiet=True)
+            names = [n.strip() for n in out.split(',')]
+            found = [n for n in names if n in panes]
+            if found:
+                print('settings window:', found[0], flush=True)
+                return found[0]
+    return None
+
+
 def profile():
     tell = 'tell application "System Events" to tell process "Safari"'
     sh(['open', '-a', 'Safari'])
     time.sleep(6)
-    print('FILE MENU before:', file_menu(), flush=True)
-    osa('tell application "Safari" to activate\ndelay 0.5\n' + tell + ' to keystroke "," using command down')
-    time.sleep(2)
-    osa(tell + ' to click button "Profiles" of toolbar 1 of front window')
-    time.sleep(1.5)
-    # Settings > Profiles > Start Using Profiles: a sheet with the name of the second profile.
-    print('start:', click('Start Using Profiles'), flush=True)
-    time.sleep(2)
-    osa(tell + ' to return {name, role} of every UI element of every sheet of every window', timeout=60)
-    rc, out = osa(tell + ' to return entire contents of sheet 1 of front window', timeout=60)
-    # The name: the first text field, typed as a person would.
-    print('name field:', osa(FIND % ('AXTextField', 'true', 'set focused of e to true'), timeout=60)[1], flush=True)
-    osa(tell + ' to keystroke "a" using command down')
-    osa(tell + ' to keystroke "S2"')
-    time.sleep(0.5)
-    for name in ['Create Profile', 'Create', 'Done', 'OK']:
-        res = click(name)
-        print(f'{name}:', res, flush=True)
-        if res.startswith('found'):
-            break
-    time.sleep(2)
-    osa(tell + ' to return name of every window')
-    osa(tell + ' to keystroke "w" using command down')
+    osa('tell application "Safari" to make new document')
     time.sleep(1)
+    print('FILE MENU before:', file_menu(), flush=True)
+    window = settings_window()
+    if window is not None:
+        osa(tell + f' to click button "Profiles" of toolbar 1 of window "{window}"')
+        time.sleep(1.5)
+        # Settings > Profiles > Start Using Profiles: then the name of the second profile.
+        print('start:', click('Start Using Profiles'), flush=True)
+        time.sleep(2)
+        rc, out = sh(['osascript', '-e', tell + ' to return entire contents of every window'], timeout=60, quiet=True)
+        print('UI after start:', out[:3000], flush=True)
+        print('name field:', osa(FIND % ('AXTextField', 'true', 'set focused of e to true'), timeout=60)[1], flush=True)
+        osa(tell + ' to keystroke "a" using command down')
+        osa(tell + ' to keystroke "S2"')
+        time.sleep(0.5)
+        for name in ['Create Profile', 'Create', 'Done', 'OK']:
+            res = click(name)
+            print(f'{name}:', res, flush=True)
+            if res.startswith('found'):
+                break
+        time.sleep(2)
+        rc, out = sh(['osascript', '-e', tell + ' to return entire contents of every window'], timeout=60, quiet=True)
+        print('UI after create:', out[:3000], flush=True)
+        osa(tell + ' to keystroke "w" using command down')
+        time.sleep(1)
     menu = file_menu()
     ok = 'New S2 Window' in menu
     print('PROFILE WINDOW:', 'available' if ok else 'NOT available', menu, flush=True)
     if ok and os.environ.get('S2_PROFILE_FLAG'):
         open(os.environ['S2_PROFILE_FLAG'], 'w').write('S2\n')
     quit_safari()
+
+
+def direct():
+    """python3 safari_setup.py direct <server> <www> <suites>...: each suite in Safari straight
+    from the test server (no proxy of the spike, no probe), read from the text of the tab."""
+    server, www, groups = sys.argv[2], sys.argv[3], sys.argv[4:]
+    proc = subprocess.Popen([server, '--www', www, '--port', '9801'], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print('server:', proc.stdout.readline().strip(), flush=True)
+    threading.Thread(target=lambda: [None for _ in proc.stdout], daemon=True).start()
+    try:
+        for suites in groups:
+            quit_safari()
+            url = f'http://127.0.0.1:9801/index.html?suites={suites}&run={os.urandom(8).hex()}'
+            sh(['open', '-a', 'Safari', url])
+            deadline, text = time.time() + 240, ''
+            while time.time() < deadline:
+                rc, text = sh(['osascript', '-e', 'tell application "Safari" to return text of current tab of front window'],
+                              timeout=20, quiet=True)
+                if 'PASS:' in text or 'FAIL at' in text:
+                    break
+                time.sleep(2)
+            print(f'DIRECT {suites} (Safari straight from the test server, without the proxy):', flush=True)
+            for line in text.splitlines():
+                print(f'DIRECT   {line[:600]}', flush=True)
+    finally:
+        quit_safari()
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def movecheck():
@@ -222,4 +274,4 @@ def shot(label):
 
 
 if __name__ == '__main__':
-    {'tcc': tcc, 'popups': popups, 'profile': profile, 'movecheck': movecheck}[sys.argv[1]]()
+    {'tcc': tcc, 'popups': popups, 'profile': profile, 'movecheck': movecheck, 'direct': direct}[sys.argv[1]]()

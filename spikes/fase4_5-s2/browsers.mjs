@@ -325,7 +325,13 @@ tell application "System Events" to tell process "Safari" to click menu item "${
   async secondProfile(url) {
     return this.windowBy(() => this.osa(`tell application "Safari" to activate
 delay 0.3
-tell application "System Events" to tell process "Safari" to click menu item "New S2 Window" of menu 1 of menu item "New Window" of menu "File" of menu bar 1`), url, 'profile');
+tell application "System Events" to tell process "Safari"
+  try
+    click menu item "New S2 Window" of menu 1 of menu item "New Window" of menu "File" of menu bar 1
+  on error
+    click menu item "New S2 Window" of menu "File" of menu bar 1
+  end try
+end tell`), url, 'profile');
   }
 
   async select(tab) {
