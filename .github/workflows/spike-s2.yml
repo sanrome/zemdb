@@ -1,0 +1,81 @@
+# Paso S2 of Fase 4.5: the acceptance page of the browser harness (DC44) in Safari and in the
+# Firefox of the runner, with the return from the bfcache. Spike code on the session branch only,
+# never merged to main. Which jobs run: the tags `[s2:<job>]` in the message of the pushed commit,
+# or the input `jobs` of a dispatch (names separated by spaces).
+name: spike-s2
+
+on:
+  push:
+    branches: [claude/awesome-clarke-qkzvn2]
+    paths: [spikes/fase4_5-s2/**, .github/workflows/spike-s2.yml]
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: jobs to run (probe-mac probe-linux probe-pwff safari firefox pwff webkit)
+        default: safari firefox
+      args:
+        description: extra arguments of the driver
+        default: ''
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  JOBS: ${{ format('{0} {1}', github.event.head_commit.message, inputs.jobs) }}
+
+jobs:
+  probe-mac:
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'probe-mac')
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe Safari
+        timeout-minutes: 20
+        run: python3 spikes/fase4_5-s2/probe/probe.py safari
+
+  probe-linux:
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'probe-linux')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q xdotool openbox x11-utils imagemagick >/dev/null
+      - name: Probe Firefox
+        timeout-minutes: 15
+        run: |
+          Xvfb :99 -screen 0 1280x900x24 >/dev/null 2>&1 &
+          export DISPLAY=:99
+          sleep 1
+          openbox >/dev/null 2>&1 &
+          sleep 1
+          python3 spikes/fase4_5-s2/probe/probe.py firefox --binary "$(readlink -f "$(which firefox)")"
+
+  probe-pwff:
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'probe-pwff')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tools/browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright install --with-deps firefox webkit
+      - name: The preferences of the Firefox of Playwright
+        run: |
+          set -x
+          ls ~/.cache/ms-playwright
+          dir=$(ls -d ~/.cache/ms-playwright/firefox-*/firefox | head -1)
+          ls -la "$dir" "$dir/defaults/pref" || true
+          grep -rn -i -E "bfcache|max_total_viewers|sessionhistory|fission" "$dir"/*.cfg "$dir"/defaults/pref/ 2>/dev/null | cut -c1-300 || true
+          mkdir -p "$RUNNER_TEMP/omni" && cd "$RUNNER_TEMP/omni"
+          unzip -q -o "$dir/omni.ja" 'chrome/juggler/*' 'juggler/*' 2>/dev/null || unzip -q -o "$dir/omni.ja" || true
+          grep -rn -i -E "bfcache|max_total_viewers|sessionhistory" . 2>/dev/null | grep -v -E "^\./(modules|actors)/.*Session" | cut -c1-300 | head -60 || true
+      - name: The bfcache of the browsers of Playwright, on two plain pages
+        run: |
+          xvfb-run -a node ../../spikes/fase4_5-s2/probe/pwff.mjs firefox
+          xvfb-run -a node ../../spikes/fase4_5-s2/probe/pwff.mjs webkit

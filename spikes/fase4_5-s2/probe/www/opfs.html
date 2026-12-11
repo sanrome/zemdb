@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>opfs probe</title><script src="rep.js"></script><p>OPFS probe</p>
+<script>
+  (async () => {
+    const ctx = new URLSearchParams(location.search).get('ctx');
+    try {
+      const est = await navigator.storage.estimate();
+      const root = await navigator.storage.getDirectory();
+      const names = [];
+      for await (const name of root.keys()) names.push(name);
+      await root.getFileHandle('ctx-' + ctx, { create: true });
+      rep({ kind: 'opfs-page', ok: true, quota: est.quota, before: names });
+    } catch (e) {
+      rep({ kind: 'opfs-page', ok: false, error: e.name + ': ' + e.message });
+    }
+    const w = new Worker('nested-inner.js');
+    w.onmessage = (e) => rep({ kind: 'opfs-worker', data: e.data });
+    w.postMessage('opfs');
+  })();
+</script>

@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>prerender A</title><script src="rep.js"></script><p>prerender probe A</p>
+<script type="speculationrules">{"prerender": [{"source": "list", "urls": ["prerender-b.html"]}]}</script>
+<script>
+  rep({ kind: 'speculation-support', supports: typeof HTMLScriptElement.supports === 'function' && HTMLScriptElement.supports('speculationrules') });
+  const ch = new BroadcastChannel('s2-pr');
+  ch.onmessage = (e) => rep({ kind: 'bc-received-in-a', data: e.data });
+  setTimeout(async () => {
+    const q = navigator.locks ? await navigator.locks.query() : null;
+    rep({ kind: 'locks-seen-from-a', held: q && q.held.map((l) => l.name), pending: q && q.pending.map((l) => l.name) });
+  }, 2500);
+</script>

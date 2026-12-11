@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>nested probe</title><script src="rep.js"></script><p>nested Worker probe</p>
+<script>
+  for (const type of ['classic', 'module']) {
+    const w = new Worker(type === 'module' ? 'nested-outer.mjs' : 'nested-outer.js', { type, name: 'outer-' + type });
+    w.onmessage = (e) => rep(Object.assign({ kind: 'nested', type }, e.data));
+    w.onerror = (e) => rep({ kind: 'nested', type, ok: false, error: 'outer error: ' + e.message });
+  }
+</script>

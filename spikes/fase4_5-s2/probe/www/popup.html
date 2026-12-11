@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8"><title>popup probe</title><script src="rep.js"></script>
+<p>popup probe</p>
+<script>
+  const w0 = window.open('popup-target.html?n=0', 'p0');
+  rep({ kind: 'open', how: 'sync', ok: w0 !== null });
+  setTimeout(() => {
+    const w1 = window.open('popup-target.html?n=1', 'p1');
+    rep({ kind: 'open', how: 'timeout', ok: w1 !== null });
+  }, 500);
+  (async () => {
+    await new Promise((r) => setTimeout(r, 1500));
+    await fetch('rep.js');
+    const w2 = window.open('popup-target.html?n=2', 'zemdb-harness-peer');
+    rep({ kind: 'open', how: 'after-fetch', ok: w2 !== null });
+  })();
+</script>

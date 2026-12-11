@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>prerender B</title><script src="rep.js"></script><p>prerender probe B</p>
+<script>
+  const w = new Worker('pr-worker.js');
+  w.onmessage = (e) => rep(Object.assign({ kind: 'pr-worker' }, e.data));
+  const ch = new BroadcastChannel('s2-pr');
+  ch.postMessage({ from: 'page-b', prerendering: document.prerendering, t: Date.now() });
+</script>
