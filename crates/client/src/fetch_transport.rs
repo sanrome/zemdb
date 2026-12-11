@@ -107,12 +107,15 @@ impl FetchTransportConfig {
 /// until the headers of its response, sending its body included, and then between two blocks of
 /// its body, set again with each block. A request whose caller stops waiting (a task cut, a write
 /// past its deadline, a shutdown) is aborted, as is one whose response does not end, which closes
-/// its connection over HTTP/1.1. A response is read from its `ReadableStream`, block by block, up
-/// to the largest frame: one that announces more by its `Content-Length` fails without reading
-/// its body, and one that brings more fails once a block passes the limit, before that block is
-/// copied, and is aborted. A redirect is not followed: the browser gives it without its status or
-/// its body, which the client takes as a response that is not a frame, as it takes the body of a
-/// redirect in native.
+/// its connection over HTTP/1.1. Until then the transport holds the `Request` and the `Response` of
+/// its `fetch`: in WebKit (Safari), aborting does not reach a `fetch` whose `Request` the collector
+/// took, and the request goes on, with its connection (a response too long comes whole, and an
+/// event stream stays open until the server ends it). A response is read from its
+/// `ReadableStream`, block by block, up to the largest frame: one that announces more by its
+/// `Content-Length` fails without reading its body, and one that brings more fails once a block
+/// passes the limit, before that block is copied, and is aborted. A redirect is not followed: the
+/// browser gives it without its status or its body, which the client takes as a response that is
+/// not a frame, as it takes the body of a redirect in native.
 ///
 /// An event stream is a `GET` of `/rooms/{room_id}/events` with `fetch` too, with its token in the
 /// header, never in the URL; an open one has no timeout, and its body comes as it arrives, in
@@ -154,7 +157,11 @@ impl FetchTransport {
     ) -> Result<(Response, Aborting), TransportError> {
         let failed =
             |err| TransportError(format!("The request to {url} failed: {}", describe(&err)));
-        let aborting = Aborting(AbortController::new().map_err(failed)?);
+        let mut aborting = Aborting {
+            controller: AbortController::new().map_err(failed)?,
+            request: None,
+            response: None,
+        };
         let headers = Headers::new().map_err(failed)?;
         headers
             .set("authorization", &format!("Bearer {token}"))
@@ -164,7 +171,7 @@ impl FetchTransport {
         init.set_credentials(RequestCredentials::Omit);
         init.set_cache(RequestCache::NoStore);
         init.set_redirect(RequestRedirect::Manual);
-        init.set_signal(Some(&aborting.0.signal()));
+        init.set_signal(Some(&aborting.controller.signal()));
         match body {
             Some(body) => {
                 headers
@@ -178,8 +185,10 @@ impl FetchTransport {
         let request = Request::new_with_str_and_init(url, &init).map_err(failed)?;
         drop(init);
         let response = JsFuture::from(fetch(&request).map_err(failed)?);
+        aborting.request = Some(request);
         let response = rt::timeout(self.idle_timeout, response).await;
         let response = response.map_err(|_| self.stalled(url))?.map_err(failed)?;
+        aborting.response = Some(response.clone().unchecked_into());
         Ok((response.unchecked_into(), aborting))
     }
 
@@ -294,11 +303,23 @@ fn blocks(stream: Open) -> EventBlocks {
 /// Aborts its request once dropped: a request whose caller stopped waiting, that went past its
 /// timeout or whose response was too long, and an event stream that ended or was dropped. Once the
 /// response was read whole, it changes nothing.
-struct Aborting(AbortController);
+///
+/// Until then it holds the `Request` and the `Response` of its `fetch`, besides the controller of
+/// the abort. `fetch` makes a request of its own out of the `Request`, whose signal follows that of
+/// the `Request`, which follows that of the controller: WebKit (Safari) keeps that tie only while
+/// the `Request` lives, so once the collector took it, aborting would not reach the `fetch`, and
+/// the request would go on, with its connection. The `Response` is held too, which an event stream
+/// would otherwise let go while its body is read. Holding them costs no memory: the body of the
+/// `Request` went to the `fetch`, and that of the `Response` is the one being read.
+struct Aborting {
+    controller: AbortController,
+    request: Option<Request>,
+    response: Option<Response>,
+}
 
 impl Drop for Aborting {
     fn drop(&mut self) {
-        self.0.abort();
+        self.controller.abort();
     }
 }
 
