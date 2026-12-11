@@ -291,6 +291,9 @@ export const suites = {
   b2_streams: [{ run: 'review_b2_streams' }],
   b2_seven: [{ run: 'review_b2_seven' }],
   b2_limits: [{ run: 'review_b2_limits' }],
+  // Tercera ronda: si WebKit deja de oír el aborto de un `fetch` cuyo `Request` o `Response` se recolectó.
+  b3_request: [{ run: 'review_b3_request' }],
+  b3_starve: [{ run: 'review_b3_starve' }],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],
   panics: [{ run: 'panics_on_purpose' }],
