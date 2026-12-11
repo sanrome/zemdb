@@ -84,7 +84,7 @@ jobs:
   # The harness as the job `browser` of ci.yml builds it: the steps in wasm32 bound with the
   # wasm-bindgen of the lock, and the test server; for the jobs on Linux, and the wasm for Safari.
   build:
-    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'ff-real') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'safari') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-firefox') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-webkit') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-ff-log')
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'ff-real') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'safari') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-firefox') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-webkit') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-ff-log') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'wk-suites')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     defaults:
