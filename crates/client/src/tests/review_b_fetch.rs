@@ -49,7 +49,7 @@ fn open(transport: &FetchTransport, response: &Response) -> (EventBlocks, web_sy
         reader: reader(&response.body().unwrap()),
         rest: None,
         url: "el stream del test".to_string(),
-        _aborting: Aborting(controller, Vec::new()),
+        _aborting: Aborting(controller),
         _slot: Slot::take(&transport.streams),
     };
     (blocks(stream), signal)

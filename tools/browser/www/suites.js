@@ -294,6 +294,16 @@ export const suites = {
   // Tercera ronda: si WebKit deja de oír el aborto de un `fetch` cuyo `Request` o `Response` se recolectó.
   b3_request: [{ run: 'review_b3_request' }],
   b3_starve: [{ run: 'review_b3_starve' }],
+  // Un paso de `fetch` solo, y los que siguen a `fetch_limits`, para comparar WebKit con y sin el cambio.
+  dropped_only: [{ run: 'fetch_dropped' }],
+  fetch_rest: [
+    { run: 'fetch_timeouts' },
+    { run: 'fetch_dropped' },
+    { run: 'fetch_stream' },
+    { run: 'fetch_refusals' },
+    { run: 'fetch_permits_syncs' },
+    { run: 'fetch_permits_uploads' },
+  ],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],
   panics: [{ run: 'panics_on_purpose' }],

@@ -154,7 +154,7 @@ impl FetchTransport {
     ) -> Result<(Response, Aborting), TransportError> {
         let failed =
             |err| TransportError(format!("The request to {url} failed: {}", describe(&err)));
-        let mut aborting = Aborting(AbortController::new().map_err(failed)?, Vec::new());
+        let aborting = Aborting(AbortController::new().map_err(failed)?);
         let headers = Headers::new().map_err(failed)?;
         headers
             .set("authorization", &format!("Bearer {token}"))
@@ -178,12 +178,8 @@ impl FetchTransport {
         let request = Request::new_with_str_and_init(url, &init).map_err(failed)?;
         drop(init);
         let response = JsFuture::from(fetch(&request).map_err(failed)?);
-        // ARREGLO PROPUESTO (revisión de cierre de 4.5, revisor `b`, ronda 3): el guard retiene el
-        // `Request` y el `Response` del `fetch` hasta abortarlo.
-        aborting.1.push(request.into());
         let response = rt::timeout(self.idle_timeout, response).await;
         let response = response.map_err(|_| self.stalled(url))?.map_err(failed)?;
-        aborting.1.push(response.clone());
         Ok((response.unchecked_into(), aborting))
     }
 
@@ -297,10 +293,8 @@ fn blocks(stream: Open) -> EventBlocks {
 
 /// Aborts its request once dropped: a request whose caller stopped waiting, that went past its
 /// timeout or whose response was too long, and an event stream that ended or was dropped. Once the
-/// response was read whole, it changes nothing. Until then it holds the `Request` and the
-/// `Response` of its `fetch`: WebKit (Safari) lets the abort of a `fetch` of a `Request` go
-/// unheard once they are collected, and the request goes on (the review of 4.5, S2).
-struct Aborting(AbortController, Vec<JsValue>);
+/// response was read whole, it changes nothing.
+struct Aborting(AbortController);
 
 impl Drop for Aborting {
     fn drop(&mut self) {
