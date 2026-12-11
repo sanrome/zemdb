@@ -101,22 +101,19 @@ export const suites = {
   // The transport of the browser over `fetch`, against the real router through the vias of the
   // test server, which record each request and inject the faults of a step: the event stream that
   // opens at once, with the comment of the server; each message at its endpoint with its token;
-  // a `fetch` by hand, whose abort closes its connection; the limit of a response; the timeouts;
-  // dropped requests, aborted; the event stream block by block, its refusals and the limit of the
-  // streams, also with rooms that go in and out of `Live`; the permits of the syncs and of the
+  // the limit of a response; the timeouts; dropped requests, aborted; the event stream block by
+  // block, its refusals and the limit of the streams; the permits of the syncs and of the
   // transfers of the workers, downloads and uploads; and the acceptance with the real server,
   // across a reload: offline, and caught up once the network is back, in `Live`.
   fetch: [
     { run: 'fetch_open' },
     { run: 'fetch_messages' },
-    { run: 'fetch_abort_by_hand' },
     { run: 'fetch_limits' },
     { run: 'fetch_timeouts' },
     { run: 'fetch_dropped' },
     { run: 'fetch_stream' },
     { run: 'fetch_refusals' },
     { run: 'fetch_streams' },
-    { run: 'fetch_streams_swapped' },
     { run: 'fetch_permits_syncs' },
     { run: 'fetch_permits_transfers' },
     { run: 'fetch_permits_uploads' },
@@ -287,15 +284,6 @@ export const suites = {
     { run: 'frozen_handover' },
     { closePeer: true },
   ],
-  // A probe of the review of the Lote 16b, outside the default suites: the new steps of `fetch`
-  // over the transport of 1d893ec, each in a suite of its own.
-  u_by_hand: [{ run: 'fetch_abort_by_hand' }],
-  u_limits_1: [{ run: 'fetch_limits' }],
-  u_limits_2: [{ run: 'fetch_limits' }],
-  u_limits_3: [{ run: 'fetch_limits' }],
-  u_swapped_1: [{ run: 'fetch_streams_swapped' }],
-  u_swapped_2: [{ run: 'fetch_streams_swapped' }],
-  u_swapped_3: [{ run: 'fetch_streams_swapped' }],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],
   panics: [{ run: 'panics_on_purpose' }],

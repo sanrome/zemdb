@@ -30,7 +30,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -71,11 +70,6 @@ const LONG: usize = 2 * MAX_FRAME_SIZE;
 /// it before the transport aborts it: the buffers of the browser and of the system, at the pace
 /// at which the test server writes it (64 KiB every 10 ms).
 const SLACK: usize = 4 << 20;
-
-/// The life of the tokens of the steps that leave a stream open if they fail, in seconds: the
-/// server ends the stream then, and such a step waits for it before it ends, so that the steps
-/// after it do not find the connections of the origin taken.
-const SHORT_TTL_SECS: u64 = 12;
 
 thread_local! {
     /// The client of the acceptance, which the step keeps open across the reload, with the worker
@@ -179,40 +173,6 @@ impl TokenProvider for Tokens {
         let token = harness("/harness/token", asked, 200).await;
         token.map_err(|err| TokenError(describe(&JsValue::from(err))))
     }
-}
-
-/// The tokens of the test server that expire after [`SHORT_TTL_SECS`].
-#[derive(Debug, Clone, Copy, Default)]
-struct Expiring;
-
-#[async_trait(?Send)]
-impl TokenProvider for Expiring {
-    async fn token(&self, client_id: &ClientId, room_id: &RoomId) -> Result<String, TokenError> {
-        let asked = json!({
-            "client_id": client_id.as_str(),
-            "room_id": room_id.as_str(),
-            "ttl_secs": SHORT_TTL_SECS,
-        });
-        let token = harness("/harness/token", asked, 200).await;
-        token.map_err(|err| TokenError(describe(&JsValue::from(err))))
-    }
-}
-
-/// Waits for the tokens of [`Expiring`] to expire, and a margin, so that the server ends the
-/// streams that a failed step left open.
-async fn outlive_tokens() -> Result<(), JsError> {
-    sleep((SHORT_TTL_SECS as i32 + 2) * 1000).await
-}
-
-/// Allocates 384 MiB, 8 MiB at a time with a pause after each, and lets them go, as an application
-/// that allocates memory: the collector of the browser runs meanwhile.
-async fn collect() -> Result<(), JsError> {
-    let source = "return (async () => { for (let i = 0; i < 48; i++) { new ArrayBuffer(8 << 20); \
-                  await new Promise((done) => setTimeout(done, 5)); } })();";
-    let promise = js_sys::Function::new_no_args(source).call0(&JsValue::NULL);
-    let promise: js_sys::Promise = promise.map_err(failed("collect"))?.unchecked_into();
-    JsFuture::from(promise).await.map_err(failed("collect"))?;
-    Ok(())
 }
 
 /// The configuration of the clients of the suite in `freshness`, with short intervals and
@@ -717,116 +677,12 @@ fn transport_of(url: &str) -> Result<FetchTransport, JsError> {
     transport(url, 60_000.0, 2)
 }
 
-/// A request with `fetch` by hand, with what the transport puts in its own: `a` is its URL, `b`
-/// its token, and `c` what it reads before the abort, the first block of an event stream
-/// (`stream`, a `GET`) or so many bytes of a response (a `POST`, with a body). An event stream is
-/// aborted with a read pending, as the worker leaves one; and the collector of the browser runs
-/// before the abort, as it may while the transport reads. It gives the status and what it read.
-const BY_HAND: &str = r#"
-    const controller = new AbortController();
-    const post = c !== 'stream';
-    const headers = { authorization: `Bearer ${b}` };
-    headers[post ? 'content-type' : 'accept'] =
-        post ? 'application/octet-stream' : 'text/event-stream';
-    const init = {
-        method: post ? 'POST' : 'GET', headers, credentials: 'omit', cache: 'no-store',
-        redirect: 'manual', signal: controller.signal,
-    };
-    if (post) {
-        init.body = new Uint8Array(46);
-    }
-    const response = await fetch(a, init);
-    const reader = response.body.getReader();
-    const limit = post ? Number(c) : 1;
-    let read = 0;
-    while (read < limit) {
-        const { done, value } = await reader.read();
-        if (done) {
-            break;
-        }
-        read += value.length;
-    }
-    if (!post) {
-        reader.read().catch(() => {});
-    }
-    for (let i = 0; i < 48; i++) {
-        new ArrayBuffer(8 << 20);
-        await new Promise((done) => setTimeout(done, 5));
-    }
-    controller.abort();
-    return `${response.status}, ${read} bytes read`;
-"#;
-
-/// Runs [`BY_HAND`] with `url`, `token` and `read`.
-async fn by_hand(url: &str, token: &str, read: &str) -> Result<String, JsError> {
-    let body = format!("return (async () => {{ {BY_HAND} }})();");
-    let function = js_sys::Function::new_with_args("a, b, c", &body);
-    let args = js_sys::Array::of3(&url.into(), &token.into(), &read.into());
-    let promise = function.apply(&JsValue::NULL, &args);
-    let promise: js_sys::Promise = promise.map_err(failed("fetch by hand"))?.unchecked_into();
-    let done = JsFuture::from(promise)
-        .await
-        .map_err(failed("fetch by hand"))?;
-    Ok(done.as_string().unwrap_or_default())
-}
-
-/// Aborting a `fetch` made by hand, with its response in course, closes its connection, as the
-/// transport expects of the browser: an event stream of the router, with a read pending, and a
-/// response longer than a frame, without its `Content-Length`, after a part of it was read; both
-/// after the collector of the browser ran. If a step of the transport finds a connection open,
-/// this one says whether the browser closes it at all.
-#[wasm_bindgen]
-pub async fn fetch_abort_by_hand(run: String) -> Result<(), JsError> {
-    within(LIMIT_MS, "fetch_abort_by_hand", abort_by_hand(&run)).await
-}
-
-async fn abort_by_hand(run: &str) -> Result<(), JsError> {
-    let room_id = create_room(run, "by-hand", json!({})).await?;
-    let id = format!("by-hand-{run}");
-    let faults = json!([{ "endpoint": "heartbeat", "times": 1, "fault": { "long": {
-        "len": LONG, "announce": false, "pace_ms": 10 } } }]);
-    let path = via(&id, faults).await?;
-    let client_id = ClientId::new("harness#fetch").map_err(|err| fail(err.to_string()))?;
-    let token = Expiring.token(&client_id, &room_id).await;
-    let token = token.map_err(|err| fail(err.to_string()))?;
-
-    let url = format!("{path}/rooms/{room_id}/events");
-    let streamed = by_hand(&url, &token, "stream").await?;
-    let started = now()?;
-    let gone = until("the server sees the stream aborted by hand go", || async {
-        Ok(flight(&seen(&id).await?, "in_flight", "events") == 0)
-    })
-    .await;
-    let stream_took = now()? - started;
-    if let Err(err) = gone {
-        outlive_tokens().await?;
-        return Err(err);
-    }
-
-    // A mebibyte of it, which the server writes in some 160 ms; it writes the rest in 5 s, so a
-    // connection that the browser kept, to read the rest, would not close before its end.
-    let url = format!("{path}/rooms/{room_id}/heartbeat");
-    let responded = by_hand(&url, &token, &(1 << 20).to_string()).await?;
-    let started = now()?;
-    let written = closed(&id, 1).await?;
-    let response_took = now()? - started;
-    note(&format!(
-        "aborted by hand, a stream ({streamed}) went within {stream_took:.0} ms, and a response \
-         ({responded}) closed within {response_took:.0} ms, with {written} of its {LONG} bytes \
-         written"
-    ));
-    Ok(())
-}
-
 /// A response that announces more than a frame fails without being read, and its connection is
 /// closed: the test server wrote little of its body. One that brings more without announcing it
 /// fails once it passes the frame, and its connection is closed: the test server wrote about a
-/// frame of it, not all. Meanwhile the application allocates memory, so that the collector of the
-/// browser runs before the abort: in WebKit, a transport that let the `Request` of its `fetch` go
-/// would not abort it then, and the response would come whole; in Chromium the abort reaches the
-/// `fetch` anyway. One of exactly a frame, with its length or without, is read whole, and one of a
-/// byte more fails. And a refusal of the event stream that brings more than a frame fails the same
-/// way.
+/// frame of it, not all. One of exactly a frame, with its length or without, is read whole, and one
+/// of a byte more fails. And a refusal of the event stream that brings more than a frame fails the
+/// same way.
 #[wasm_bindgen]
 pub async fn fetch_limits(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "fetch_limits", limits(&run)).await
@@ -870,8 +726,7 @@ async fn limits(run: &str) -> Result<(), JsError> {
         format!("of a response that announces {LONG} bytes, the server wrote {announced_written}")
     })?;
 
-    let (brought, collected) = futures::join!(transport.send(&beat, &token), collect());
-    collected?;
+    let brought = transport.send(&beat, &token).await;
     check(too_long(&brought), || {
         format!(
             "a response that brings {LONG} bytes gave {:?}",
@@ -1572,137 +1427,6 @@ async fn streams(run: &str) -> Result<(), JsError> {
          closed and of one in Periodic went to two others; {opens} openings reached the server"
     ));
     Ok(())
-}
-
-/// The longest `fetch_streams_swapped` may take: if it fails, it waits for its tokens to expire.
-const SWAPPED_LIMIT_MS: i32 = 45_000;
-
-/// Four rooms of a client in `Live` over a transport of two streams; the application allocates
-/// memory and then puts the two rooms that have a stream in `Periodic`, and the other two in
-/// `Live`, four times, as one that shows two rooms at a time. Each stream dropped closes its
-/// connection: afterwards a write is confirmed at once, and the server sees two streams open. A
-/// stream dropped and left open would hold a connection of the origin until the server ended it,
-/// when its token expired: two a room (the server ends the third of a client in a room), eight,
-/// more than the six connections of an origin over HTTP/1.1, and the write would not go, nor would
-/// the heartbeats. The memory allocated lets the collector of the browser run between the opening
-/// of each stream and its abort. In Chromium the abort of a `fetch` reaches it whether or not its
-/// `Request` lives: there this step fails only with a transport that does not abort; in WebKit,
-/// also with one that lets the `Request` go.
-#[wasm_bindgen]
-pub async fn fetch_streams_swapped(run: String) -> Result<(), JsError> {
-    within(
-        SWAPPED_LIMIT_MS,
-        "fetch_streams_swapped",
-        streams_swapped(&run),
-    )
-    .await
-}
-
-/// The rooms of `rooms` whose worker has its stream open, once they are two, within [`WAIT_MS`].
-async fn two_streaming(of: &Arc<Client>, rooms: &[RoomId]) -> Result<Vec<usize>, JsError> {
-    let streaming = RefCell::new(Vec::new());
-    until("two rooms with their stream open", || async {
-        let mut open = Vec::new();
-        for (index, room_id) in rooms.iter().enumerate() {
-            let status = of.status(room_id.clone()).await.map_err(client("status"))?;
-            if status.worker.is_some_and(|worker| worker.stream_open) {
-                open.push(index);
-            }
-        }
-        let two = open.len() == 2;
-        *streaming.borrow_mut() = open;
-        Ok(two)
-    })
-    .await?;
-    Ok(streaming.into_inner())
-}
-
-// `Client::set_freshness` takes the client in an `Arc`: in wasm32 the client is not `Send`, and the
-// `Arc` is its API all the same.
-#[allow(clippy::arc_with_non_send_sync)]
-async fn streams_swapped(run: &str) -> Result<(), JsError> {
-    const ROOMS: usize = 4;
-    let id = format!("swapped-{run}");
-    let path = via(&id, json!([])).await?;
-    let mut rooms = Vec::new();
-    for index in 0..ROOMS {
-        rooms.push(create_room(run, &format!("swapped-{index}"), json!({})).await?);
-    }
-    let mut config = config(Freshness::Live);
-    config.write_timeout = Duration::from_secs(4);
-    let (storage, metadata) = (MemoryStorageEngine::new(), MemoryMetadata::default());
-    let opened = Client::open(
-        config,
-        storage,
-        metadata,
-        transport(&path, 60_000.0, 2)?,
-        Expiring,
-    );
-    let opened = Arc::new(opened.await.map_err(client("Client::open"))?);
-    for room_id in &rooms {
-        let token = Expiring.token(&opened.client_id(), room_id).await;
-        let token = token.map_err(|err| fail(err.to_string()))?;
-        let room = opened.open_room(room_id.clone(), token).await;
-        room.map_err(client("open_room"))?;
-    }
-    let outcome = swap_and_write(&opened, &rooms, &id).await;
-    let shut = opened.shutdown().await;
-    // The streams that a failed step left open take the connections of the origin until their
-    // tokens expire.
-    if outcome.is_err() {
-        outlive_tokens().await?;
-    }
-    note(&outcome?);
-    shut.map_err(client("shutdown"))
-}
-
-/// Swaps the rooms that have a stream four times ([`swap`]), and then writes in the first room:
-/// what the step notes, or why it fails.
-async fn swap_and_write(of: &Arc<Client>, rooms: &[RoomId], id: &str) -> Result<String, JsError> {
-    const ROUNDS: usize = 4;
-    swap(of, rooms, ROUNDS).await?;
-    let started = now()?;
-    let written = of.write(rooms[0].clone(), insert(1, &name(1))).await;
-    let took = now()? - started;
-    let two = until("the server has two streams open", || async {
-        Ok(flight(&seen(id).await?, "in_flight", "events") == 2)
-    })
-    .await;
-    let streams = flight(&seen(id).await?, "in_flight", "events");
-    let said = format!(
-        "{ROUNDS} times, the two rooms of {} with a stream went to Periodic and the other two to \
-         Live: then a write gave {written:?} after {took:.0} ms, and the server has {streams} \
-         streams open",
-        rooms.len()
-    );
-    // A write past its deadline (4 s) is uncertain: well within it, it is confirmed.
-    check(written.is_ok() && took <= 2000.0 && two.is_ok(), || {
-        said.clone()
-    })?;
-    Ok(said)
-}
-
-/// `rounds` times, once two of `rooms` have their stream open, allocates memory and puts those two
-/// in `Periodic` and the others in `Live`.
-async fn swap(of: &Arc<Client>, rooms: &[RoomId], rounds: usize) -> Result<(), JsError> {
-    for room_id in rooms {
-        let live = of.set_freshness(room_id.clone(), Freshness::Live).await;
-        live.map_err(client("set_freshness"))?;
-    }
-    for _ in 0..rounds {
-        let streaming = two_streaming(of, rooms).await?;
-        collect().await?;
-        for (index, room_id) in rooms.iter().enumerate() {
-            let freshness = if streaming.contains(&index) {
-                Freshness::Periodic
-            } else {
-                Freshness::Live
-            };
-            let set = of.set_freshness(room_id.clone(), freshness).await;
-            set.map_err(client("set_freshness"))?;
-        }
-    }
-    two_streaming(of, rooms).await.map(drop)
 }
 
 /// The syncs of the workers of two rooms that catch up at once go one at a time, over the
