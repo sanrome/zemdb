@@ -270,6 +270,12 @@ jobs:
               --back script --ff-prefs '{"fission.bfcacheInParent":true}' --moz-log "$RUNNER_TEMP/moz$i/bf" 2>&1 \
               | grep -v '^\[server\]' | cut -c1-400 || true
           done
+      - name: The preferences of Firefox about the bfcache and the Web Locks (names in libxul)
+        run: |
+          for lib in ~/.cache/ms-playwright/firefox-*/firefox/libxul.so /usr/lib/firefox/libxul.so; do
+            echo "== $lib"
+            strings "$lib" | grep -E '^[a-z_]+(\.[a-zA-Z0-9_]+)+$' | grep -i -E 'bfcache|weblock|web_lock|max_total_viewers' | sort -u
+          done
       - name: Tools for the Firefox of the runner
         run: sudo apt-get update -q && sudo apt-get install -y -q xdotool openbox x11-utils imagemagick >/dev/null
       - name: The pair pagehide in the Firefox of the runner, with the log of its bfcache
