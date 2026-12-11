@@ -169,7 +169,7 @@ async function run() {
       headless: !options.headed, executablePath,
       firefoxUserPrefs: options.browser === 'firefox' ? options.ffPrefs : undefined,
       // With --moz-log <file>: the log of Firefox on its bfcache (why a page is not kept in it).
-      env: options.mozLog === null ? undefined : { ...process.env, MOZ_LOG: 'SHIPBFCache:5,BFCache:5,timestamp', MOZ_LOG_FILE: options.mozLog },
+      env: options.mozLog === null ? undefined : { ...process.env, MOZ_LOG: 'SHIPBFCache:5,BFCache:5,timestamp', MOZ_LOG_FILE: options.mozLog, MOZ_DISABLE_CONTENT_SANDBOX: '1' },
     });
     console.log(`launched with firefoxUserPrefs ${JSON.stringify(options.ffPrefs)}, back by ${options.back}`);
     console.log(`${options.browser} ${browser.version()}, test server at ${server.url}`);
@@ -271,8 +271,10 @@ function printMozLog(base) {
   for (const file of readdirSync(dir).filter((f) => f.startsWith(name)).sort()) {
     const lines = readFileSync(join(dir, file), 'utf8').split('\n').filter((line) => line.trim() !== '');
     console.log(`[moz-log] ${file}: ${lines.length} lines`);
-    const about = lines.filter((line) => /bfcache|AllowedInBFCache|\* |blocked|unload/i.test(line));
-    for (const line of (about.length > 0 ? about : lines).slice(0, 200)) {
+    // The pages of the harness, and the checks of the parent; not the requests of each load group.
+    const about = lines.filter((line) => /127\.0\.0\.1|AllowedInBFCache|Checking|\s\*\s/.test(line)
+      && !/Adding request|Removing request|Loadgroup/.test(line));
+    for (const line of about.slice(0, 250)) {
       console.log(`[moz-log] ${line.slice(0, 300)}`);
     }
   }

@@ -38,7 +38,7 @@ export async function screenshot(label) {
   }
   try {
     const data = readFileSync(png).toString('base64');
-    console.log(`SCREENSHOT ${label} BEGIN`);
+    console.log(`SCREENSHOT ${label} BEGIN (taken because a page gave no result in time, or the driver failed)`);
     for (let i = 0; i < data.length; i += 4000) {
       console.log(data.slice(i, i + 4000));
     }

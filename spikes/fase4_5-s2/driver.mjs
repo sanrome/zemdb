@@ -124,7 +124,9 @@ async function accept(b, i) {
   say(`S2 accept #${i}: the second page (pop-up) loaded ${peer.length} time(s), hasOpener=${peer.map((e) => e.hasOpener)}; ${((Date.now() - started) / 1000).toFixed(1)} s`);
   if (res?.status !== 'pass') {
     dumpPage(url, from);
-    await screenshot(`accept-${i}`);
+    if (res === null) {
+      await screenshot(`accept-${i}`);
+    }
   }
   summary.push({ scenario: 'accept', i, status: res?.status ?? 'none', steps: res?.results.length ?? 0, failed: res?.failed ?? null });
 }
@@ -157,7 +159,9 @@ async function converge(b, i, second) {
   }
   if (results.length < 2 || results.some((e) => e.status !== 'pass')) {
     dumpPage(url, from);
-    await screenshot(`converge-${i}`);
+    if (results.length < 2) {
+      await screenshot(`converge-${i}`);
+    }
   }
   summary.push({ scenario: `converge-${second}`, i, status: results.map((e) => e.status), failed: results.map((e) => e.result?.failed ?? null) });
 }
@@ -225,7 +229,9 @@ async function pagehide(b, i) {
   if (trip.leader !== 'pass' || trip.follower !== 'pass') {
     dumpPage(leadUrl, from);
     dumpPage(followUrl, from);
-    await screenshot(`pagehide-${i}`);
+    if (leadRes === null || followRes === null) {
+      await screenshot(`pagehide-${i}`);
+    }
   }
   summary.push({ scenario: 'pagehide', ...trip });
 }
@@ -251,7 +257,9 @@ async function suites(b, i) {
     say(`S2 suites #${i}: ${((Date.now() - started) / 1000).toFixed(0)} s`);
     if (res?.status !== 'pass') {
       dumpPage(url, from);
-      await screenshot(`suites-${i}`);
+      if (res === null) {
+        await screenshot(`suites-${i}`);
+      }
     }
     summary.push({ scenario: 'suites', i, group: label, status: res?.status ?? 'none', steps: res?.results.length ?? 0, ok: res?.results.filter((s) => s.ok).length ?? 0, failed: res?.failed ?? null, s: Math.round((Date.now() - started) / 1000) });
   }

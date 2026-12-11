@@ -190,8 +190,6 @@ def profile():
     print('PROFILE WINDOW:', 'available' if ok else 'NOT available', menu, flush=True)
     if ok and os.environ.get('S2_PROFILE_FLAG'):
         open(os.environ['S2_PROFILE_FLAG'], 'w').write('S2\n')
-    if not ok:
-        shot('profile')
     quit_safari()
 
 
