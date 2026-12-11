@@ -35,7 +35,7 @@
 // checks the runner itself: a run of each of the suites `fails`, `fails_in_peer` and `panics`,
 // whose step fails or panics on purpose, has to fail, naming the step and giving its error.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -106,6 +106,7 @@ function parseArgs(args) {
     ffPrefs: {},
     back: 'goBack',
     persistent: null,
+    mozLog: null,
   };
   for (let i = 0; i < args.length; i += 1) {
     const value = () => {
@@ -125,6 +126,7 @@ function parseArgs(args) {
       case '--ff-prefs': options.ffPrefs = JSON.parse(value()); break;
       case '--back': options.back = value(); break;
       case '--persistent': options.persistent = value(); break;
+      case '--moz-log': options.mozLog = value(); break;
       default: usage(`unknown argument ${args[i]}`);
     }
   }
@@ -166,6 +168,8 @@ async function run() {
     browser = await playwright[options.browser].launch({
       headless: !options.headed, executablePath,
       firefoxUserPrefs: options.browser === 'firefox' ? options.ffPrefs : undefined,
+      // With --moz-log <file>: the log of Firefox on its bfcache (why a page is not kept in it).
+      env: options.mozLog === null ? undefined : { ...process.env, MOZ_LOG: 'BFCache:5,timestamp', MOZ_LOG_FILE: options.mozLog },
     });
     console.log(`launched with firefoxUserPrefs ${JSON.stringify(options.ffPrefs)}, back by ${options.back}`);
     console.log(`${options.browser} ${browser.version()}, test server at ${server.url}`);
@@ -223,6 +227,9 @@ async function run() {
     }
   } finally {
     await browser?.close();
+    if (options.mozLog !== null) {
+      printMozLog(options.mozLog);
+    }
     proxy.close();
     if (!(await server.stop())) {
       failed = true;
@@ -253,6 +260,20 @@ async function runPair(browser, name, url, runId) {
       passed &&= result.status === 'pass';
     }
     return passed;
+  }
+}
+
+// The lines of the log of Firefox (MOZ_LOG, every process) that say whether a page went to the
+// bfcache, and why not.
+function printMozLog(base) {
+  const dir = base.slice(0, base.lastIndexOf('/'));
+  const name = base.slice(base.lastIndexOf('/') + 1);
+  for (const file of readdirSync(dir).filter((f) => f.startsWith(name)).sort()) {
+    const lines = readFileSync(join(dir, file), 'utf8').split('\n').filter((line) => line.trim() !== '');
+    console.log(`[moz-log] ${file}: ${lines.length} lines`);
+    for (const line of lines.slice(0, 150)) {
+      console.log(`[moz-log] ${line.slice(0, 300)}`);
+    }
   }
 }
 
