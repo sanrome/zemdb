@@ -11,8 +11,8 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: jobs to run (probe-mac probe-linux probe-pwff safari firefox pwff webkit)
-        default: safari firefox
+        description: jobs to run (probe-mac probe-linux probe-pwff safari ff-real pw-firefox pw-webkit)
+        default: safari ff-real
       args:
         description: extra arguments of the driver
         default: ''
@@ -21,6 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   JOBS: ${{ format('{0} {1}', github.event.head_commit.message, inputs.jobs) }}
+  ARGS: ${{ inputs.args }}
 
 jobs:
   probe-mac:
@@ -79,3 +80,180 @@ jobs:
         run: |
           xvfb-run -a node ../../spikes/fase4_5-s2/probe/pwff.mjs firefox
           xvfb-run -a node ../../spikes/fase4_5-s2/probe/pwff.mjs webkit
+
+  # The harness as the job `browser` of ci.yml builds it: the steps in wasm32 bound with the
+  # wasm-bindgen of the lock, and the test server; for the jobs on Linux, and the wasm for Safari.
+  build:
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'ff-real') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'safari') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-firefox') || contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-webkit')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: tools/browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/browser
+          cache-on-failure: true
+      - run: >-
+          cargo install wasm-bindgen-cli --locked --version
+          "$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print }' Cargo.lock)"
+      - run: sh build.sh
+      - run: mkdir -p "$RUNNER_TEMP/harness" && cp -r www/pkg "$RUNNER_TEMP/harness/pkg" && cp target/debug/zemdb-browser-server "$RUNNER_TEMP/harness/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harness
+          path: ${{ runner.temp }}/harness
+          retention-days: 3
+
+  ff-real:
+    needs: build
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'ff-real')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness
+          path: ${{ runner.temp }}/harness
+      - name: The harness, built
+        run: |
+          cp -r "$RUNNER_TEMP/harness/pkg" tools/browser/www/pkg
+          chmod +x "$RUNNER_TEMP/harness/zemdb-browser-server"
+      - name: Tools, and pop-ups allowed for the origin of the harness by a policy of Firefox
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q xdotool openbox x11-utils imagemagick >/dev/null
+          sudo mkdir -p /etc/firefox/policies
+          echo '{"policies": {"PopupBlocking": {"Allow": ["http://127.0.0.1:9802"]}}}' | sudo tee /etc/firefox/policies/policies.json
+      - name: Environment
+        run: |
+          /usr/lib/firefox/firefox --version; head -2 /etc/os-release; uname -r
+          lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2; node --version
+      - name: The acceptance and the suites, in Firefox
+        timeout-minutes: 110
+        run: |
+          Xvfb :99 -screen 0 1280x900x24 >/dev/null 2>&1 &
+          export DISPLAY=:99
+          sleep 1
+          openbox >/dev/null 2>&1 &
+          sleep 1
+          node spikes/fase4_5-s2/driver.mjs --browser firefox --binary /usr/lib/firefox/firefox \
+            --server "$RUNNER_TEMP/harness/zemdb-browser-server" --www tools/browser/www \
+            --profile "$RUNNER_TEMP/ffprofile" $ARGS
+
+  # Safari of the runner, by AppleScript (Safari and System Events): the wasm of the job build,
+  # the test server built here (it is native).
+  safari:
+    needs: build
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'safari')
+    runs-on: macos-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness
+          path: ${{ runner.temp }}/harness
+      - run: cp -r "$RUNNER_TEMP/harness/pkg" tools/browser/www/pkg
+      - name: Environment
+        run: |
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          defaults read /Applications/Safari.app/Contents/Info.plist CFBundleShortVersionString
+          defaults read /Applications/Safari.app/Contents/Info.plist CFBundleVersion
+          node --version; python3 --version
+      - name: Apple events from the job to Safari (TCC)
+        timeout-minutes: 5
+        run: python3 spikes/fase4_5-s2/safari_setup.py tcc
+      - name: Pop-ups of 127.0.0.1 allowed in Safari
+        timeout-minutes: 5
+        run: python3 spikes/fase4_5-s2/safari_setup.py popups
+      - name: A profile of Safari, S2, made in its settings
+        timeout-minutes: 5
+        continue-on-error: true
+        run: S2_PROFILE_FLAG="$RUNNER_TEMP/s2-profile" python3 spikes/fase4_5-s2/safari_setup.py profile
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/browser
+          cache-on-failure: true
+      - name: The test server
+        working-directory: tools/browser
+        run: cargo build -p zemdb-browser-server
+      - name: The acceptance and the suites, in Safari
+        timeout-minutes: 80
+        run: |
+          extra=""
+          if [ ! -f "$RUNNER_TEMP/s2-profile" ]; then extra="--converge private"; echo "no profile window: private windows only"; fi
+          node spikes/fase4_5-s2/driver.mjs --browser safari \
+            --server tools/browser/target/debug/zemdb-browser-server --www tools/browser/www $extra $ARGS
+
+  pw-firefox:
+    needs: build
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-firefox')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: tools/browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness
+          path: ${{ runner.temp }}/harness
+      - run: cp -r "$RUNNER_TEMP/harness/pkg" www/pkg && chmod +x "$RUNNER_TEMP/harness/zemdb-browser-server"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright install --with-deps firefox
+      - name: The pair pagehide in the Firefox of Playwright, with its defaults and with preferences
+        timeout-minutes: 60
+        run: |
+          s="$RUNNER_TEMP/harness/zemdb-browser-server"
+          for variant in \
+            '3|goBack|{}' \
+            '3|script|{}' \
+            '2|goBack|{"fission.bfcacheInParent":true}' \
+            '5|script|{"fission.bfcacheInParent":true}' \
+            '2|script|{"fission.bfcacheInParent":true,"browser.sessionhistory.max_total_viewers":8}' \
+            '2|script|{"fission.autostart":false,"browser.sessionhistory.max_total_viewers":8}'; do
+            times=${variant%%|*}; rest=${variant#*|}; back=${rest%%|*}; prefs=${rest#*|}
+            for i in $(seq "$times"); do
+              echo "=== PWFF back=$back prefs=$prefs #$i"
+              timeout -k 10 240 xvfb-run -a node ../../spikes/fase4_5-s2/run-pwff.mjs --browser firefox --server "$s" --suites pagehide \
+                --back "$back" --ff-prefs "$prefs" 2>&1 | grep -v '^\[server\]' | cut -c1-400 || true
+            done
+          done
+      - name: The plain pages
+        run: xvfb-run -a node ../../spikes/fase4_5-s2/probe/pwff.mjs firefox
+
+  pw-webkit:
+    needs: build
+    if: contains(format('{0} {1}', github.event.head_commit.message, inputs.jobs), 'pw-webkit')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: tools/browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness
+          path: ${{ runner.temp }}/harness
+      - run: cp -r "$RUNNER_TEMP/harness/pkg" www/pkg && chmod +x "$RUNNER_TEMP/harness/zemdb-browser-server"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright install --with-deps webkit
+      - name: The runner of the harness, in the WebKit of Playwright
+        timeout-minutes: 45
+        run: node run.mjs --browser webkit --server "$RUNNER_TEMP/harness/zemdb-browser-server" 2>&1 | grep -v '^\[server\]' | cut -c1-600
