@@ -223,7 +223,9 @@ def profile():
 
 def direct():
     """python3 safari_setup.py direct <server> <www> <suites>...: each suite in Safari straight
-    from the test server (no proxy of the spike, no probe), read from the text of the tab."""
+    from the test server (no proxy of the spike, no probe), read from the text of the tab. A group
+    `steps:<a,b,reload,c>` opens /__s2/steps.html with those steps instead (www/steps.html, which
+    the job copies into a copy of the www directory: the probe it names is not there)."""
     server, www, groups = sys.argv[2], sys.argv[3], sys.argv[4:]
     proc = subprocess.Popen([server, '--www', www, '--port', '9801'], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -232,13 +234,17 @@ def direct():
     try:
         for suites in groups:
             quit_safari()
-            url = f'http://127.0.0.1:9801/index.html?suites={suites}&run={os.urandom(8).hex()}'
+            run = os.urandom(8).hex()
+            if suites.startswith('steps:'):
+                url = f'http://127.0.0.1:9801/__s2/steps.html?steps={suites[len("steps:"):]}&run={run}'
+            else:
+                url = f'http://127.0.0.1:9801/index.html?suites={suites}&run={run}'
             sh(['open', '-a', 'Safari', url])
             deadline, text = time.time() + 240, ''
             while time.time() < deadline:
                 rc, text = sh(['osascript', '-e', 'tell application "Safari" to return text of current tab of front window'],
                               timeout=20, quiet=True)
-                if 'PASS:' in text or 'FAIL at' in text:
+                if 'PASS:' in text or 'FAIL at' in text or (rc == 0 and text.lstrip().startswith('PASS')):
                     break
                 time.sleep(2)
             print(f'DIRECT {suites} (Safari straight from the test server, without the proxy):', flush=True)
