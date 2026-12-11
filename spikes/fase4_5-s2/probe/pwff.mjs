@@ -39,7 +39,7 @@ const variants = kind !== 'firefox' ? [{}] : [
   { 'fission.autostart': false, 'browser.sessionhistory.max_total_viewers': 8 },
 ];
 for (const prefs of variants) {
-  for (const headless of [true, false]) {
+  for (const [headless, how] of [[true, 'goBack'], [false, 'goBack'], [false, 'keyboard'], [false, 'script']]) {
     let browser;
     try {
       browser = await playwright[kind].launch({ headless, firefoxUserPrefs: kind === 'firefox' ? prefs : undefined });
@@ -55,15 +55,21 @@ for (const prefs of variants) {
       });
       await page.goto(`${base}bf-b.html`);
       const pagehide = await page.evaluate(() => sessionStorage.getItem('ph'));
-      await page.goBack({ waitUntil: 'commit' });
-      await page.waitForTimeout(1500);
+      let backError = '';
+      if (how === 'goBack') {
+        await page.goBack({ waitUntil: 'commit', timeout: 8000 }).catch((e) => { backError = ` goBack: ${e.message.split('\n')[0]}`; });
+      } else if (how === 'keyboard') {
+        await page.keyboard.press('Alt+ArrowLeft');
+      } else {
+        await page.evaluate(() => setTimeout(() => history.back(), 0));
+      }
+      await page.waitForTimeout(2000);
       const marker = await page.evaluate(() => window.__marker ?? 'gone');
       const nav = await page.evaluate(() => performance.getEntriesByType('navigation')[0]?.type);
-      const prefsSeen = kind === 'firefox' ? await page.evaluate(() => null) : null;
-      console.log(`PWBF ${kind} ${browser.version()} headless=${headless} prefs=${JSON.stringify(prefs)}: `
-        + `pagehide.persisted=${pagehide} marker=${marker} navType=${nav} console=${JSON.stringify(seen)} ${prefsSeen ?? ''}`);
+      console.log(`PWBF ${kind} ${browser.version()} headless=${headless} back=${how} prefs=${JSON.stringify(prefs)}: `
+        + `pagehide.persisted=${pagehide} marker=${marker} navType=${nav} url=${page.url()} console=${JSON.stringify(seen)}${backError}`);
     } catch (error) {
-      console.log(`PWBF ${kind} headless=${headless} prefs=${JSON.stringify(prefs)}: error ${error.message.split('\n')[0]}`);
+      console.log(`PWBF ${kind} headless=${headless} back=${how} prefs=${JSON.stringify(prefs)}: error ${error.message.split('\n')[0]}`);
     } finally {
       await browser?.close();
     }

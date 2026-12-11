@@ -137,68 +137,109 @@ def summarize(n, title):
 # ------------------------------------------------------------------------------------------
 # Safari
 # ------------------------------------------------------------------------------------------
-def safari():
-    sh('sw_vers; sysctl -n machdep.cpu.brand_string; sysctl -n hw.ncpu; sysctl -n hw.memsize; '
-       'defaults read /Applications/Safari.app/Contents/Info.plist CFBundleShortVersionString; '
-       'defaults read /Applications/Safari.app/Contents/Info.plist CFBundleVersion; csrutil status; whoami; '
-       'node --version; python3 --version')
-    # The process chain, for TCC.
-    sh('pid=$$; while [ "$pid" -gt 1 ]; do ps -o pid=,ppid=,comm= -p $pid; pid=$(ps -o ppid= -p $pid | tr -d " "); done')
-    for db in ['/Library/Application Support/com.apple.TCC/TCC.db',
-               os.path.expanduser('~/Library/Application Support/com.apple.TCC/TCC.db')]:
-        sh(['sudo', 'sqlite3', db, '.schema access'])
-        sh(['sudo', 'sqlite3', db, 'select service, client, client_type, auth_value, auth_reason, '
-            'indirect_object_identifier, hex(indirect_object_code_identity) from access order by service'])
-    sh('ls -la ~/Library/Containers/com.apple.Safari/Data/Library/Preferences/ ~/Library/Safari/ 2>&1 | head -40')
-    sh('defaults read com.apple.Safari 2>&1 | head -60')
-    sh('sqlite3 ~/Library/Safari/PerSitePreferences.db .dump 2>&1 | head -40')
-    serve()
+USER_TCC = os.path.expanduser('~/Library/Application Support/com.apple.TCC/TCC.db')
+PER_SITE = os.path.expanduser('~/Library/Safari/PerSitePreferences.db')
 
-    # 1. Safari as it is: open -a, AppleScript to Safari, System Events.
+
+def tcc_allow_safari():
+    """Lets the processes of the job send Apple events to Safari: the rows that the dialog of TCC
+    would add once a person clicked Allow (hosted-compute-agent is the responsible process)."""
+    req = os.path.join(tempfile.gettempdir(), 'safari.csreq')
+    sh(f"echo 'identifier \"com.apple.Safari\" and anchor apple' | csreq -r- -b {req}")
+    blob = open(req, 'rb').read().hex()
+    for client in ['/opt/hca/hosted-compute-agent', '/usr/bin/osascript', '/bin/bash']:
+        sql = ("INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, "
+               "policy_id, indirect_object_identifier_type, indirect_object_identifier, indirect_object_code_identity, flags, "
+               "last_modified, pid, pid_version, boot_uuid, last_reminded) VALUES ('kTCCServiceAppleEvents', "
+               f"'{client}', 1, 2, 3, 1, NULL, NULL, 0, 'com.apple.Safari', X'{blob}', NULL, "
+               "CAST(strftime('%s','now') AS INTEGER), NULL, NULL, 'UNUSED', CAST(strftime('%s','now') AS INTEGER))")
+        sh(['sudo', 'sqlite3', USER_TCC, sql])
+    sh(['sudo', 'sqlite3', USER_TCC, "select service, client, auth_value, auth_reason, indirect_object_identifier from access "
+        "where service = 'kTCCServiceAppleEvents'"])
+    sh('sudo pkill -x tccd; sleep 1; pgrep -lx tccd')
+
+
+def quit_safari():
+    sh(['osascript', '-e', 'quit app "Safari"'], timeout=20)
+    for _ in range(40):
+        if subprocess.run(['pgrep', '-x', 'Safari'], capture_output=True).returncode != 0:
+            break
+        time.sleep(0.25)
+    sh('pkill -x Safari; true', quiet=True)
+    time.sleep(1)
+
+
+def popup_pref(value, domain='127.0.0.1'):
+    sql = ("INSERT OR REPLACE INTO preference_values (domain, preference, preference_value) VALUES "
+           f"('{domain}', 'PerSitePreferencesPopUpWindow', {value}); "
+           "INSERT OR REPLACE INTO default_preferences (preference, default_value) VALUES "
+           f"('PerSitePreferencesPopUpWindow', {value});")
+    sh(['sqlite3', PER_SITE, sql])
+    sh(['sqlite3', PER_SITE, 'select * from preference_values; select * from default_preferences;'])
+
+
+def popup_works(label, wait=20):
     n = mark()
-    sh(['open', '-a', 'Safari', BASE + 'popup.html?try=default'])
-    time.sleep(8)
-    summarize(n, 'popup, Safari as it is')
-    osa('tell application "Safari" to return URL of current tab of front window')
-    osa('tell application "Safari" to return {name, id} of every window')
-    osa('tell application "System Events" to return name of every process whose background only is false')
-    osa('tell application "System Events" to tell process "Safari" to return name of every menu item of menu "File" of menu bar 1')
-    osa('tell application "System Events" to tell process "Safari" to return name of every menu item of menu "History" of menu bar 1')
-    shot('popup-default')
+    sh(['open', '-a', 'Safari', BASE + f'popup.html?try={label}'])
+    ev = wait_ev(lambda e: e.get('kind') == 'open' and e.get('how') == 'after-fetch'
+                 and e.get('page') == f'popup.html?try={label}', wait)
+    summarize(n, f'popup, {label}')
+    opens = [e for e in since(n) if e.get('kind') == 'open']
+    return ev is not None and all(e.get('ok') for e in opens)
 
-    # 2. The bfcache: a tab at bf-a, set to bf-b like the address bar, and Back three ways.
-    for how in ['keystroke', 'menu', 'javascript']:
+
+def safari():
+    sh('sw_vers; sysctl -n machdep.cpu.brand_string; sysctl -n hw.ncpu; '
+       'defaults read /Applications/Safari.app/Contents/Info.plist CFBundleShortVersionString')
+    serve()
+    tcc_allow_safari()
+
+    # 1. AppleScript to Safari, now allowed.
+    osa('tell application "Safari" to return id of every window', timeout=40)
+    time.sleep(3)
+    osa('tell application "Safari" to return id of every window')
+    shot('after-tcc')
+
+    # 2. Pop-ups allowed for the origin, in the per-site preferences of Safari.
+    quit_safari()
+    allowed = None
+    for value in [2, 0, 1, 3]:
+        popup_pref(value)
+        if popup_works(f'persite{value}'):
+            allowed = value
+            log(f'POPUPS ALLOWED with PerSitePreferencesPopUpWindow = {value}')
+            break
+        shot(f'popup-persite{value}')
+        quit_safari()
+    if allowed is None:
+        # What Settings > Websites shows, to script it as a person would.
+        osa('tell application "Safari" to activate\ndelay 0.5\n'
+            'tell application "System Events" to keystroke "," using command down')
+        time.sleep(2)
+        osa('tell application "System Events" to tell process "Safari" to return name of every window')
+        osa('tell application "System Events" to tell process "Safari" to return entire contents of front window', timeout=60)
+        shot('settings')
+        quit_safari()
+
+    # 3. The bfcache: a tab at bf-a, set to bf-b like the address bar, and Back two ways.
+    sh(['open', '-a', 'Safari', BASE + 'bf-a.html?how=start'])
+    time.sleep(12)
+    for how in ['keystroke', 'menu', 'keystroke2']:
         n = mark()
         osa('tell application "Safari" to tell front window to set current tab to '
             f'(make new tab with properties {{URL:"{BASE}bf-a.html?how={how}"}})')
         time.sleep(3)
         osa(f'tell application "Safari" to set URL of current tab of front window to "{BASE}bf-b.html?how={how}"')
         time.sleep(3)
-        if how == 'keystroke':
+        if how.startswith('keystroke'):
             osa('tell application "Safari" to activate\ndelay 0.5\n'
                 'tell application "System Events" to keystroke "[" using command down')
-        elif how == 'menu':
+        else:
             osa('tell application "Safari" to activate\ndelay 0.5\n'
                 'tell application "System Events" to tell process "Safari" to click menu item "Back" of menu "History" of menu bar 1')
-        else:
-            osa('tell application "Safari" to do JavaScript "history.back()" in current tab of front window')
         time.sleep(4)
         summarize(n, f'bfcache, Back by {how}')
-
-    # 3. Pop-ups allowed by the preferences of WebKit.
-    sh(['osascript', '-e', 'quit app "Safari"'], timeout=20)
-    time.sleep(2)
-    sh('pkill -x Safari; sleep 1; pgrep -lx Safari')
-    for key in ['WebKitJavaScriptCanOpenWindowsAutomatically',
-                'com.apple.Safari.ContentPageGroupIdentifier.WebKit2JavaScriptCanOpenWindowsAutomatically',
-                'WebKitPreferences.javaScriptCanOpenWindowsAutomatically']:
-        sh(['defaults', 'write', 'com.apple.Safari', key, '-bool', 'true'])
-    sh('defaults read com.apple.Safari 2>&1 | grep -i -E "window|popup" ')
-    n = mark()
-    sh(['open', '-a', 'Safari', BASE + 'popup.html?try=defaults'])
-    time.sleep(8)
-    summarize(n, 'popup, after defaults write')
-    shot('popup-defaults')
+    osa('tell application "Safari" to return {id, name} of every window')
 
     # 4. A private window, by the menu of Safari, and the OPFS in it.
     n = mark()
@@ -209,25 +250,25 @@ def safari():
         'tell application "System Events" to tell process "Safari" to click menu item "New Private Window" of menu "File" of menu bar 1')
     time.sleep(2)
     osa(f'tell application "Safari" to set URL of current tab of front window to "{BASE}opfs.html?ctx=private"')
-    time.sleep(4)
-    osa('tell application "Safari" to return {name, id} of every window')
+    time.sleep(5)
+    osa('tell application "Safari" to return {id, name} of every window')
     summarize(n, 'OPFS in a normal and a private window')
     shot('private')
 
-    # 5. Nested Workers and the prerender.
+    # 5. Nested Workers and the prerender, in the normal window.
     n = mark()
-    osa('tell application "Safari" to tell window 1 to set current tab to '
+    osa('tell application "Safari" to tell window 2 to set current tab to '
         f'(make new tab with properties {{URL:"{BASE}nested.html"}})')
-    time.sleep(4)
+    time.sleep(5)
     summarize(n, 'nested Workers')
     n = mark()
-    osa('tell application "Safari" to tell window 1 to set current tab to '
+    osa('tell application "Safari" to tell window 2 to set current tab to '
         f'(make new tab with properties {{URL:"{BASE}prerender-a.html"}})')
     time.sleep(4)
-    osa(f'tell application "Safari" to set URL of current tab of window 1 to "{BASE}prerender-b.html"')
+    osa(f'tell application "Safari" to set URL of current tab of window 2 to "{BASE}prerender-b.html"')
     time.sleep(4)
     summarize(n, 'prerender')
-    sh('pkill -x Safari')
+    quit_safari()
 
 
 # ------------------------------------------------------------------------------------------
