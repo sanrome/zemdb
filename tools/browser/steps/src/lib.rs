@@ -23,6 +23,7 @@ mod lock;
 mod opfs;
 mod pagehide;
 mod reload;
+mod review_b;
 mod server;
 mod tabs;
 mod worker;

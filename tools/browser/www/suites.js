@@ -284,6 +284,8 @@ export const suites = {
     { run: 'frozen_handover' },
     { closePeer: true },
   ],
+  // De la revisión de cierre de 4.5 (revisor `b`): S2, punto 3, fuera de las de fábrica.
+  review_b: [{ run: 'review_b_abort_probe' }, { run: 'review_b_zombies' }],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],
   panics: [{ run: 'panics_on_purpose' }],

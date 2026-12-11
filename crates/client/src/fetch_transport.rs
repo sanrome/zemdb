@@ -386,3 +386,7 @@ pub(crate) fn describe(err: &JsValue) -> String {
 #[cfg(test)]
 #[path = "tests/fetch_transport.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/review_b_fetch.rs"]
+mod review_b_tests;
