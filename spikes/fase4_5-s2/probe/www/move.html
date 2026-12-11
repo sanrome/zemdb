@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>move probe</title><script src="rep.js"></script>
+<p>move probe: an open file of the OPFS, moved and removed (move-worker.js)</p>
+<script>
+  const worker = new Worker('move-worker.js');
+  worker.onmessage = (event) => rep(event.data);
+  worker.onerror = (event) => rep({ kind: 'mv', label: 'worker error', ok: false, err: String(event.message) });
+</script>

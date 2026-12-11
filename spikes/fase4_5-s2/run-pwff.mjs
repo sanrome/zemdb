@@ -169,7 +169,7 @@ async function run() {
       headless: !options.headed, executablePath,
       firefoxUserPrefs: options.browser === 'firefox' ? options.ffPrefs : undefined,
       // With --moz-log <file>: the log of Firefox on its bfcache (why a page is not kept in it).
-      env: options.mozLog === null ? undefined : { ...process.env, MOZ_LOG: 'BFCache:5,timestamp', MOZ_LOG_FILE: options.mozLog },
+      env: options.mozLog === null ? undefined : { ...process.env, MOZ_LOG: 'SHIPBFCache:5,BFCache:5,timestamp', MOZ_LOG_FILE: options.mozLog },
     });
     console.log(`launched with firefoxUserPrefs ${JSON.stringify(options.ffPrefs)}, back by ${options.back}`);
     console.log(`${options.browser} ${browser.version()}, test server at ${server.url}`);
@@ -271,7 +271,8 @@ function printMozLog(base) {
   for (const file of readdirSync(dir).filter((f) => f.startsWith(name)).sort()) {
     const lines = readFileSync(join(dir, file), 'utf8').split('\n').filter((line) => line.trim() !== '');
     console.log(`[moz-log] ${file}: ${lines.length} lines`);
-    for (const line of lines.slice(0, 150)) {
+    const about = lines.filter((line) => /bfcache|AllowedInBFCache|\* |blocked|unload/i.test(line));
+    for (const line of (about.length > 0 ? about : lines).slice(0, 200)) {
       console.log(`[moz-log] ${line.slice(0, 300)}`);
     }
   }

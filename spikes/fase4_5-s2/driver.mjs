@@ -30,7 +30,7 @@ function parse(args) {
     browser: 'chromium', server: null, www: null, binary: null,
     profile: join(tmpdir(), `s2-profile-${randomBytes(4).toString('hex')}`),
     plan: 'accept=3,converge=3,pagehide=5,suites=1,selfcheck=1',
-    leaveAfter: 4000, backAfter: 2000, converge: null, pageTimeout: 6 * 60_000, suitesTimeout: 30 * 60_000,
+    leaveAfter: 4000, backAfter: 2000, converge: null, suitesList: null, backBy: 'key', pageTimeout: 6 * 60_000, suitesTimeout: 30 * 60_000,
   };
   for (let i = 0; i < args.length; i += 2) {
     const key = args[i].replace(/^--/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -182,7 +182,7 @@ async function pagehide(b, i) {
     trip.askedAt = asked.rt;
     await sleep(options.leaveAfter);
     const beforeAway = events.mark();
-    await b.navigate(leader, `${BASE}away.html`);
+    await b.navigate(leader, `${BASE}away.html${options.backBy === 'script' ? '#s2back' : ''}`);
     trip.wentAt = now();
     const awayLoad = await events.wait((e) => e.kind === 'load' && e.page === 'away.html', 20_000, beforeAway);
     trip.awayLoadedAt = awayLoad?.rt ?? null;
@@ -199,7 +199,13 @@ async function pagehide(b, i) {
     // 3. Back, in the tab of the leader.
     await sleep(options.backAfter);
     const beforeBack = events.mark();
-    await b.back(leader);
+    if (options.backBy === 'script') {
+      // history.back(), called by away.html itself (probe.js), not by the browser's Back.
+      events.commands.set(awayLoad?.tab, 'back');
+    } else {
+      await b.back(leader);
+    }
+    trip.backBy = options.backBy;
     trip.backAt = now();
     const shown = await events.wait((e) => (e.kind === 'pageshow' && e.persisted && e.page === lead)
       || (e.kind === 'load' && e.page === lead), 30_000, beforeBack);
@@ -226,19 +232,29 @@ async function pagehide(b, i) {
 
 async function suites(b, i) {
   const run = randomBytes(8).toString('hex');
-  const url = `${BASE}index.html?run=${run}`;
-  say(`S2 suites #${i}: the default suites, run ${run}`);
-  let from = events.mark();
-  const started = Date.now();
-  await b.start(url);
-  const res = await result(url, options.suitesTimeout, from);
-  printResult(`suites #${i} (defaults)`, url, res, from);
-  say(`S2 suites #${i}: ${((Date.now() - started) / 1000).toFixed(0)} s`);
-  if (res?.status !== 'pass') {
-    dumpPage(url, from);
-    await screenshot(`suites-${i}`);
+  // --suites-list "a,b;c": pages of their own, one after the other (the browser restarted between
+  // them), each with those suites; by default one page with the default suites.
+  const groups = options.suitesList === null ? [''] : options.suitesList.split(';');
+  let from;
+  for (const [n, group] of groups.entries()) {
+    const url = group === '' ? `${BASE}index.html?run=${run}` : `${BASE}index.html?suites=${group}&run=${run}`;
+    const label = group === '' ? 'defaults' : group;
+    say(`S2 suites #${i}: ${label}, run ${run}`);
+    from = events.mark();
+    const started = Date.now();
+    if (n > 0) {
+      await b.quit();
+    }
+    await b.start(url);
+    const res = await result(url, options.suitesTimeout, from);
+    printResult(`suites #${i} (${label})`, url, res, from);
+    say(`S2 suites #${i}: ${((Date.now() - started) / 1000).toFixed(0)} s`);
+    if (res?.status !== 'pass') {
+      dumpPage(url, from);
+      await screenshot(`suites-${i}`);
+    }
+    summary.push({ scenario: 'suites', i, group: label, status: res?.status ?? 'none', steps: res?.results.length ?? 0, ok: res?.results.filter((s) => s.ok).length ?? 0, failed: res?.failed ?? null, s: Math.round((Date.now() - started) / 1000) });
   }
-  summary.push({ scenario: 'suites', i, status: res?.status ?? 'none', steps: res?.results.length ?? 0, ok: res?.results.filter((s) => s.ok).length ?? 0, failed: res?.failed ?? null, s: Math.round((Date.now() - started) / 1000) });
   // `isolation`, with the same run id, in another context: a private window, or another profile.
   const second = options.converge ?? (options.browser === 'chromium' ? 'private' : 'profile');
   from = events.mark();

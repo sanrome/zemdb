@@ -129,42 +129,87 @@ def popups():
     srv.shutdown()
 
 
+# AppleScript: clicks the first element of the role `role` named `name` in any window of Safari
+# (its sheets included), or sets its value, and says which it was.
+FIND = """tell application "System Events" to tell process "Safari"
+  repeat with w in windows
+    repeat with e in (entire contents of w)
+      try
+        if role of e is "%s" and (%s) then
+          %s
+          return "found: " & (name of e as text)
+        end if
+      end try
+    end repeat
+  end repeat
+  return "none"
+end tell"""
+
+
+def click(name, role='AXButton'):
+    return osa(FIND % (role, f'name of e is "{name}"', 'click e'), timeout=60)[1]
+
+
+def file_menu():
+    tell = 'tell application "System Events" to tell process "Safari"'
+    rc, top = osa(tell + ' to return name of every menu item of menu "File" of menu bar 1')
+    rc2, sub = osa(tell + ' to return name of every menu item of menu 1 of menu item "New Window" of menu "File" of menu bar 1')
+    return top + ' | ' + (sub if rc2 == 0 else '')
+
+
 def profile():
     tell = 'tell application "System Events" to tell process "Safari"'
     sh(['open', '-a', 'Safari'])
     time.sleep(6)
+    print('FILE MENU before:', file_menu(), flush=True)
     osa('tell application "Safari" to activate\ndelay 0.5\n' + tell + ' to keystroke "," using command down')
     time.sleep(2)
-    osa(tell + ' to return name of every window')
-    osa(tell + ' to return name of every button of toolbar 1 of front window')
     osa(tell + ' to click button "Profiles" of toolbar 1 of front window')
     time.sleep(1.5)
-    osa(tell + ' to return entire contents of front window', timeout=60)
-    # The first profile: "Start Using Profiles…", or "New Profile", or the "+".
-    for name in ['Start Using Profiles…', 'Start Using Profiles...', 'New Profile…', 'New Profile', '+']:
-        rc, _ = osa(f'{tell} to click (first button of front window whose name is "{name}")')
-        if rc == 0:
-            break
-    time.sleep(1.5)
-    osa(tell + ' to return entire contents of front window', timeout=60)
-    osa(tell + ' to return entire contents of sheet 1 of front window', timeout=60)
-    osa(tell + ' to set value of text field 1 of sheet 1 of front window to "S2"')
-    for name in ['Create Profile', 'Create']:
-        rc, _ = osa(f'{tell} to click button "{name}" of sheet 1 of front window')
-        if rc == 0:
+    # Settings > Profiles > Start Using Profiles: a sheet with the name of the second profile.
+    print('start:', click('Start Using Profiles'), flush=True)
+    time.sleep(2)
+    osa(tell + ' to return {name, role} of every UI element of every sheet of every window', timeout=60)
+    rc, out = osa(tell + ' to return entire contents of sheet 1 of front window', timeout=60)
+    # The name: the first text field, typed as a person would.
+    print('name field:', osa(FIND % ('AXTextField', 'true', 'set focused of e to true'), timeout=60)[1], flush=True)
+    osa(tell + ' to keystroke "a" using command down')
+    osa(tell + ' to keystroke "S2"')
+    time.sleep(0.5)
+    for name in ['Create Profile', 'Create', 'Done', 'OK']:
+        res = click(name)
+        print(f'{name}:', res, flush=True)
+        if res.startswith('found'):
             break
     time.sleep(2)
-    osa(tell + ' to return entire contents of front window', timeout=60)
+    osa(tell + ' to return name of every window')
     osa(tell + ' to keystroke "w" using command down')
     time.sleep(1)
-    rc, out = osa(tell + ' to return name of every menu item of menu 1 of menu item "New Window" of menu "File" of menu bar 1')
-    ok = 'New S2 Window' in out
-    print('PROFILE WINDOW:', 'available' if ok else 'NOT available', out, flush=True)
+    menu = file_menu()
+    ok = 'New S2 Window' in menu
+    print('PROFILE WINDOW:', 'available' if ok else 'NOT available', menu, flush=True)
     if ok and os.environ.get('S2_PROFILE_FLAG'):
         open(os.environ['S2_PROFILE_FLAG'], 'w').write('S2\n')
     if not ok:
         shot('profile')
     quit_safari()
+
+
+def movecheck():
+    """The OPFS of Safari with a sync access handle open on a file: move and remove it by another
+    handle of the same file, by the same handle, and a second sync access handle (probe/www/move.html)."""
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    EVENTS.clear()
+    sh(['open', '-a', 'Safari', f'http://127.0.0.1:{PORT}/move.html'])
+    deadline = time.time() + 40
+    while time.time() < deadline and not any(e.get('kind') == 'mvdone' for e in EVENTS):
+        time.sleep(0.5)
+    for e in EVENTS:
+        if e.get('kind') in ('mv', 'mvdone', 'load'):
+            print('MOVE', json.dumps({k: v for k, v in e.items() if k not in ('tab', 'load', 'seq', 't')}), flush=True)
+    quit_safari()
+    srv.shutdown()
 
 
 def shot(label):
@@ -179,4 +224,4 @@ def shot(label):
 
 
 if __name__ == '__main__':
-    {'tcc': tcc, 'popups': popups, 'profile': profile}[sys.argv[1]]()
+    {'tcc': tcc, 'popups': popups, 'profile': profile, 'movecheck': movecheck}[sys.argv[1]]()

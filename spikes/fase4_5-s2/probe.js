@@ -10,7 +10,8 @@
 //   - what the page shows: its status, the notes of the step in course and its list of steps;
 //   - its result, `window.harnessResult`, once `data-status` is set on the body;
 //   - in acceptance.html, the links of the suites with the run id of the page.
-// It adds no `unload` or `beforeunload` listener, and it changes nothing of the page.
+// It adds no `unload` or `beforeunload` listener, and it changes nothing of the page. In a page
+// whose URL ends in #s2back it can call history.back() when the driver says so (/__s2/cmd).
 (() => {
   if (window.__s2probe) {
     return;
@@ -155,5 +156,18 @@
     document.addEventListener('DOMContentLoaded', watch);
   } else {
     watch();
+  }
+  // Only in a page whose URL ends in #s2back (away.html, when the driver goes back by script):
+  // asks the proxy every 250 ms whether to go back, and then calls history.back().
+  if (location.hash === '#s2back') {
+    const timer = setInterval(() => {
+      fetch(`/__s2/cmd?tab=${tab}`, { cache: 'no-store' }).then((r) => r.json()).then((cmd) => {
+        if (cmd.cmd === 'back') {
+          clearInterval(timer);
+          send({ kind: 'console', level: 'info', text: 's2 history.back()' });
+          history.back();
+        }
+      }).catch(() => {});
+    }, 250);
   }
 })();

@@ -24,6 +24,7 @@ export class Events {
     this.list = [];
     this.waiters = new Set();
     this.listeners = [];
+    this.commands = new Map();
   }
 
   add(event) {
@@ -115,6 +116,14 @@ export function startProxy({ port, upstream, events, extra = {} }) {
           say(`a report that does not parse: ${error.message}`);
         }
       });
+      return;
+    }
+    if (path === '/__s2/cmd') {
+      // What the driver asks the page of a tab to do (`events.commands`), once.
+      const tab = new URL(req.url, 'http://x').searchParams.get('tab');
+      const cmd = events.commands.get(tab) ?? null;
+      events.commands.delete(tab);
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ cmd }));
       return;
     }
     if (path === '/__s2/probe.js') {
