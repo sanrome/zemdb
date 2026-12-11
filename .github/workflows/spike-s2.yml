@@ -333,8 +333,10 @@ jobs:
         timeout-minutes: 40
         run: |
           s="$RUNNER_TEMP/harness/zemdb-browser-server"
-          for suites in "reload,tabs,server,handles,engine,client,fetch,lock,crypto,worker,leader,accept" converge; do
-            echo "=== webkit persistent: suites ${suites:-defaults}"
-            timeout -k 10 1200 node ../../spikes/fase4_5-s2/run-pwff.mjs --browser webkit --persistent "$RUNNER_TEMP/wk-${suites:0:8}" \
-              ${suites:+--suites "$suites"} --server "$s" 2>&1 | grep -v '^\[server\]' | cut -c1-600 || true
+          # Straight from the test server (--no-proxy), as run.mjs: fetch (whose fetch_limits failed
+          # through the proxy of the spike), and the suites after it.
+          for suites in fetch "lock,crypto,worker,leader,accept"; do
+            echo "=== webkit persistent, without the proxy: suites $suites"
+            timeout -k 10 1200 node ../../spikes/fase4_5-s2/run-pwff.mjs --browser webkit --persistent "$RUNNER_TEMP/wk-${suites:0:5}" \
+              --no-proxy --suites "$suites" --server "$s" 2>&1 | grep -v '^\[server\]' | cut -c1-600 || true
           done

@@ -107,6 +107,7 @@ function parseArgs(args) {
     back: 'goBack',
     persistent: null,
     mozLog: null,
+    noProxy: false,
   };
   for (let i = 0; i < args.length; i += 1) {
     const value = () => {
@@ -127,6 +128,7 @@ function parseArgs(args) {
       case '--back': options.back = value(); break;
       case '--persistent': options.persistent = value(); break;
       case '--moz-log': options.mozLog = value(); break;
+      case '--no-proxy': options.noProxy = true; break;
       default: usage(`unknown argument ${args[i]}`);
     }
   }
@@ -159,8 +161,11 @@ async function run() {
       console.log(`[probe] ${event.kind} ${event.page}${event.ofPage ? ` of ${event.ofPage}` : ''} persisted=${event.persisted} navType=${event.navType}`);
     }
   });
-  const proxy = await startProxy({ port: 9802, upstream: Number(new URL(server.url).port), events: probeEvents });
-  server.url = 'http://127.0.0.1:9802/';
+  // With --no-proxy, the pages come straight from the test server, as in run.mjs.
+  const proxy = options.noProxy ? null : await startProxy({ port: 9802, upstream: Number(new URL(server.url).port), events: probeEvents });
+  if (proxy !== null) {
+    server.url = 'http://127.0.0.1:9802/';
+  }
   let browser = null;
   let failed = false;
   try {
@@ -230,7 +235,7 @@ async function run() {
     if (options.mozLog !== null) {
       printMozLog(options.mozLog);
     }
-    proxy.close();
+    proxy?.close();
     if (!(await server.stop())) {
       failed = true;
     }
