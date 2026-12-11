@@ -24,6 +24,7 @@ mod opfs;
 mod pagehide;
 mod reload;
 mod review_b;
+mod review_b2;
 mod server;
 mod tabs;
 mod worker;
