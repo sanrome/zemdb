@@ -105,6 +105,7 @@ function parseArgs(args) {
     selfCheck: false,
     ffPrefs: {},
     back: 'goBack',
+    persistent: null,
   };
   for (let i = 0; i < args.length; i += 1) {
     const value = () => {
@@ -123,6 +124,7 @@ function parseArgs(args) {
       case '--self-check': options.selfCheck = true; break;
       case '--ff-prefs': options.ffPrefs = JSON.parse(value()); break;
       case '--back': options.back = value(); break;
+      case '--persistent': options.persistent = value(); break;
       default: usage(`unknown argument ${args[i]}`);
     }
   }
@@ -196,7 +198,7 @@ async function run() {
       // third measures, the fourth has a small quota, and the fifth, of a browser of its own,
       // freezes its second page.
       const own = freezable ? await freezableBrowser() : null;
-      const context = own?.context ?? await browser.newContext();
+      const context = own?.context ?? await newContext(browser);
       const result = await runPage(context, `${server.url}${query}`, { quota }).finally(async () => {
         await (own === null ? context.close() : own.close());
       });
@@ -254,6 +256,20 @@ async function runPair(browser, name, url, runId) {
   }
 }
 
+// A new context of `browser`; with --persistent <dir>, a persistent context instead, each with a
+// directory of its own (<dir>-<n>): the contexts of Playwright are ephemeral, like a private
+// window, and the WebKit of Playwright has no OPFS in them.
+async function newContext(browser) {
+  if (options.persistent === null) {
+    return browser.newContext();
+  }
+  newContext.count = (newContext.count ?? 0) + 1;
+  return playwright[options.browser].launchPersistentContext(`${options.persistent}-${newContext.count}`, {
+    headless: !options.headed, executablePath: options.executable ?? undefined,
+    firefoxUserPrefs: options.browser === 'firefox' ? options.ffPrefs : undefined,
+  });
+}
+
 // Runs the pair `name` once, with the run id of `base`: the results of its pages, and whether
 // they failed only for CONTENTION.
 async function pairOnce(browser, name, base) {
@@ -268,7 +284,7 @@ async function pairOnce(browser, name, base) {
   const opened = [];
   try {
     for (let i = 0; i < contexts; i += 1) {
-      opened.push(await (own ?? browser).newContext());
+      opened.push(await (own === null ? newContext(browser) : own.newContext()));
     }
     console.log(`${name}: ${suites.join(' and ')}, at once, in ${contexts === 1 ? 'one context' : `${contexts} contexts`}`);
     // What the pages of the pair said on their console, for the page that goes away.

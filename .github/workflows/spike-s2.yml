@@ -257,3 +257,12 @@ jobs:
       - name: The runner of the harness, in the WebKit of Playwright
         timeout-minutes: 45
         run: node run.mjs --browser webkit --server "$RUNNER_TEMP/harness/zemdb-browser-server" 2>&1 | grep -v '^\[server\]' | cut -c1-600
+      - name: The same, with persistent contexts (those of Playwright are ephemeral, like a private window)
+        timeout-minutes: 40
+        run: |
+          s="$RUNNER_TEMP/harness/zemdb-browser-server"
+          timeout -k 10 1500 node ../../spikes/fase4_5-s2/run-pwff.mjs --browser webkit --persistent "$RUNNER_TEMP/wk" --server "$s" 2>&1 | grep -v '^\[server\]' | cut -c1-600 || true
+          for i in 1 2 3; do
+            echo "=== pagehide #$i"
+            timeout -k 10 300 node ../../spikes/fase4_5-s2/run-pwff.mjs --browser webkit --persistent "$RUNNER_TEMP/wk$i" --suites pagehide --server "$s" 2>&1 | grep -v '^\[server\]' | cut -c1-600 || true
+          done
