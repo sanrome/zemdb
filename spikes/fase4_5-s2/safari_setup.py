@@ -132,22 +132,27 @@ def popups():
 # AppleScript: clicks the first element of the role `role` named `name` in any window of Safari
 # (its sheets included), or sets its value, and says which it was.
 FIND = """tell application "System Events" to tell process "Safari"
+  set firstError to ""
   repeat with w in windows
-    repeat with e in (entire contents of w)
+    set els to entire contents of w
+    repeat with i from 1 to count of els
+      set e to item i of els
       try
-        if role of e is "%s" and (%s) then
+        if (role of e as text) is "%s" and (%s) then
           %s
           return "found: " & (name of e as text)
         end if
+      on error m
+        if firstError is "" then set firstError to m
       end try
     end repeat
   end repeat
-  return "none"
+  return "none (first error: " & firstError & ")"
 end tell"""
 
 
 def click(name, role='AXButton'):
-    return osa(FIND % (role, f'name of e is "{name}"', 'click e'), timeout=60)[1]
+    return osa(FIND % (role, f'(name of e as text) is "{name}"', 'click e'), timeout=60)[1]
 
 
 def file_menu():
@@ -187,10 +192,13 @@ def profile():
         osa(tell + f' to click button "Profiles" of toolbar 1 of window "{window}"')
         time.sleep(1.5)
         # Settings > Profiles > Start Using Profiles: then the name of the second profile.
-        print('start:', click('Start Using Profiles'), flush=True)
+        rc, out = osa(tell + f' to click button "Start Using Profiles" of group 1 of group 1 of window "Profiles"')
+        print('start (by its place):', rc, out, flush=True)
+        if rc != 0:
+            print('start:', click('Start Using Profiles'), flush=True)
         time.sleep(2)
         rc, out = sh(['osascript', '-e', tell + ' to return entire contents of every window'], timeout=60, quiet=True)
-        print('UI after start:', out[:3000], flush=True)
+        print('UI after start:', out[:6000], flush=True)
         print('name field:', osa(FIND % ('AXTextField', 'true', 'set focused of e to true'), timeout=60)[1], flush=True)
         osa(tell + ' to keystroke "a" using command down')
         osa(tell + ' to keystroke "S2"')
@@ -202,7 +210,7 @@ def profile():
                 break
         time.sleep(2)
         rc, out = sh(['osascript', '-e', tell + ' to return entire contents of every window'], timeout=60, quiet=True)
-        print('UI after create:', out[:3000], flush=True)
+        print('UI after create:', out[:6000], flush=True)
         osa(tell + ' to keystroke "w" using command down')
         time.sleep(1)
     menu = file_menu()

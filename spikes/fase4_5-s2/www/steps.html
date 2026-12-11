@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>S2: steps of the harness, one by one</title>
+<script src="/__s2/probe.js"></script>
+</head>
+<body>
+<!-- Paso S2 of Fase 4.5 (never merged): served by the proxy of the spike at /__s2/steps.html.
+     Runs the steps named in ?steps=a,b,reload,c with the run id ?run=, one after the other, in the
+     Worker of the harness (/worker.js, as it is), as the first page does; `reload` reloads the
+     page, as the suites do. Unlike the page of the harness it goes on after a step that fails, to
+     reach the steps after it. The result is left as the harness leaves it (harnessResult and
+     data-status), for the probe. -->
+<p id="status">Loading…</p>
+<ul id="notes"></ul>
+<ol id="steps"></ol>
+<script type="module">
+const params = new URLSearchParams(location.search);
+const KEY = `s2-steps-${params.get('run')}`;
+const state = JSON.parse(sessionStorage.getItem(KEY) ?? 'null')
+  ?? { run: params.get('run'), actions: params.get('steps').split(','), at: 0, results: [] };
+const save = () => sessionStorage.setItem(KEY, JSON.stringify(state));
+const list = document.getElementById('steps');
+const show = (r) => {
+  const item = document.createElement('li');
+  item.textContent = `${r.ok ? 'ok' : 'FAIL'} ${r.step} (${r.ms} ms)${r.ok ? '' : `: ${r.error}`}`;
+  list.append(item);
+};
+state.results.forEach(show);
+const worker = new Worker('/worker.js', { type: 'module', name: `first page ${crypto.randomUUID()}` });
+let pending = null;
+worker.onmessage = ({ data }) => {
+  if (data.note !== undefined) {
+    const item = document.createElement('li');
+    item.textContent = `note: ${data.note}`;
+    document.getElementById('notes').append(item);
+    return;
+  }
+  pending?.(data);
+};
+worker.onerror = (event) => pending?.({ ok: false, error: `uncaught ${event.message}` });
+async function main() {
+  while (state.at < state.actions.length) {
+    const step = state.actions[state.at];
+    state.at += 1;
+    save();
+    if (step === 'reload') {
+      location.reload();
+      return;
+    }
+    document.getElementById('status').textContent = `Running ${step}…`;
+    const started = performance.now();
+    const reply = await new Promise((resolve) => {
+      pending = resolve;
+      worker.postMessage({ id: state.at, step, run: state.run });
+    });
+    const r = { step: `s2/${step}`, page: 'first', ok: reply.ok, error: reply.error ?? null, ms: Math.round(performance.now() - started) };
+    state.results.push(r);
+    save();
+    show(r);
+  }
+  const failed = state.results.find((r) => !r.ok) ?? null;
+  window.harnessResult = { status: failed === null ? 'pass' : 'fail', run: state.run, suites: ['s2 steps'], results: state.results, back: [], terminated: [], failed };
+  document.getElementById('status').textContent = failed === null ? 'PASS' : `FAIL at ${failed.step}: ${failed.error}`;
+  document.body.dataset.status = window.harnessResult.status;
+}
+main();
+</script>
+</body>
+</html>

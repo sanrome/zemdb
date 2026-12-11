@@ -10,6 +10,7 @@
 // The pages go through a proxy (proxy.mjs) that injects probe.js, which reports what each page
 // shows. Lines that start with `S2 ` are the results; `SUMMARY` closes the run.
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Events, now, say, startProxy, startServer } from './proxy.mjs';
@@ -30,7 +31,7 @@ function parse(args) {
     browser: 'chromium', server: null, www: null, binary: null,
     profile: join(tmpdir(), `s2-profile-${randomBytes(4).toString('hex')}`),
     plan: 'accept=3,converge=3,pagehide=5,suites=1,selfcheck=1',
-    leaveAfter: 4000, backAfter: 2000, converge: null, suitesList: null, backBy: 'key', pageTimeout: 6 * 60_000, suitesTimeout: 30 * 60_000,
+    leaveAfter: 4000, backAfter: 2000, converge: null, suitesList: null, stepsList: null, backBy: 'key', pageTimeout: 6 * 60_000, suitesTimeout: 30 * 60_000,
   };
   for (let i = 0; i < args.length; i += 2) {
     const key = args[i].replace(/^--/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -284,6 +285,26 @@ async function suites(b, i) {
   summary.push({ scenario: 'rooms', i, status: roomsRes?.status ?? 'none', failed: roomsRes?.failed ?? null, ms: roomsRes?.results.map((s) => s.ms) });
 }
 
+// --steps-list "a,b,reload,c;d": the steps named, one by one, in /__s2/steps.html (www/steps.html,
+// in the Worker of the harness as it is), each group in a page of its own, going on after a step
+// that fails: to reach the steps that come after a failing one in its suite.
+async function steps(b, i) {
+  for (const group of (options.stepsList ?? '').split(';').filter(Boolean)) {
+    const url = `${BASE}__s2/steps.html?steps=${group}&run=${randomBytes(8).toString('hex')}`;
+    say(`S2 steps #${i}: ${group}`);
+    const from = events.mark();
+    await b.start(url);
+    const res = await result(url, options.suitesTimeout, from);
+    printResult(`steps #${i} (${group})`, url, res, from);
+    if (res === null) {
+      dumpPage(url, from);
+      await screenshot(`steps-${i}`);
+    }
+    summary.push({ scenario: 'steps', i, group, status: res?.status ?? 'none', ok: res?.results.filter((s) => s.ok).length ?? 0, failed: res?.results.filter((s) => !s.ok) ?? null });
+    await b.quit();
+  }
+}
+
 // The suites that fail on purpose: each page has to fail, naming its step and its error.
 async function selfcheck(b, i) {
   await b.start(`${BASE}acceptance.html`);
@@ -299,7 +320,8 @@ async function selfcheck(b, i) {
 
 async function main() {
   const server = await startServer(options.server, options.www, UPSTREAM);
-  const proxy = await startProxy({ port: PORT, upstream: UPSTREAM, events });
+  const stepsPage = readFileSync(new URL('./www/steps.html', import.meta.url));
+  const proxy = await startProxy({ port: PORT, upstream: UPSTREAM, events, extra: { '/__s2/steps.html': ['text/html; charset=utf-8', stepsPage] } });
   say(`test server at ${server.url}, the proxy at ${BASE}`);
   const b = browser();
   // Stopped from outside: the browser and the server go with the driver.
@@ -320,7 +342,7 @@ async function main() {
   });
   const once = events.wait((e) => e.kind === 'load' && e.ua, 600_000);
   once.then((e) => e && say(`user agent: ${e.ua}`));
-  const scenarios = { suites, accept, converge, pagehide, selfcheck };
+  const scenarios = { suites, accept, converge, pagehide, selfcheck, steps };
   try {
     for (const [name, times] of Object.entries(options.plan)) {
       for (let i = 1; i <= times; i += 1) {
