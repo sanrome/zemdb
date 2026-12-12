@@ -101,25 +101,27 @@ export const suites = {
   // The transport of the browser over `fetch`, against the real router through the vias of the
   // test server, which record each request and inject the faults of a step: the event stream that
   // opens at once, with the comment of the server; each message at its endpoint with its token;
-  // a `fetch` by hand, whose abort closes its connection; the limit of a response; the timeouts;
-  // dropped requests, aborted; the event stream block by block, its refusals and the limit of the
-  // streams, also with rooms that go in and out of `Live`; the permits of the syncs and of the
-  // transfers of the workers, downloads and uploads; and the acceptance with the real server,
-  // across a reload: offline, and caught up once the network is back, in `Live`.
+  // a `fetch` by hand, whose abort closes its connection; the timeouts; dropped requests, aborted;
+  // the event stream block by block, and its refusals; rooms that go in and out of `Live` over the
+  // limit of the streams; the permits of the syncs and of the uploads of the workers; then, behind
+  // the steps that let requests go, so that a connection one of them left taken would show there,
+  // the limit of a response, the limit of the streams and the permit of the downloads; and the
+  // acceptance with the real server, across a reload: offline, and caught up once the network is
+  // back, in `Live`.
   fetch: [
     { run: 'fetch_open' },
     { run: 'fetch_messages' },
     { run: 'fetch_abort_by_hand' },
-    { run: 'fetch_limits' },
     { run: 'fetch_timeouts' },
     { run: 'fetch_dropped' },
     { run: 'fetch_stream' },
     { run: 'fetch_refusals' },
-    { run: 'fetch_streams' },
     { run: 'fetch_streams_swapped' },
     { run: 'fetch_permits_syncs' },
-    { run: 'fetch_permits_transfers' },
     { run: 'fetch_permits_uploads' },
+    { run: 'fetch_limits' },
+    { run: 'fetch_streams' },
+    { run: 'fetch_permits_transfers' },
     { run: 'fetch_accept' },
     { reload: true },
     { run: 'fetch_accept_after_reload' },
@@ -287,6 +289,28 @@ export const suites = {
     { run: 'frozen_handover' },
     { closePeer: true },
   ],
+  // Spike: the suite of `fetch` without `fetch_dropped`, which hangs in the WebKit of Playwright.
+  fetch_nodropped: [
+    { run: 'fetch_open' },
+    { run: 'fetch_messages' },
+    { run: 'fetch_abort_by_hand' },
+    { run: 'fetch_timeouts' },
+    { run: 'fetch_stream' },
+    { run: 'fetch_refusals' },
+    { run: 'fetch_streams_swapped' },
+    { run: 'fetch_permits_syncs' },
+    { run: 'fetch_permits_uploads' },
+    { run: 'fetch_limits' },
+    { run: 'fetch_streams' },
+    { run: 'fetch_permits_transfers' },
+    { run: 'fetch_accept' },
+    { reload: true },
+    { run: 'fetch_accept_after_reload' },
+  ],
+  // Spike: three steps of `fetch`, each in a suite of its own.
+  u_by_hand: [{ run: 'fetch_abort_by_hand' }],
+  u_limits: [{ run: 'fetch_limits' }],
+  u_swapped: [{ run: 'fetch_streams_swapped' }],
   fails: [{ run: 'fails_on_purpose' }],
   fails_in_peer: [{ peer: 'fails_on_purpose' }],
   panics: [{ run: 'panics_on_purpose' }],
