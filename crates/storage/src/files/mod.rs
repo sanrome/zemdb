@@ -41,8 +41,10 @@ use std::path::{Path, PathBuf};
 /// The data directory of a disk engine.
 ///
 /// A file renamed or removed by path has no handle open, nor does the destination of a rename:
-/// the Origin Private File System refuses to move or remove a file that has one. An open file is
-/// renamed through its handle ([`RoomFile::rename`]).
+/// the Origin Private File System refuses to remove a file that has one, and, in Chromium and
+/// Firefox, to move it (Safari moves a file that another handle has open, and that handle goes on
+/// reading its content, and it replaces a destination open), so the engine never asks for either.
+/// An open file is renamed through its handle ([`RoomFile::rename`]).
 ///
 /// `Send + Sync`, except in WebAssembly, where the objects of JavaScript are neither.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -81,7 +83,8 @@ pub trait RoomFiles: Debug + EngineConcurrencyBounds + 'static {
 
     /// Renames `from` to `to`, replacing `to` if it exists. A rename that fails changes what
     /// neither `from` nor `to` holds. Where the layer cannot move a file with a handle open, one
-    /// open on `from` fails it with the error of a taken file ([`FileTaken`]).
+    /// open on `from` fails it with the error of a taken file ([`FileTaken`]): on the OPFS, in
+    /// Chromium and Firefox, and not in Safari, which moves it.
     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     /// Removes the file `path`; [`io::ErrorKind::NotFound`] if there is none. Where the layer
