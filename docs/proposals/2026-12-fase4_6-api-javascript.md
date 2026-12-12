@@ -2,7 +2,7 @@
 
 **Fecha:** 12 de Diciembre de 2026
 **Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
-**Estado:** En curso desde el 12 de Diciembre de 2026: el Lote 0 (el contrato), escrito, con su revisión cruzada (§2, Lote 0). Las decisiones DC47 a DC54 (§1) están en estado *Propuesta*: el dueño del proyecto las confirma antes del Lote 1 (`docs/METODOLOGIA.md` §2).
+**Estado:** En curso desde el 12 de Diciembre de 2026: el Lote 0 (el contrato), con su revisión cruzada en verde en su sexta ronda (§2, Lote 0). Las decisiones DC47 a DC54 (§1) están en estado *Propuesta*: el dueño del proyecto las confirma antes del Lote 1 (`docs/METODOLOGIA.md` §2).
 **Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.6. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
 **Parte de:** el SDK en el navegador de 4.5 ([plan](2026-11-fase4_5-navegador.md)): el despachador y su punto de entrada en el Worker (DC42), las claves en el Worker (DC43), la pestaña líder y su protocolo (DC41, DC46); y la fachada de 4.4 ([plan](2026-11-fase4_4-api-rust.md)). 4.5 cerró el 12 de Diciembre de 2026 (`690a9ff`): ningún lote de 4.6 la espera.
@@ -150,7 +150,7 @@ Preguntas escritas antes de correrlo (`docs/METODOLOGIA.md` §3). El código del
 
 | Orden | Lote | Dónde | Decisiones | Invariantes | Progreso |
 |---|---|---|---|---|---|
-| 0 | Contrato | Documentos | DC47 a DC54 | K14, y ajustes en §2, K2, K9 a K13 y K15 | En revisión |
+| 0 | Contrato | Documentos | DC47 a DC54 | K14, y ajustes en §2, K2, K9 a K13 y K15 | ✅ Revisión cruzada en verde; las *Propuestas*, a confirmar |
 | S1 | Spikes: Vite, Safari con la líder en segundo plano, lo que cruza el límite | Fuera del repo | DC48, DC50, DC52 | — | ⬜ |
 | 1 | El paquete y sus pruebas: el esqueleto, el crate del export, el armado y la CI | `packages/zemdb` y CI | DC47, DC52, DC53 | — | ⬜ |
 | 2 | Los valores de la página en el despachador | client | DC48 | K14, K2, K15 | ⬜ |
@@ -178,7 +178,7 @@ Preguntas escritas antes de correrlo (`docs/METODOLOGIA.md` §3). El código del
 - El claro de una columna cifrada llega a la aplicación y a ningún otro lado: el paquete no lo guarda fuera del último valor de un `watch` ni lo registra (INV-K9).
 - Un mensaje de la página que no es del codec no hace entrar en pánico al Worker (DC42).
 
-### Lote 0 · Contrato · En revisión
+### Lote 0 · Contrato · ✅ Revisión cruzada en verde (12 de Diciembre de 2026)
 **Objetivo:** el contrato contra el que se revisa cada lote de 4.6. Solo documentos.
 
 **Qué se hace:**
@@ -206,11 +206,12 @@ Preguntas escritas antes de correrlo (`docs/METODOLOGIA.md` §3). El código del
    - **Los ajustes:** la restauración no termina sola con una líder que no corre: espera con ella, el límite que DC46 ya acepta, que acotan `freeze` y la salida de Safari; y el `InUse` de la llamada 1025, que arma el paquete, con su forma, la doc de la variante, y sin contar `shutdown()` ni el `close()` de un `Watch`.
    - **Los menores:** el `limit`, en el punto de lo que se escribe de INV-K14; los dos modos del worker, `connected` y el worker que falta, en `RoomStatus`.
 4. **Cuarta ronda, acotada a las correcciones de la tercera: sin bloqueantes, 3 ajustes y 4 menores, corregidos.**
-   - **Los ajustes:** con una líder que no corre antes de contestar, el `Open` de la restauración vence a los 10 s con `InUse` (no espera con ella), y las llamadas esperan con ella solo si deja de correr después; `shutdown()` durante una restauración, en sus dos casos (el `Open` en vuelo, o con el `Open` contestado: la despedida de un seguidor, que puede esperar a una líder que no corre, o el apagado inmediato de una pestaña que lidera o no tiene líder), y lo que reciben las llamadas en cola (`Terminated`); y el orden de las notas de las rondas 2 y 3.
+   - **Los ajustes:** con una líder que no corre antes de contestar, el `Open` de la restauración vence a los 10 s con `InUse` (no espera con ella), y las llamadas esperan con ella solo si deja de correr después; `shutdown()` durante una restauración, en sus dos casos (el `Open` en vuelo, o la despedida, que puede esperar a una líder que no corre), y lo que reciben las llamadas en cola (`Terminated`); y el orden de las notas de las rondas 2 y 3.
    - **Los menores:** el `limit`, que convierte el Worker de la página, con `Config` sin columna; el `InUse` del paquete, documentado en su tipo de TypeScript y no en `ClientError`; el `Watch` cerrado durante la restauración; y los nombres de las propiedades, en camelCase.
 5. **Quinta ronda, acotada a las correcciones de la cuarta: sin bloqueantes, 2 ajustes y 3 menores, corregidos.**
    - **Los ajustes:** `lastError`, que quedaba en snake_case en dos lugares; y `shutdown()` con el `Open` contestado, que solo se despide si sigue a una líder (si lidera, o no tiene líder, se apaga sin esperar).
    - **Los menores:** una líder que deja de correr después de contestar la búsqueda deja esperando también al `Open`; los dos casos valen con `share`; y camelCase en las dos direcciones, también en las opciones de `open` y en `details`.
+6. **Sexta ronda, acotada a las correcciones de la quinta: sin bloqueantes ni ajustes, y 1 menor (la nota de la cuarta ronda, que había tomado una corrección de la quinta), corregido. Verde.**
 
 ### Lote 1 · El paquete y sus pruebas · ⬜
 **Objetivo:** el esqueleto del paquete, que arma y carga el Worker del SDK con el codec binario de hoy, y su paso en la CI. Sin la API de DC49.
@@ -263,6 +264,6 @@ Con dos revisores de contexto fresco y solo lectura (`docs/METODOLOGIA.md` §6):
 
 ## 4. Seguimiento
 
-**Avance:** el Lote 0 escrito el 12 de Diciembre de 2026, con su revisión cruzada. DC47 a DC54, *Propuestas*, a confirmar por el dueño del proyecto antes del Lote 1.
+**Avance:** el Lote 0 hecho el 12 de Diciembre de 2026, con su revisión cruzada en verde en su sexta ronda (1 bloqueante, 13 ajustes y 8 menores en la primera; 4 ajustes y 7 menores en la segunda; 2 ajustes y 2 menores en la tercera; 3 ajustes y 4 menores en la cuarta; 2 ajustes y 3 menores en la quinta; y 1 menor en la sexta, corregidos). DC47 a DC54, *Propuestas*, a confirmar por el dueño del proyecto antes del Lote 1.
 
 **Backlog abierto por 4.6:** ninguno todavía.
