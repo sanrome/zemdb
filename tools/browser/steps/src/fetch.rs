@@ -1269,14 +1269,14 @@ async fn stream(run: &str) -> Result<(), JsError> {
         let dir = scenario(run, name);
         let zemdb = facade(&dir, &transport, config(Freshness::Live), &tokens).await?;
         let room = zemdb.room(room_id.clone()).await.map_err(client("room"))?;
-        // The stream counts as open once the via saw every opening of the scenario: the event too
-        // long closes the first one, and the writes of the other client, if they came before the
-        // second one subscribed, would go by the first one, which the worker drops, and would
-        // come by no event.
+        // The stream counts as open once the via saw every opening of the scenario, at least: the
+        // event too long closes the first one, and the writes of the other client, if they came
+        // before the second one subscribed, would go by the first one, which the worker drops,
+        // and would come by no event. One more opening is told by the check below.
         let expected_opens = if name == "oversized" { 2 } else { 1 };
         let opened = || async {
             let saw = seen(&id).await?;
-            Ok(of(&saw, "events").len() == expected_opens
+            Ok(of(&saw, "events").len() >= expected_opens
                 && stream_open(&room).await?
                 && !of(&saw, "sync").is_empty())
         };
@@ -1338,8 +1338,10 @@ async fn stream(run: &str) -> Result<(), JsError> {
 /// native: `EventsDisabled` leaves it as in `Periodic` (its status says so), and it opens the
 /// stream again after `events_retry`, never before, while its heartbeats catch the room up;
 /// `Unauthorized` renews the token and opens the stream again at once with the new one;
-/// `Forbidden` renews the token before the next request of the room: a write, before the stream
-/// opens again after a retry, and also a heartbeat, for a refusal of one; and `RateLimited` opens it again after the backoff of the worker.
+/// `Forbidden` renews the token before the next request of the room once the worker took the
+/// refusal: a write, before the stream opens again after a retry (a heartbeat that took the token
+/// before goes with the old one), and also a heartbeat, for a refusal of one; and `RateLimited`
+/// opens it again after the backoff of the worker.
 #[wasm_bindgen]
 pub async fn fetch_refusals(run: String) -> Result<(), JsError> {
     within(LIMIT_MS, "fetch_refusals", refusals(&run)).await
@@ -1364,9 +1366,11 @@ async fn refusals(run: &str) -> Result<(), JsError> {
         let mut config = config(Freshness::Live);
         config.events_retry = Duration::from_secs_f64(RETRY_MS / 1000.0);
         if code == "Forbidden" {
-            // No heartbeat in flight while the refusal comes, and the stream opens again after a
-            // wait of up to 2 s, so that the write after the refusal is, almost always, the
-            // request that renews the token.
+            // Heartbeats 59 s apart, and the stream opens again after a wait of up to 2 s, so
+            // that the write after the refusal is, almost always, the request that renews the
+            // token. The first heartbeat goes at a moment drawn within the interval, though, and
+            // may be in flight when the refusal comes: one that took the token before the worker
+            // took the refusal goes with the old one.
             config.heartbeat_interval = Duration::from_secs(59);
             config.retry_base = Duration::from_secs(2);
             config.retry_max = Duration::from_secs(2);
@@ -1433,6 +1437,17 @@ async fn refusals(run: &str) -> Result<(), JsError> {
                         .is_some_and(|refused| refused["status"] == 403))
                 })
                 .await?;
+                // The via has the refusal before the worker reads its frame: the write goes once
+                // the worker took it, as its last error says, or a request renewed the token (a
+                // heartbeat that ends well clears the last error).
+                until("the worker takes the refusal", || async {
+                    let status = room.status().await.map_err(client("status"))?;
+                    let error = status.worker.and_then(|worker| worker.last_error);
+                    Ok(matches!(&error, Some(ClientError::Network(message))
+                        if message.contains("Forbidden"))
+                        || tokens.given() > first)
+                })
+                .await?;
                 let users = room.table("users").map_err(client("table"))?;
                 let row = zemdb_client::Row::new()
                     .with("id", Value::Int(1))
@@ -1449,18 +1464,34 @@ async fn refusals(run: &str) -> Result<(), JsError> {
                     .filter(|request| request["at"].as_f64().unwrap_or(0.0) > at)
                     .collect();
                 let has = |endpoint: &str| after.iter().any(|r| r["endpoint"] == endpoint);
-                let renewed = has("commit")
-                    && has("events")
-                    && after.iter().all(|request| authorization(request) != old)
+                // A heartbeat that took the token before the worker took the refusal has the old
+                // one, and may reach the server after the refusal, before the write: from the
+                // write on, every request has the new one, the stream that opens again included.
+                let write = after
+                    .iter()
+                    .position(|request| request["endpoint"] == "commit");
+                let renewed = has("events")
+                    && write.is_some_and(|write| {
+                        after.iter().enumerate().all(|(i, request)| {
+                            authorization(request) != old
+                                || (i < write && request["endpoint"] == "heartbeat")
+                        })
+                    })
                     && tokens.given() == first + 1;
                 check(renewed, || {
                     format!("after Forbidden, the requests were {after:?}")
                 })?;
+                let stale = after
+                    .iter()
+                    .filter(|request| authorization(request) == old)
+                    .count();
                 let renewing = after
-                    .first()
+                    .iter()
+                    .find(|request| authorization(request) != old)
                     .map_or("none", |r| r["endpoint"].as_str().unwrap_or("?"));
                 reactions.push(format!(
-                    "forbidden: {} requests after it with a new token, the first a {renewing}",
+                    "forbidden: {} requests after it, {stale} heartbeats with the old token, the \
+                     first with a new one a {renewing}",
                     after.len()
                 ));
             }
