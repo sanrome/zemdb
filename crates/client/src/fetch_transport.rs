@@ -185,10 +185,8 @@ impl FetchTransport {
         let request = Request::new_with_str_and_init(url, &init).map_err(failed)?;
         drop(init);
         let response = JsFuture::from(fetch(&request).map_err(failed)?);
-        aborting.request = Some(request);
         let response = rt::timeout(self.idle_timeout, response).await;
         let response = response.map_err(|_| self.stalled(url))?.map_err(failed)?;
-        aborting.response = Some(response.clone().unchecked_into());
         Ok((response.unchecked_into(), aborting))
     }
 
