@@ -1092,13 +1092,33 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
     })?;
 
     set_network(false).await?;
+    // How late the timers of the Worker come while the request goes: a Worker that stalls
+    // (its collector, a loaded machine) shows here.
+    let probe = js_sys::Function::new_no_args(
+        "let last = performance.now(), most = 0; \
+         const id = setInterval(() => { const at = performance.now(); \
+         most = Math.max(most, at - last - 10); last = at; }, 10); \
+         return () => { clearInterval(id); return most; };",
+    );
+    let stop: js_sys::Function = probe
+        .call0(&JsValue::NULL)
+        .map_err(failed("probe"))?
+        .unchecked_into();
     let started = now()?;
     let offline = transport.send(&beat, &token).await;
     let offline_took = now()? - started;
+    let late = stop.call0(&JsValue::NULL).ok().and_then(|late| late.as_f64()).unwrap_or(-1.0);
     set_network(true).await?;
+    let saw = seen(&id).await?;
     let failed = matches!(&offline, Err(err) if err.0.contains(" failed: "));
     check(failed && !stalled(&offline), || {
-        format!("a request cut by the network gave {offline:?}")
+        format!(
+            "a request cut by the network gave {offline:?} after {offline_took:.0} ms; meanwhile \
+             the timers of the Worker came {late:.0} ms late at most, and then the via had {} \
+             heartbeats and {} streams in flight",
+            flight(&saw, "in_flight", "heartbeat"),
+            flight(&saw, "in_flight", "events")
+        )
     })?;
     check(offline_took < IDLE_MS + LATE_MS, || {
         format!("a request cut by the network failed after {offline_took} ms")
@@ -1107,7 +1127,7 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
         "with an idle timeout of {IDLE_MS} ms, silent requests were cut after {cuts:.1?} ms and \
          a silent opening of the stream after {took:.1} ms; one delayed took {delayed_took:.1} \
          ms, a slow one {slow_took:.1} ms, and one cut by the network failed after \
-         {offline_took:.1} ms: {}",
+         {offline_took:.1} ms (timers late by {late:.0} ms at most): {}",
         offline.err().map(|err| err.0).unwrap_or_default()
     ));
     Ok(())
@@ -1274,6 +1294,15 @@ async fn stream(run: &str) -> Result<(), JsError> {
             Ok(stream_open(&room).await? && !of(&saw, "sync").is_empty())
         };
         until(&format!("the stream of {name} opens and syncs"), opened).await?;
+        {
+            let saw = seen(&id).await?;
+            note(&format!(
+                "trace {name}: taken as open with {} streams seen, {} in flight, {} syncs",
+                of(&saw, "events").len(),
+                flight(&saw, "in_flight", "events"),
+                of(&saw, "sync").len()
+            ));
+        }
         for key in 1..=3 {
             writer.write(&room_id, key).await?;
         }
