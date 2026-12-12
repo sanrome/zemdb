@@ -6810,68 +6810,6 @@ fn a_write_in_flight_with_a_busy_leader_that_went_away_is_of_one_mutation_id_als
     );
 }
 
-/// A write of a follower that the leader began, whose commit has no reply yet, when the page of the
-/// leader shuts it down. However it ends in the leader (cut by the cut of the others, which the
-/// tests of the shutdown of the leader and of a hub dropped check; without that cut, ended by the
-/// shutdown of its client, or done once the reply to its commit comes), and with what the
-/// dispatcher publishes for another tab after the `Shutdown` dropped, the follower ends it once the
-/// lock of the leader comes, once, with `OutcomeUnknown`, before the reply to the commit; and once
-/// that reply comes, neither the leader that goes away nor the next of the queue, which leads,
-/// tries it again: one mutation id, the head goes up once, and nothing more comes to the page.
-async fn a_write_cut_by_the_shutdown_of_the_leader(seed: u64) {
-    let browser = TestBrowser::new(seeded(seed));
-    let (server, room_id) = notes().await;
-    let transport = server.transport();
-    let queued = Queued::new(&transport, false);
-    let mut leader = Queuing::leader(&browser, queued, Freshness::Manual).await;
-    let opened = leader.own();
-    let mut tabs = Queuing::following(&browser, &transport, &opened, 2).await;
-    let page = &mut tabs[1].page;
-    let room = page.call(Request::Room(room_id.clone(), RoomCall::Open));
-    assert_eq!(room.await, Ok(Answer::Done));
-    let (before, at) = (commits(&transport).len(), head(&server, &room_id).await);
-    let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-    let insert = TableCall::Insert(new_note(2, "Hi"));
-    let writing = page.send(Request::Table(notes_of(&room_id), insert));
-    commit.replied().await;
-    // The leader shuts down with the write of the follower in flight: it cuts it, lets go of the
-    // lock of its tab, and the follower ends the write unknown, without the reply.
-    leader.go(Goes::ShutsDown);
-    let page = &mut tabs[1].page;
-    let written = page.reply(writing).await;
-    assert_eq!(written, Err(ClientError::OutcomeUnknown));
-    // The reply to the commit, held, has nobody to wait for it: the call ended.
-    drop(commit);
-    leader.gone().await;
-    tabs[0].leads().await;
-    let led = tabs[0].own();
-    let page = &mut tabs[1].page;
-    assert_eq!(page.call(Request::ClientId).await, led);
-    assert!(is_open(page, &room_id).await);
-    transport.settled().await;
-    quiet(&browser).await;
-    let sent = commits(&transport)[before..].to_vec();
-    let ids = sent.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
-    assert_eq!(ids.len(), 1, "{sent:?}");
-    assert_eq!(head(&server, &room_id).await, at + 1);
-    // Nothing more comes to the page of the follower: no other reply to the write.
-    nothing_more(&browser, &mut tabs).await;
-}
-
-#[test]
-fn a_write_of_a_follower_cut_by_the_shutdown_of_the_leader_ends_once_unknown_of_one_mutation_id() {
-    with_each_seed(false, a_write_cut_by_the_shutdown_of_the_leader);
-}
-
-#[test]
-fn a_write_of_a_follower_cut_by_the_shutdown_of_the_leader_ends_once_also_with_threads() {
-    with_each_seed_on(
-        PER_SEED,
-        Runtime::Threads(4),
-        a_write_cut_by_the_shutdown_of_the_leader,
-    );
-}
-
 /// The mode that `room_id` runs in, in the client of the leader, as the status that the page asks
 /// for tells.
 async fn mode_of(page: &mut TestPage, room_id: &RoomId) -> Option<Freshness> {

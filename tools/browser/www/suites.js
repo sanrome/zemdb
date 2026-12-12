@@ -101,22 +101,27 @@ export const suites = {
   // The transport of the browser over `fetch`, against the real router through the vias of the
   // test server, which record each request and inject the faults of a step: the event stream that
   // opens at once, with the comment of the server; each message at its endpoint with its token;
-  // the limit of a response; the timeouts; dropped requests, aborted; the event stream block by
-  // block, its refusals and the limit of the streams; the permits of the syncs and of the
-  // transfers of the workers, downloads and uploads; and the acceptance with the real server,
-  // across a reload: offline, and caught up once the network is back, in `Live`.
+  // a `fetch` by hand, whose abort closes its connection; the timeouts; dropped requests, aborted;
+  // the event stream block by block, and its refusals; rooms that go in and out of `Live` over the
+  // limit of the streams; the permits of the syncs and of the uploads of the workers; then, behind
+  // the steps that let requests go, so that a connection one of them left taken would show there,
+  // the limit of a response, the limit of the streams and the permit of the downloads; and the
+  // acceptance with the real server, across a reload: offline, and caught up once the network is
+  // back, in `Live`.
   fetch: [
     { run: 'fetch_open' },
     { run: 'fetch_messages' },
-    { run: 'fetch_limits' },
+    { run: 'fetch_abort_by_hand' },
     { run: 'fetch_timeouts' },
     { run: 'fetch_dropped' },
     { run: 'fetch_stream' },
     { run: 'fetch_refusals' },
-    { run: 'fetch_streams' },
+    { run: 'fetch_streams_swapped' },
     { run: 'fetch_permits_syncs' },
-    { run: 'fetch_permits_transfers' },
     { run: 'fetch_permits_uploads' },
+    { run: 'fetch_limits' },
+    { run: 'fetch_streams' },
+    { run: 'fetch_permits_transfers' },
     { run: 'fetch_accept' },
     { reload: true },
     { run: 'fetch_accept_after_reload' },

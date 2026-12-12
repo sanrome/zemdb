@@ -16,11 +16,8 @@ pub(crate) const GENERATION: char = '~';
 /// which gives it for nothing else.
 pub(crate) const TAKEN_BY_OPEN: &[&str] = &["NoModificationAllowedError", "InvalidStateError"];
 
-/// The errors the browser gives a `move()` of a file that a handle has open, as it gives them to
-/// `createSyncAccessHandle`: `NoModificationAllowedError` in Chromium and Firefox, when another
-/// handle has it open; and `InvalidStateError` in Safari, only for a `move()` through the handle
-/// that has it open, which the layer never makes (Safari 27.2 moves a file that another handle
-/// has open, and that handle goes on reading its content).
+/// The errors the browser gives a `move()` of a file that another handle has open, as it gives
+/// them to `createSyncAccessHandle`.
 pub(crate) const TAKEN_BY_MOVE: &[&str] = TAKEN_BY_OPEN;
 
 /// The error the browser gives a `removeEntry` of a file that another handle has open, in the
