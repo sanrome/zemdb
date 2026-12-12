@@ -1,0 +1,241 @@
+# API de JavaScript — Plan de la sub-fase 4.6
+
+**Fecha:** 12 de Diciembre de 2026
+**Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
+**Estado:** En curso desde el 12 de Diciembre de 2026: el Lote 0 (el contrato), escrito, con su revisión cruzada (§2, Lote 0). Las decisiones DC47 a DC54 (§1) están en estado *Propuesta*: el dueño del proyecto las confirma antes del Lote 1 (`docs/METODOLOGIA.md` §2).
+**Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.6. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
+**Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
+**Parte de:** el SDK en el navegador de 4.5 ([plan](2026-11-fase4_5-navegador.md)): el despachador y su punto de entrada en el Worker (DC42), las claves en el Worker (DC43), la pestaña líder y su protocolo (DC41, DC46); y la fachada de 4.4 ([plan](2026-11-fase4_4-api-rust.md)). 4.5 cerró el 12 de Diciembre de 2026 (`690a9ff`): ningún lote de 4.6 la espera.
+
+---
+
+## 0. Resumen
+
+- **Qué.** La API del SDK para una página del navegador, en TypeScript:
+  - un paquete con tipos de TypeScript que abre el cliente en un Worker dedicado y le habla por mensajes: el cliente, las salas, las tablas, el CRUD, los escaneos y `watch`, con las representaciones de DC14 y errores con un código (DC49);
+  - el codec de objetos de JavaScript del punto de entrada del Worker, que reemplaza al binario de 4.5 entre la página y su Worker (DC42), y los valores de la página, que la líder resuelve contra el esquema (DC48, INV-K14);
+  - lo que la página hace por el SDK: pedir `persist()` al abrir, esperar a que una página prerenderizada se active, darle al Worker los tokens y las claves, terminarlo en `pagehide`, en `freeze` y ante su `error`, y abrirlo otra vez cuando la página vuelve del *back/forward cache* (DC50, DC51);
+  - Safari con la pestaña de la líder en segundo plano más de 240 s, con la salida que elija el paquete (DC50, con el paso S1);
+  - la carga del Worker y del wasm con un bundler común, Vite (DC52);
+  - las pruebas del paquete en navegadores headless, con su paso en la CI, y la aceptación: la app de referencia en TypeScript corre sus escenarios en el navegador, y su réplica sobrevive a recargar la página (DC53).
+- **Dónde.** El paquete, en `packages/zemdb/` (TypeScript, y un crate chico que exporta el punto de entrada del Worker con `wasm-bindgen`, DC47). Lo que es Rust de producción (los valores de la página en el despachador y el codec de objetos de JavaScript) vive en `zemdb-client`, en el alcance auditado. El TypeScript del paquete también es producción: cada lote que lo toca tiene su revisión de delta, y cuenta para las ~300 líneas de la regla 1 de `docs/METODOLOGIA.md` §4. El servidor, el storage y el núcleo no cambian.
+- **El modelo de amenaza.** No cambia de forma: el paquete corre en la página, que ya es la aplicación (§2 de `INVARIANTES.md`, DC11), y lo que cruza el límite del Worker ya estaba en DC14 y DC42. §2 precisa que el paquete es parte de la aplicación, y lo que la página le pide al navegador (`persist()`, el prerender y los eventos del ciclo de vida de la página). No pide una auditoría amplia (§1.4): INV-K14, que es nueva en el código, se audita en la revisión de cierre (§3), con las demás que toca 4.6.
+- **Qué no.** Los tipos de TypeScript generados desde el esquema y los bindings para apps móviles (fuera de la v0.1, §A.12 del plan de la fase); publicar el paquete en npm (DC47); un `SharedWorker` o un Service Worker; un *ping* entre pestañas (DC46, *No hay ping en la v0.1*); otros bundlers que Vite más allá de la opción de dar el Worker (DC52); un hook de React propio (`watch` se usa con `useSyncExternalStore`, sin depender de React).
+- **Decisiones nuevas:** DC47 a DC54 (§1), *Propuestas*. Precisan decisiones de la fase y de 4.5:
+  - DC14 (las representaciones, con los valores que la líder resuelve contra el esquema, el modo `int64` por página y los códigos de error, DC48 y DC49);
+  - DC42 (el codec de objetos de JavaScript y su punto de entrada, DC48);
+  - DC46 (los valores de la página entre las pestañas, con otra versión del protocolo, DC48; la salida de una líder que no corre, DC50);
+  - DC41 (la página que termina el Worker también en `freeze`, y lo abre otra vez al volver, DC50);
+  - DC8 (`persist()` desde la página, DC50);
+  - DC30 y DC43 (el token y las claves desde la página, DC51);
+  - DC32 (el error de un valor de la página, `InvalidOperation`, DC48).
+- **Spikes:** el paso S1 de 4.6 (§1.2), antes de los lotes que dependen de él: Vite con el Worker y el wasm del paquete (DC52), y Safari con la pestaña de la líder en segundo plano (DC50). El prerender en Chromium ya lo midió S5 (6) de 4.5; Firefox y Safari no prerenderizan una página (§1.2.2 del plan de 4.5).
+- **Cómo cierra:** con una revisión de cierre (`docs/METODOLOGIA.md` §6), con dos revisores (§3), con las pruebas del paquete en verde en Chromium y Firefox en la CI, y la página de aceptación del paquete corrida en Safari en el paso S2.
+
+---
+
+## 1. Decisiones
+
+Las de la fase que implementa esta sub-fase: DC8 (`persist()`), DC14 (la API de JavaScript sobre un Worker, con sus representaciones) y DC4 (la app de referencia, como criterio de aceptación); y de 4.5, DC41, DC42, DC43 y DC46, sobre las que se arma el paquete. Esta sub-fase agrega las siguientes:
+
+| ID | Decisión | Lotes | Estado |
+|---|---|---|---|
+| **DC47** | El paquete: dónde vive, cómo se arma y cómo se distribuye | 1 | Propuesta |
+| **DC48** | Los valores de la página: el codec de objetos de JavaScript en el Worker, y la líder que los resuelve contra el esquema (INV-K14) | 2, 3 | Propuesta |
+| **DC49** | La forma de la API de TypeScript, sus errores y `watch` | 4, 5 | Propuesta |
+| **DC50** | El ciclo de vida de la página: `persist()`, el prerender, `pagehide`, `freeze`, el `error` del Worker, la vuelta del bfcache y la líder en segundo plano | 4, 6 | Propuesta (la salida de Safari, con el paso S1) |
+| **DC51** | El token y las claves, desde la página | 4 | Propuesta |
+| **DC52** | La carga del Worker y del wasm con Vite | 1, 7 | Propuesta (con el paso S1) |
+| **DC53** | Las pruebas del paquete y la aceptación | 1, 3, 5, 6, 7 | Propuesta |
+| **DC54** | El paquete nunca repite una escritura ni un `discard` | 4, 6 | Propuesta |
+
+### DC47 · El paquete
+- **Dónde:** `packages/zemdb/`, un paquete de npm (`zemdb`, con `"private": true` en la v0.1), con:
+  - `src/`: el TypeScript de la página (la API, DC49) y el script del Worker (`src/worker.ts`), que guarda los mensajes desde su primera línea, carga el wasm y llama al punto de entrada (DC42, *Precisado en el Lote 12*: los mensajes que llegan antes);
+  - `crate/`: `zemdb-js`, un crate `cdylib` de una sola función `#[wasm_bindgen]`, que llama al punto de entrada del codec de objetos de JavaScript de `zemdb-client` (DC48). Es su propio workspace de Cargo, como `tools/browser`, con su `Cargo.lock` y la versión de `wasm-bindgen` igual a la del de la raíz: el export vive fuera del cliente para que una aplicación de Rust en wasm32 que enlaza `zemdb-client` no lo traiga (DC42, *Precisado en el Lote 12*). Toda la lógica de Rust vive en `zemdb-client`, en el alcance auditado;
+  - `test/`: sus pruebas (DC53).
+- **Cómo se arma:** `npm run build` corre `build.sh`, que verifica que la versión de `wasm-bindgen` es la misma en los dos locks y en el CLI (como el del arnés), compila el crate en release para `wasm32-unknown-unknown`, lo enlaza con `wasm-bindgen --target web` y compila el TypeScript con `tsc` a `dist/` (ESM, con sus `.d.ts`). Sin `wasm-pack`: es otra herramienta encima del mismo CLI que el arnés ya usa y fija.
+- **La distribución:** en la v0.1 no se publica en npm. La app real lo usa por ruta mientras se desarrollan juntos, o por el `.tgz` de `npm pack` de un commit (§6 del plan de la fase: fijada a un commit). Un `prepare` que compile Rust al instalar desde git pediría el toolchain a quien instala: no se hace.
+- **Alternativas descartadas:** el paquete en `crates/` (es un paquete de npm, no un crate); el export en `zemdb-client` (DC42 ya lo descartó); `wasm-pack`.
+
+### DC48 · Los valores de la página (INV-K14; precisa DC14, DC42 y DC46)
+- **El problema.** La fachada exige un valor del tipo de cada columna (DC32), y un valor de JavaScript no siempre dice cuál: un `number` puede ir a una columna `Int` o `Float`, y un `string`, a una `String` o `Uuid`. El tipo de la columna lo sabe el esquema, que tiene el cliente, y el cliente está en la líder: el Worker de un seguidor no lo tiene (DC46).
+- **La decisión: la líder los resuelve contra el esquema.** El despachador suma un valor de la página (`PageValue`), con un caso por lo que llega de JavaScript (`null`, `boolean`, `number` como `f64`, `bigint` dentro de i64, `string`, `Uint8Array` y `Date` como sus milisegundos) y un caso con un `Value` ya tipado (el que usan el codec binario y las pruebas). Las filas, las claves, los cambios de un `update` y los límites de un `scan` de los comandos de las tablas y de `watch` llevan valores de la página, y el despachador los resuelve con el esquema de la tabla en el momento de la llamada (un acceso `pub(crate)` de la fachada a las columnas de la tabla), antes de llamarla:
+  - `Int`: un `number` que es un entero seguro (`Number.isSafeInteger`, también `-0`, que es `0`) o un `bigint` dentro de i64;
+  - `Float`: un `number` (`-0` queda `0`, porque `zemdb-core` lo canonicaliza; un `NaN` en una columna de la clave se rechaza);
+  - `Timestamp`: un `Date` válido (un `Date` inválido, o fuera de i64 en milisegundos, se rechaza);
+  - `Uuid`: un `string` con la forma de un UUID, en cualquier caso;
+  - `String`, `Bytes` y `Bool`: un `string`, un `Uint8Array` y un `boolean`; `Null`: `null`.
+
+  Cualquier otra combinación es `InvalidOperation` (DC32: un error local, antes de mandar nada), con un mensaje que nombra la tabla y la columna, sin el valor. La resolución no hace nada que la fachada no haga después: la fachada sigue validando la fila resuelta como hoy.
+- **El codec de objetos de JavaScript,** en el Worker de cada pestaña (`zemdb-client`, con la feature `wasm`): el segundo codec de DC42, sobre el mismo despachador y la misma pestaña (`Tab`). Un punto de entrada propio (`start_js_worker`), al lado de `start_worker`, que comparte con él todo menos la lectura de un mensaje y su publicación (DC42, *intercambiable*: el segundo codec es el que pide el trait). Lo que hace:
+  - **de la página al Worker:** un mensaje es un objeto plano por *structured clone*, con su id, su comando y sus argumentos, y la clave de una sala en un campo propio (un `CryptoKey`, como en DC43). Lo convierte en un `Command` con valores de la página. Un `string` con surrogates sueltos se rechaza ahí (`InvalidOperation`, con la tabla y la columna), sin reemplazarlos; un `bigint` fuera de i64, también. Lo que no es un mensaje del codec se ignora, y uno con id que no convierte recibe `Config`, como en el binario;
+  - **del Worker a la página:** cada respuesta y aviso, como un objeto. Una fila, como un objeto con sus columnas (la fachada ya da todas las del esquema, DC32); `Int` como `number` o `bigint`, según el modo `int64` de la página, que va en su `Open` y es de la pestaña, no del cliente (no entra en la compatibilidad de la búsqueda de la líder, DC46); `Timestamp` como `Date`; `Uuid` en minúsculas y con guiones; `Bytes` como `Uint8Array`. En el modo `number`, un `Int` fuera de ±(2⁵³−1), o un `Timestamp` fuera del rango de `Date`, hace fallar la lectura con `OutOfRange`, que nombra la tabla y la columna (el codec las sabe por el comando, o por la suscripción): nunca un valor redondeado. Es un código del paquete, no una variante de `ClientError` (DC49);
+  - **lo que no cambia:** las claves al lado del comando, el *panic hook*, los mensajes que llegan antes, la pestaña y su protocolo (DC42, DC46).
+- **Entre las pestañas,** los comandos de un seguidor llevan sus valores de la página con el codec binario, así que los resuelve la líder; los bytes de los mensajes cambian, y sube `TABS_PROTOCOL_VERSION` (DC46, *La versión del protocolo*): una líder de otro build contesta y el seguidor recibe `InUse`. Lo que la líder resuelve y le devuelve a un seguidor son `Value`s tipados, que el Worker del seguidor convierte con el modo de su página.
+- **Alternativas descartadas:**
+  - **resolver en la página** con el esquema: cada pestaña necesitaría el esquema, que un seguidor tendría que pedirle a la líder, y su copia correría detrás de un cambio de esquema (una columna se agrega en cualquier momento, `ARCHITECTURE.md` §3.1);
+  - **un codec en TypeScript sobre el binario:** reimplementar `bincode` en TypeScript, con bytes que dependen del build (DC42);
+  - **que la fachada acepte un `Float` en una columna `Int`:** cambia DC32 en Rust por algo que pide solo JavaScript.
+
+### DC49 · La forma de la API de TypeScript (precisa DC14)
+- **Abrir:** `open(options): Promise<ZemdbClient>`, con `server`, `person` (la persona, DC15), `directory`, `share` (DC46), `int64` (`'number'` por defecto, o `'bigint'`), `token` (DC51), `freshness` y las demás opciones de `ClientConfig` que elige la aplicación, y `worker` (DC52). Valida las opciones en la página (los tipos), y el Worker, como hoy (`Config`).
+- **`ZemdbClient`:** `clientId`, `persisted` (DC50), `room(roomId): Promise<Room>`, `shutdown(): Promise<void>`, y `onTerminated(callback)` (DC50).
+- **`Room`:** `roomId`, `table(name): Table` (sin ir al Worker: el nombre lo valida la primera llamada), `setKey(key: CryptoKey)` y `removeKey()` (DC51), `status()`, `sync()`, `setFreshness(mode)`, `close()` y `discard()`.
+- **`Table`:** `get(key)`, `scan(scan?)`, `insert(row)`, que devuelve la clave, `update(key, changes)`, `delete(key)`, `watch(key)` y `watchScan(scan?)`. El escaneo es un objeto (`{ from?, to?, backward?, limit?, columns? }`, con límites inclusivos o exclusivos, como `Scan`). Las filas y las claves son objetos con nombres de columna (DC14); el tipo de una fila lo puede dar la aplicación (`room.table<Vote>('votes')`), sin verificarlo: los tipos generados desde el esquema son de después de la v0.1.
+- **Los errores:** `ZemdbError extends Error`, con `code` y `details`. Un `code` por variante de `ClientError` (`Config`, `Storage`, `RoomClosed`, `Network`, `FailedClosed`, `ConstraintViolation`, `RowMissing`, `OutcomeUnknown`, `Validation`, `InvalidOperation`, `Crypto`, `Decryption`, `PrecheckFailed`, `Offline` e `InUse`), con lo que lleva cada una en `details` (la sala, la restricción y su tipo); y dos del paquete: `OutOfRange` (DC48) y `Terminated` (el Worker de la página ya no corre, DC50). Un test fija que cada variante de `ClientError` tiene su código.
+- **`watch`:** devuelve un `Watch<T>` con `subscribe(callback): () => void`, `getSnapshot(): WatchSnapshot<T>` y `close()` (el `unwatch`), para `useSyncExternalStore` (DC14). Su valor: `{ status: 'pending' }` hasta el primero; `{ status: 'ready', value }`; `{ status: 'error', error, value? }` con el último valor, si hubo; y `{ status: 'ended', value? }`. Cada estado es un objeto nuevo y congelado (`Object.freeze`, también las filas y los arrays; un `Uint8Array` y un `Date` no se pueden congelar: no se modifican por contrato), que cambia de referencia solo cuando llega un valor, un error o el fin: el despachador ya no publica un valor igual al último (DC35, DC46). El paquete confirma cada valor apenas lo guarda (`Confirm`), así que a lo sumo uno está en vuelo, y retiene solo el último (INV-K15).
+- **Concurrencia:** como la API de Rust, dos llamadas en vuelo no tienen orden entre sí (DC42); cada una es una promesa que se resuelve con la respuesta de su id.
+
+### DC50 · El ciclo de vida de la página (precisa DC8, DC41 y DC46)
+- **`persist()`:** `open` llama a `navigator.storage.persist()` en la página (en un Worker no existe), antes de crear el Worker, sin esperar a nadie más que al navegador; su resultado queda en `persisted`, y un rechazo o un `false` no hacen fallar la apertura (S1 de DC8: sin interacción, suele dar `false`).
+- **El prerender:** en una página prerenderizada (`document.prerendering`), `open` espera a `prerenderingchange` antes de crear el Worker. S5 (6) midió que en Chromium los Web Locks de una página prerenderizada llegan recién cuando se muestra; esperar evita además que una página que nadie vio busque, siga o tome el directorio, o pida un token.
+- **`pagehide`:** la página termina su Worker (DC41). Sus llamadas en vuelo terminan: una escritura o un `discard`, con `OutcomeUnknown` (INV-K2, DC54); las demás, con `Terminated`. Sus `watch` no terminan: esperan a la vuelta.
+- **La vuelta del bfcache** (`pageshow` con `persisted`, en Chromium y Safari): el paquete crea otro Worker, lo abre con las mismas opciones y restaura lo de la página en el orden del relevo de DC46 (sus claves, sus salas, sus modos y sus `watch`, que siguen con su último valor hasta el primero nuevo, y no lo repiten si no cambió). Lo que la aplicación llama mientras tanto espera a que termine. Nunca se manda otra vez una escritura ni un `discard` (DC54). Una restauración que falla (por ejemplo, `InUse`) termina cada `watch` con su error y deja el cliente `Terminated`. Firefox no guarda en el bfcache una página con Web Locks (§1.2.2 del plan de 4.5): vuelve cargada, con una apertura nueva de la aplicación.
+- **`freeze` y `resume`** (Chromium): igual que `pagehide` y la vuelta: una página congelada no corre sus Workers, y una líder congelada deja esperando a las demás (DC46, *Una pestaña que no corre*).
+- **El `error` del Worker** (un pánico o una reserva que falla, DC42): la página lo termina, sus llamadas en vuelo terminan como en `pagehide`, sus `watch` terminan con `Terminated`, y el cliente queda `Terminated`: toda llamada da `Terminated` y se llama a `onTerminated`. No se reabre solo: un pánico que se repite volvería a empezar.
+- **La líder en segundo plano en Safari,** donde no hay `freeze` y el Worker se suspende a los ~240 s con su lock tomado (S5 (5) y (6) de 4.5): **se decide con el paso S1** (§1.2). Las opciones de DC46:
+  1. **terminar el Worker de una página que lleva oculta un rato** (`visibilitychange`, con un plazo menor que los 240 s, por ejemplo 180 s) y abrirlo otra vez al volver a mostrarse, como en la vuelta del bfcache: cuesta un relevo (y en una sola pestaña, una reapertura) cada vez que una página se oculta más que el plazo;
+  2. **no hacer nada:** las demás esperan a que vuelva, como hoy.
+
+  La propuesta es la 1, solo donde no hay `freeze`, si el paso S1 confirma que los timers de una página oculta de Safari se disparan antes de los 240 s; si no, la 2, con el límite en `ARCHITECTURE.md` y en §4 de `INVARIANTES.md`.
+
+### DC51 · El token y las claves, desde la página (precisa DC30 y DC43)
+- **El token:** la opción `token: (request: { clientId, roomId }) => Promise<string | null>`. El paquete contesta cada `Notice::Token` con lo que da (`null`, o una excepción, es "sin token"); el plazo es el del Worker (DC30: 60 s, y 5 s antes de pedírselo a otra pestaña, DC46). Sin la opción, contesta `null`: la sala abre sin red si tiene metadatos (DC36).
+- **Las claves:** `room.setKey(key)` manda el `CryptoKey` al lado del comando (DC43), y `removeKey()` lo saca; la página las recuerda para restaurarlas (DC50). Una clave que no es AES-GCM de 256 bits que cifra y descifra es `Config`, como hoy. El paquete no crea ni guarda claves: son de la aplicación (§2).
+
+### DC52 · La carga con Vite
+- **El Worker:** el paquete lo crea con `new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })`, la forma que Vite (y webpack 5) reconocen para emitir el Worker como un archivo propio; el wasm, desde el Worker, con `new URL('./zemdb_bg.wasm', import.meta.url)`. La opción `worker: () => Worker` reemplaza la creación para otro bundler o una CSP propia.
+- **En desarrollo,** Vite preempaqueta las dependencias, lo que rompe las rutas de `import.meta.url`: la guía del paquete pide `optimizeDeps.exclude: ['zemdb']`. **Se confirma con el paso S1**, con `vite dev` y `vite build`.
+- **Sin cabeceras especiales:** el SDK no usa `SharedArrayBuffer`, así que no pide aislamiento entre orígenes.
+
+### DC53 · Las pruebas del paquete y la aceptación
+- **Unitarias del TypeScript,** en Node (`node:test`, sin dependencias), con un Worker falso: los ids y las promesas, los errores, el almacén de `watch` y la restauración.
+- **En el navegador,** con Playwright (el del arnés), en Chromium y Firefox en la CI: un job nuevo, `package`, que arma el paquete, arranca el servidor de pruebas del arnés (`tools/browser/server`) y corre `packages/zemdb/test/`.
+- **INV-K14:** ida y vuelta de cada tipo de valor en las dos direcciones, en los dos modos de `int64`, con generadores al azar con semilla (la semilla se imprime al fallar), más los casos de *Cómo intentar romperla*; también a través de una líder (un seguidor escribe y lee).
+- **Los unitarios en wasm32** del codec de objetos de JavaScript, como los del cliente (`wasm-bindgen-test`); y en nativo, la resolución del despachador.
+- **La aceptación** (el criterio de §4.6 del plan de la fase): la app de referencia (§6 del plan de la fase) en TypeScript, en `packages/zemdb/example/`, armada con `vite build`, corre sus escenarios en el navegador contra el servidor de pruebas, con un cliente nativo del arnés para los de varios miembros, y su réplica sobrevive a recargar la página; y la página que vuelve del bfcache, en el Chromium propio del par `pagehide` de 4.5.
+- **El paso S2,** como el de 4.5: la página de aceptación del paquete en Safari, en un runner de macOS.
+
+### DC54 · El paquete nunca repite una escritura ni un `discard` (INV-K2)
+- Cada escritura y cada `discard` de la aplicación es un solo comando, que el paquete no manda otra vez: ni después de un `pagehide`, ni de un `freeze`, ni al restaurar (DC50). Si su respuesta no llegó, es `OutcomeUnknown`, como una escritura cuyo resultado no se conoce (INV-K2). Restaurar manda solo lo que se puede repetir: las claves, las salas, sus modos y sus `watch`.
+
+### 1.1. Lo que hereda
+- **De 4.5:** el despachador, la pestaña y su protocolo, las claves, el punto de entrada y su codec binario (DC42, DC43, DC46); el arnés del navegador (DC44), su servidor de pruebas y el Chromium propio del par `pagehide`.
+- **De §4.6 del plan de la fase:** el prerender y Safari con la líder en segundo plano más de 240 s, que el paso S2 de 4.5 no pudo medir (§1.2.2 de su plan).
+- **Del backlog de 4.5** que toca el navegador (DEF-208, DEF-210): no entran en 4.6 salvo que un lote los toque; si uno lo hace, lo dice su nota.
+
+### 1.2. Spikes (el paso S1)
+Preguntas escritas antes de correrlo (`docs/METODOLOGIA.md` §3). El código del spike no se mergea.
+1. **Vite** (DC52): con un proyecto mínimo que usa el paquete por ruta, ¿`vite dev` y `vite build` emiten y cargan el Worker y el wasm con las formas de DC52? ¿Hace falta `optimizeDeps.exclude`? ¿Cuánto pesa el wasm en release, sin comprimir y con gzip?
+2. **Safari con la líder en segundo plano** (DC50), en un runner de `macos-latest` con un driver, como el paso S2 de 4.5:
+   1. con dos pestañas y la de la líder oculta más de 240 s, ¿una escritura de la otra espera hasta que la líder vuelve, y cuánto tarda en correr después?
+   2. ¿un `setTimeout` de la página oculta (no del Worker) se dispara antes de los 240 s, y con qué demora?
+   3. con la opción 1 de DC50 (terminar el Worker a los 180 s oculta), ¿la otra pestaña lidera, y la página que vuelve restaura sus salas y sus `watch`?
+3. **Lo que cruza el límite** (DC48), en Chromium, Firefox y Safari: ¿el *structured clone* entre la página y su Worker conserva `-0`, `NaN`, un `bigint` de 64 bits, un `Date` inválido y un `Uint8Array` vacío? ¿`JsString::is_valid_utf16` detecta un surrogate suelto en los tres?
+
+---
+
+## 2. Lotes
+
+| Orden | Lote | Dónde | Decisiones | Invariantes | Progreso |
+|---|---|---|---|---|---|
+| 0 | Contrato | Documentos | DC47 a DC54 | K14, y ajustes en §2, K2, K9 a K11, K13 y K15 | En revisión |
+| S1 | Spikes: Vite, Safari con la líder en segundo plano, lo que cruza el límite | Fuera del repo | DC48, DC50, DC52 | — | ⬜ |
+| 1 | El paquete y sus pruebas: el esqueleto, el crate del export, el armado y la CI | `packages/zemdb` y CI | DC47, DC52, DC53 | — | ⬜ |
+| 2 | Los valores de la página en el despachador | client | DC48 | K14, K2, K15 | ⬜ |
+| 3 | El codec de objetos de JavaScript en el Worker | client | DC48, DC42 | K14, K9, K12, K15 | ⬜ |
+| 4 | El paquete: el cliente, las salas, las tablas, los errores, el token y las claves | `packages/zemdb` | DC49, DC50, DC51, DC54 | K2, K9, K14 | ⬜ |
+| 5 | El paquete: `watch` | `packages/zemdb` | DC49 | K10, K15 | ⬜ |
+| 6 | El ciclo de vida de la página | `packages/zemdb` | DC50, DC54 | K2, K10, K11, K13 | ⬜ |
+| 7 | La aceptación: la app de referencia en TypeScript, con Vite | `packages/zemdb` (pruebas) | DC52, DC53 | K1, K4, K9, K11, K14 | ⬜ |
+| S2 | Safari: la página de aceptación del paquete | Fuera del repo | DC53 | — | ⬜ |
+| 8 | Revisión de cierre y cierre | Documentos (y lo que pida la revisión) | Todas | Las de §3.11 que toca 4.6 | ⬜ |
+
+**Orden.**
+- El Lote 0 va primero: solo documentos, con su revisión cruzada. Las *Propuestas* se confirman antes del Lote 1.
+- El paso S1 va antes del 1 (la pregunta 1) y del 6 (la pregunta 2); la pregunta 3, antes del 3.
+- El 1 antes de todos (las pruebas); el 2 antes del 3 (el codec arma comandos con valores de la página); el 3 antes del 4; el 4 antes del 5 y del 6; el 5 antes del 6 (la restauración de los `watch`); el 7 después del 6; el paso S2 después del 7; el 8 al final.
+
+**Tamaño estimado** (líneas de producción, Rust y TypeScript): 1, unas 80 (el crate del export y el script del Worker; lo demás es armado y pruebas); 2, unas 220; 3, unas 280; 4, unas 300; 5, unas 150; 6, unas 250; 7, sin producción. Un lote que se pasa de 300 se parte.
+
+**Chequeos de cierre de cada lote:** los de `docs/METODOLOGIA.md` §4 (regla 4), con el de wasm32 del cliente con `--features wasm`; los del arnés del navegador en los lotes que tocan el cliente en wasm32; desde el Lote 1, los del paquete: `npm run build`, `tsc --noEmit`, sus tests de Node y su suite de Playwright en Chromium (Firefox, en la CI); las mutaciones inversas; y la revisión de delta.
+
+**Checklist propio.** Además del de 4.5 (§2 de su plan), en lo que toque:
+- Ningún valor cambia al cruzar el límite, salvo las excepciones de INV-K14; un valor que no se puede representar es un error tipado que nombra la tabla y la columna, nunca un valor redondeado ni reemplazado.
+- Ninguna escritura ni `discard` se manda dos veces desde la página (DC54).
+- Lo que retiene la página por cada `watch` es su último valor (INV-K15); por cada llamada, su promesa hasta su respuesta.
+- El claro de una columna cifrada llega a la aplicación y a ningún otro lado: el paquete no lo guarda fuera del último valor de un `watch` ni lo registra (INV-K9).
+- Un mensaje de la página que no es del codec no hace entrar en pánico al Worker (DC42).
+
+### Lote 0 · Contrato · En revisión
+**Objetivo:** el contrato contra el que se revisa cada lote de 4.6. Solo documentos.
+
+**Qué se hace:**
+- **Este plan,** con DC47 a DC54 (*Propuestas*), los spikes (§1.2) y la revisión de cierre (§3).
+- **`INVARIANTES.md`, versión 73:**
+  - **§2:** el paquete de JavaScript, en la página, es parte de la aplicación; lo que la página le pide al navegador (`persist()`, que su prerender difiera los Web Locks y los eventos `pagehide`, `freeze` y `pageshow`).
+  - **INV-K14:** el enunciado con la resolución contra el esquema en la líder (DC48), los errores (`InvalidOperation` al escribir, `OutOfRange` al leer), `Uuid` en cualquier caso al escribir, el `Date` inválido y el modo `int64` por página; *Sostenida por*, con los lotes de 4.6.
+  - **El resumen:** las partes de 4.6 en K2 (el paquete que no repite, DC54), K9 (el claro en la página), K10 (`watch` por el paquete y su restauración), K11 (`freeze` y el `error` del Worker), K13 (la vuelta con otro Worker), K14 y K15 (lo que retiene la página), 🆕 con su lote.
+  - **§1.6:** las decisiones hasta DC54.
+- **El plan de la fase:** DC47 a DC54 en la tabla de decisiones (*Propuestas*); la nota en DC14 (los valores que resuelve la líder, el modo `int64` por página y los códigos del paquete); 4.6 en curso, con el enlace a este plan (encabezado, §4, §4.6 y §8).
+- **`ROADMAP.md`:** 4.6 en curso, con el enlace a este plan.
+- `ARCHITECTURE.md` no cambia: describe comportamiento implementado. Cada lote suma lo suyo en §11.
+
+**Entrega:** `docs: plan Fase 4.6 with its batches and the decisions of the JavaScript API, and adjust the client contract for it (Fase 4.6, Lote 0)`.
+
+**Avance de la revisión cruzada:** (se completa con cada ronda).
+
+### Lote 1 · El paquete y sus pruebas · ⬜
+**Objetivo:** el esqueleto del paquete, que arma y carga el Worker del SDK con el codec binario de hoy, y su paso en la CI. Sin la API de DC49.
+**Archivos:** `packages/zemdb/` (`package.json`, `tsconfig.json`, `build.sh`, `src/worker.ts`, `crate/`), `packages/zemdb/test/`, `.github/workflows/ci.yml`.
+**Tests exigidos:** el Worker del paquete carga y contesta el `ClientId` de un `Open` en Chromium y Firefox; un mensaje antes de que cargue el wasm no se pierde; `build.sh` falla con versiones distintas de `wasm-bindgen`.
+**Interacciones a revisar:** el `build.sh` del arnés (la misma verificación de versiones), el job `browser` (el servidor de pruebas compartido), el cache de Playwright de la CI.
+
+### Lote 2 · Los valores de la página en el despachador · ⬜
+**Objetivo:** `PageValue` en los comandos de las tablas y de `watch`, y su resolución contra el esquema en el despachador (DC48), con la versión del protocolo entre pestañas.
+**Archivos:** `crates/client/src/dispatch/` (`command.rs`, `mod.rs`, un módulo nuevo para la resolución), `crates/client/src/api/table.rs` (el acceso a las columnas), `tabs/message.rs` (la versión).
+**Tests exigidos:** cada tipo de columna con cada valor de la página, aceptado o `InvalidOperation` con la tabla y la columna; un `NaN` en la clave; un `number` no seguro en `Int`; un `Date` inválido; un `Uuid` en mayúsculas que se lee en minúsculas; una columna agregada entre dos escrituras, resuelta con el esquema nuevo; un seguidor cuyos valores resuelve la líder; los bytes del codec, con su test que fija los bytes y la versión subida.
+**Interacciones a revisar:** la validación de la fachada (DC32), el pre-chequeo, el cifrado de una columna (se resuelve antes de cifrar), los cambios de esquema en vuelo, la restauración del relevo (que manda otra vez `watch` con valores de la página), el tope de un comando (DC42).
+
+### Lote 3 · El codec de objetos de JavaScript en el Worker · ⬜
+**Objetivo:** `start_js_worker`, con la lectura de un mensaje de objetos y su publicación (DC48), sobre la misma pestaña.
+**Archivos:** `crates/client/src/dispatch/worker.rs` y un módulo nuevo para el codec, sus tests unitarios en wasm32.
+**Tests exigidos:** ida y vuelta de cada tipo en los dos modos; `OutOfRange` en una respuesta y en un valor de `watch`, con la tabla y la columna; un surrogate suelto; un `bigint` fuera de i64; un mensaje que no es del codec, sin pánico ni respuesta; uno con id que no convierte, `Config`; la clave al lado del comando.
+**Interacciones a revisar:** el *panic hook* y la marca, los mensajes que llegan antes, `names` y el `Open`, las claves y la resuscripción de los `watch` de la sala (DC46), lo que retiene el punto de entrada (INV-K15).
+
+### Lote 4 · El paquete: el cliente, las salas y las tablas · ⬜
+**Objetivo:** `open`, `ZemdbClient`, `Room` y `Table` sin `watch`, con los errores, el token, las claves, `persist()` y el prerender (DC49 a DC51, DC54).
+**Tests exigidos:** cada llamada, contra el servidor de pruebas; cada código de error, con un test que falla si a una variante de `ClientError` le falta su código; dos llamadas en vuelo que terminan en otro orden; el token pedido y contestado, con una excepción como `null`; una clave que no es AES-GCM; `persisted`; la apertura de una página prerenderizada, que espera a su activación (con un doble de `document.prerendering` en Node).
+**Interacciones a revisar:** el `Open` con `share` y la búsqueda de la líder (`InUse`), `Offline`, `RoomClosed` después del `shutdown`, los pedidos de token a varias pestañas (DC46).
+
+### Lote 5 · El paquete: `watch` · ⬜
+**Objetivo:** `Watch<T>` con `subscribe`, `getSnapshot` y `close`, y la confirmación de cada valor (DC49).
+**Tests exigidos:** la referencia que no cambia sin un valor nuevo; el estado `error` con el último valor; el fin al cerrar o descartar la sala; `close` sin avisos después; un `watch` de React con `useSyncExternalStore` en una página de prueba; el valor en vuelo de a uno.
+**Interacciones a revisar:** el modo `live` de la sala mientras hay un `watch` (INV-K18), el relevo de la líder, una clave que llega tarde.
+
+### Lote 6 · El ciclo de vida de la página · ⬜
+**Objetivo:** `pagehide`, `freeze`, la vuelta del bfcache con la restauración, el `error` del Worker y, con el paso S1, la salida de Safari (DC50, DC54).
+**Tests exigidos:** una escritura en vuelo en `pagehide` da `OutcomeUnknown` y el servidor la ve a lo sumo una vez; la vuelta restaura las salas, las claves y los `watch`, sin repetir un valor; `freeze` en el Chromium propio; un pánico del Worker deja el cliente `Terminated`; con la opción 1 de DC50, una página oculta más que el plazo suelta el directorio y otra lidera.
+**Interacciones a revisar:** el relevo de DC46 (la página de la líder que se va), el par `pagehide` de 4.5, el `shutdown` de la aplicación durante una restauración.
+
+### Lote 7 · La aceptación · ⬜
+**Objetivo:** el criterio de §4.6 del plan de la fase (DC53), sin producción.
+**Qué se hace:** la app de referencia en TypeScript con Vite, sus escenarios de §6 del plan de la fase (los de varios miembros con el cliente nativo del arnés), la recarga, `notes` que no viaja en claro, y la ida y vuelta de INV-K14 al azar; la página de aceptación para el paso S2.
+
+### Lote 8 · Revisión de cierre y cierre · ⬜
+**Objetivo:** la revisión de cierre (§3) y los documentos.
+
+---
+
+## 3. Revisión de cierre
+
+Con dos revisores de contexto fresco y solo lectura (`docs/METODOLOGIA.md` §6): **el codec y el despachador** (INV-K14, K2, K9, K12, K15, con el código de Rust de los Lotes 2 y 3) y **el paquete** (INV-K2, K9, K10, K11, K13, K14, K15, con el TypeScript de los Lotes 4 a 6 y las pruebas del 7). Cada uno contra las tres condiciones de `INVARIANTES.md` §1.4. Si no sale en verde, sus rupturas se arreglan en lotes nuevos de 4.6.
+
+---
+
+## 4. Seguimiento
+
+**Avance:** el Lote 0 escrito el 12 de Diciembre de 2026, con su revisión cruzada. DC47 a DC54, *Propuestas*, a confirmar por el dueño del proyecto antes del Lote 1.
+
+**Backlog abierto por 4.6:** ninguno todavía.
