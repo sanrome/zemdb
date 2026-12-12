@@ -3,8 +3,12 @@
 //! checked before it is used, with its URL resolved against the location of the Worker; a stream
 //! over the limit, refused in place; the place of a stream, freed once its opening fails, is
 //! refused or is dropped, once it ends and once its blocks are dropped, which aborts its request; a
-//! chunk of the browser given in blocks of at most 64 KiB; and a response read up to the largest
-//! frame, and cut once it is silent for the idle timeout, and not twice that.
+//! chunk of the browser given in blocks of at most 64 KiB; a response read up to the largest
+//! frame, and cut once it is silent for the idle timeout, and not twice that; what a browser may
+//! give after the headers, other than a body that ends: a body cut midway, a chunk that is not
+//! bytes, an empty chunk, a `Content-Length` that is not a length or that is above the body, and a
+//! stream that fails after a block; and the guard of a request, which holds its `Request` and its
+//! `Response` until it aborts.
 
 use super::*;
 use futures::StreamExt;
@@ -134,7 +138,11 @@ fn open(transport: &FetchTransport, body: &Response) -> (EventBlocks, web_sys::A
         reader: reader(&body.body().unwrap()),
         rest: None,
         url: "the stream of the test".to_string(),
-        _aborting: Aborting(controller),
+        _aborting: Aborting {
+            controller,
+            request: None,
+            response: None,
+        },
         _slot: Slot::take(&transport.streams),
     };
     (blocks(stream), signal)
@@ -250,4 +258,209 @@ async fn a_response_silent_for_the_idle_timeout_is_cut() {
     assert!(read.is_err_and(|err| err.0.contains("did not advance")));
     // Not before the timeout, and not as late as twice it.
     assert!(took >= idle && took < 2 * idle, "{took:?}");
+}
+
+/// A `ReadableStream` made in the Worker whose `start` runs `source`, JavaScript with its
+/// controller as `c` (`c.enqueue(new Uint8Array([1])); c.close();`, say). An error has to come
+/// later, with `setTimeout`: `c.error` in `start` drops what was enqueued before.
+fn stream_of(source: &str) -> ReadableStream {
+    let make = js_sys::Function::new_no_args(&format!(
+        "return new ReadableStream({{ start(c) {{ {source} }} }});"
+    ));
+    make.call0(&JsValue::NULL).unwrap().unchecked_into()
+}
+
+/// A response made in the Worker whose body is the stream of `source`, with the `Content-Length`
+/// `length` if it has one.
+fn scripted(source: &str, length: Option<&str>) -> Response {
+    let init = ResponseInit::new();
+    if let Some(length) = length {
+        let headers = Headers::new().unwrap();
+        headers.set("content-length", length).unwrap();
+        init.set_headers(&headers);
+    }
+    Response::new_with_opt_readable_stream_and_init(Some(&stream_of(source)), &init).unwrap()
+}
+
+#[wasm_bindgen_test]
+async fn a_body_cut_midway_is_an_error_and_not_what_came() {
+    let transport = transport("/");
+    let response = scripted(
+        "c.enqueue(new Uint8Array([0x5a, 0x44, 1, 0, 7])); \
+         setTimeout(() => c.error(new TypeError('network error')), 50);",
+        None,
+    );
+    let read = transport.read_frame(&response, "cut").await;
+    let Err(TransportError(err)) = read else {
+        panic!("a body cut midway gave {read:?}");
+    };
+    assert!(err.contains("failed: TypeError"), "{err}");
+}
+
+#[wasm_bindgen_test]
+async fn a_chunk_that_is_not_bytes_is_an_error() {
+    let transport = transport("/");
+    let response = scripted("c.enqueue('not bytes'); c.close();", None);
+    let read = transport.read_frame(&response, "text").await;
+    assert!(read.is_err(), "a chunk of text gave {read:?}");
+
+    let response = scripted("c.enqueue({ length: 5 }); c.close();", None);
+    let (mut blocks, signal) = open(&transport, &response);
+    let first = blocks.next().await;
+    assert!(matches!(first, Some(Err(_))), "{first:?}");
+    assert!(blocks.next().await.is_none());
+    assert_eq!(transport.streams.get(), 0);
+    assert!(
+        signal.aborted(),
+        "the request of a stream that failed is aborted"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn an_empty_chunk_is_read_and_the_body_goes_on() {
+    let transport = transport("/");
+    let source = "c.enqueue(new Uint8Array(0)); c.enqueue(new Uint8Array([1, 2])); \
+                  c.enqueue(new Uint8Array(0)); c.close();";
+    let read = transport.read_frame(&scripted(source, None), "empty").await;
+    assert_eq!(read, Ok(vec![1, 2]));
+
+    let (blocks, _signal) = open(&transport, &scripted(source, None));
+    let blocks: Vec<Bytes> = blocks.map(Result::unwrap).collect().await;
+    assert_eq!(blocks.concat(), vec![1, 2]);
+}
+
+/// A `Content-Length` that is not all digits is not taken as a length: not a number, negative, with
+/// a sign, in another notation, repeated (two headers, which the browser joins with a comma), or
+/// with whitespace around it that the browser leaves (a vertical tab or a form feed). Each that is
+/// a number would be above a frame if it were taken: the body, of ten bytes, is read with the limit
+/// of a frame. One with spaces around it is taken: the browser takes spaces and tabs out of the
+/// value of a header before the transport sees it.
+#[wasm_bindgen_test]
+async fn a_content_length_that_is_not_a_length_is_not_trusted() {
+    let transport = transport("/");
+    let ten = "c.enqueue(new Uint8Array(10)); c.close();";
+    let over = MAX_FRAME_SIZE + 1;
+    let lengths = [
+        "abc".to_string(),
+        format!("-{over}"),
+        format!("+{over}"),
+        format!("{over}e0"),
+        format!("{over}, {over}"),
+        format!("0x{over:x}"),
+        format!("\u{b}{over}\u{b}"),
+        format!("\u{c}{over}\u{c}"),
+        String::new(),
+    ];
+    for length in &lengths {
+        let read = transport
+            .read_frame(&scripted(ten, Some(length)), length)
+            .await;
+        assert_eq!(read.map(|read| read.len()), Ok(10), "{length:?}");
+    }
+    let announced = format!(" {over} ");
+    let read = transport
+        .read_frame(&scripted(ten, Some(&announced)), "spaces")
+        .await;
+    assert!(
+        read.as_ref()
+            .is_err_and(|err| err.0.contains("longer than a frame")),
+        "a Content-Length of {announced:?} gave {:?}",
+        read.map(|read| read.len())
+    );
+}
+
+/// A body shorter than its `Content-Length` that the browser gives as ended gives what came, not
+/// the length it announced, and what came, the start of a frame, does not decode.
+#[wasm_bindgen_test]
+async fn a_body_shorter_than_its_length_gives_what_came_which_does_not_decode() {
+    let transport = transport("/");
+    let frame = encode_message(&ServerMessage::HeartbeatAck {
+        correlation_id: zemdb_core::CorrelationId::new(1),
+        room_id: room_id(),
+        current_head_seq: zemdb_core::SequenceNumber::new(7),
+        snapshot_wanted: false,
+        active_snapshot_seq: None,
+        schema_version: 1,
+        schema_id: zemdb_core::SchemaId::new("schema-a").unwrap(),
+    })
+    .unwrap();
+    let cut = &frame[..frame.len() - 1];
+    let bytes: Vec<String> = cut.iter().map(u8::to_string).collect();
+    let source = format!(
+        "c.enqueue(new Uint8Array([{}])); c.close();",
+        bytes.join(",")
+    );
+    let length = frame.len().to_string();
+    let read = transport
+        .read_frame(&scripted(&source, Some(&length)), "short")
+        .await;
+    assert_eq!(read.as_deref(), Ok(cut));
+    let decoded = decode_message::<ServerMessage>(cut);
+    assert!(
+        decoded.is_err(),
+        "the start of a frame decoded: {decoded:?}"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn a_stream_that_fails_after_a_block_ends_frees_its_place_and_aborts_its_request() {
+    let transport = transport("/");
+    let response = scripted(
+        "c.enqueue(new TextEncoder().encode(': open\\n\\n')); \
+         setTimeout(() => c.error(new TypeError('network error')), 50);",
+        None,
+    );
+    let (mut blocks, signal) = open(&transport, &response);
+    let first = blocks.next().await;
+    assert!(
+        matches!(&first, Some(Ok(block)) if &block[..] == b": open\n\n"),
+        "{first:?}"
+    );
+    assert_eq!(transport.streams.get(), 1);
+    let second = blocks.next().await;
+    let failed = matches!(&second, Some(Err(TransportError(err))) if err.contains("failed"));
+    assert!(failed, "{second:?}");
+    assert!(blocks.next().await.is_none());
+    assert_eq!(transport.streams.get(), 0);
+    assert!(
+        signal.aborted(),
+        "the request of a stream that failed is aborted"
+    );
+}
+
+/// Until it aborts, the guard of a request holds its `Request`, the one that `fetch` took (for a
+/// `POST`, its body is used), and the very `Response` that `fetch` gave, not clones (the body of a
+/// clone of the `Response` would wait unread): a browser that lets the abort of a `fetch` go once
+/// the collector took its `Request` still gets it while the guard lives. Dropping the guard aborts
+/// the `Request`.
+#[wasm_bindgen_test]
+async fn the_guard_holds_the_request_and_the_response_until_it_aborts() {
+    let transport = transport("/");
+    let url = format!("{}/nowhere", transport.url);
+    for (method, body) in [("GET", None), ("POST", Some(Uint8Array::from(&[1u8][..])))] {
+        let posted = body.is_some();
+        let requested = transport.request(method, &url, "token", body).await;
+        let (response, aborting) = requested.unwrap();
+        let request = aborting
+            .request
+            .clone()
+            .expect("the guard holds the Request");
+        let held = aborting
+            .response
+            .clone()
+            .expect("the guard holds the Response");
+        assert!(js_sys::Object::is(&held, &response), "{method}");
+        if posted {
+            assert!(
+                request.body_used(),
+                "{method}: the guard holds the Request that fetch took"
+            );
+        }
+        assert!(!request.signal().aborted(), "{method}");
+        drop(aborting);
+        assert!(
+            request.signal().aborted(),
+            "{method}: the guard dropped aborts its Request"
+        );
+    }
 }
