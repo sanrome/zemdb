@@ -1092,33 +1092,13 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
     })?;
 
     set_network(false).await?;
-    // How late the timers of the Worker come while the request goes: a Worker that stalls
-    // (its collector, a loaded machine) shows here.
-    let probe = js_sys::Function::new_no_args(
-        "let last = performance.now(), most = 0; \
-         const id = setInterval(() => { const at = performance.now(); \
-         most = Math.max(most, at - last - 10); last = at; }, 10); \
-         return () => { clearInterval(id); return most; };",
-    );
-    let stop: js_sys::Function = probe
-        .call0(&JsValue::NULL)
-        .map_err(failed("probe"))?
-        .unchecked_into();
     let started = now()?;
     let offline = transport.send(&beat, &token).await;
     let offline_took = now()? - started;
-    let late = stop.call0(&JsValue::NULL).ok().and_then(|late| late.as_f64()).unwrap_or(-1.0);
     set_network(true).await?;
-    let saw = seen(&id).await?;
     let failed = matches!(&offline, Err(err) if err.0.contains(" failed: "));
     check(failed && !stalled(&offline), || {
-        format!(
-            "a request cut by the network gave {offline:?} after {offline_took:.0} ms; meanwhile \
-             the timers of the Worker came {late:.0} ms late at most, and then the via had {} \
-             heartbeats and {} streams in flight",
-            flight(&saw, "in_flight", "heartbeat"),
-            flight(&saw, "in_flight", "events")
-        )
+        format!("a request cut by the network gave {offline:?}")
     })?;
     check(offline_took < IDLE_MS + LATE_MS, || {
         format!("a request cut by the network failed after {offline_took} ms")
@@ -1127,7 +1107,7 @@ async fn timeouts(run: &str) -> Result<(), JsError> {
         "with an idle timeout of {IDLE_MS} ms, silent requests were cut after {cuts:.1?} ms and \
          a silent opening of the stream after {took:.1} ms; one delayed took {delayed_took:.1} \
          ms, a slow one {slow_took:.1} ms, and one cut by the network failed after \
-         {offline_took:.1} ms (timers late by {late:.0} ms at most): {}",
+         {offline_took:.1} ms: {}",
         offline.err().map(|err| err.0).unwrap_or_default()
     ));
     Ok(())
@@ -1289,20 +1269,18 @@ async fn stream(run: &str) -> Result<(), JsError> {
         let dir = scenario(run, name);
         let zemdb = facade(&dir, &transport, config(Freshness::Live), &tokens).await?;
         let room = zemdb.room(room_id.clone()).await.map_err(client("room"))?;
+        // The stream counts as open once the via saw every opening of the scenario: the event too
+        // long closes the first one, and the writes of the other client, if they came before the
+        // second one subscribed, would go by the first one, which the worker drops, and would
+        // come by no event.
+        let expected_opens = if name == "oversized" { 2 } else { 1 };
         let opened = || async {
             let saw = seen(&id).await?;
-            Ok(stream_open(&room).await? && !of(&saw, "sync").is_empty())
+            Ok(of(&saw, "events").len() == expected_opens
+                && stream_open(&room).await?
+                && !of(&saw, "sync").is_empty())
         };
         until(&format!("the stream of {name} opens and syncs"), opened).await?;
-        {
-            let saw = seen(&id).await?;
-            note(&format!(
-                "trace {name}: taken as open with {} streams seen, {} in flight, {} syncs",
-                of(&saw, "events").len(),
-                flight(&saw, "in_flight", "events"),
-                of(&saw, "sync").len()
-            ));
-        }
         for key in 1..=3 {
             writer.write(&room_id, key).await?;
         }
@@ -1314,7 +1292,6 @@ async fn stream(run: &str) -> Result<(), JsError> {
         check(answered == 1, || {
             format!("{answered} syncs of {name} were answered: the rows came by a sync")
         })?;
-        let expected_opens = if name == "oversized" { 2 } else { 1 };
         check(opens == expected_opens, || {
             format!("the stream of {name} opened {opens} times, not {expected_opens}")
         })?;
@@ -1685,18 +1662,21 @@ async fn streams(run: &str) -> Result<(), JsError> {
 const SWAPPED_LIMIT_MS: i32 = 45_000;
 
 /// Four rooms of a client in `Live` over a transport of two streams, swapped four times as an
-/// application that shows two rooms at a time: once the two rooms that have their stream open are
-/// not the two that the last swap put in `Periodic`, the application allocates memory, and puts
-/// those two in `Periodic` and the other two in `Live`. Each stream dropped closes its connection:
-/// the streams of each swap open, two more for the server each time, and afterwards a write is
-/// confirmed at once, and the server sees two streams open. A stream dropped and left open would
-/// hold a connection of the origin until the server ended it, when its token expired: after three
-/// swaps, six, all the connections of an origin over HTTP/1.1, and the streams of the fourth swap
-/// would not open, nor would the write go. The memory allocated lets the collector of the browser
-/// run between the opening of each stream and its abort; and the swaps have to end well before the
-/// tokens expire ([`SWAPPED_TTL_SECS`]), which would let go of a stream left open. In Chromium the
-/// abort of a `fetch` reaches it whether or not its `Request` lives: there this step fails only
-/// with a transport that does not abort; in WebKit, also with one that lets the `Request` go.
+/// application that shows two rooms at a time: once the two rooms that have their stream open
+/// share none with the two that the last swap put in `Periodic`, the application allocates
+/// memory, and puts those two in `Periodic` and the other two in `Live`. Each stream dropped
+/// closes its connection: the streams of each swap open, two more for the server each time, and
+/// afterwards a write is confirmed at once, and the server sees two streams open. A stream dropped
+/// and left open would hold a connection of the origin until the server ended it, when its token
+/// expired: after two swaps, the four left open and the two of the rooms in `Live` would take the
+/// six connections of an origin over HTTP/1.1, and the third swap would not come through: the
+/// rooms put in `Periodic` would keep their streams, as their workers wait for a connection, and
+/// the streams of the others would not open, nor would the write go. The memory allocated lets the
+/// collector of the browser run between the opening of each stream and its abort; and the swaps
+/// have to end well before the tokens expire ([`SWAPPED_TTL_SECS`]), which would let go of a stream
+/// left open. In Chromium the abort of a `fetch` reaches it whether or not its `Request` lives:
+/// there this step fails only with a transport that does not abort; in WebKit, also with one that
+/// lets the `Request` go.
 #[wasm_bindgen]
 pub async fn fetch_streams_swapped(run: String) -> Result<(), JsError> {
     within(
@@ -1707,9 +1687,12 @@ pub async fn fetch_streams_swapped(run: String) -> Result<(), JsError> {
     .await
 }
 
-/// The rooms of `rooms` whose worker has its stream open, once they are two and not those of
-/// `not`, within [`WAIT_MS`]; otherwise an error that says which have it, and how many streams the
-/// via `id` has in flight.
+/// The rooms of `rooms` whose worker has its stream open, once they are two and none of them is
+/// in `not`, within [`WAIT_MS`]: a room put in `Periodic` while a heartbeat of its worker is in
+/// flight keeps its stream until the heartbeat ends, so a pair with one room of `not` is a swap
+/// halfway. Otherwise an error that says which have it, and what the via `id` answered then, and
+/// after how long: in a browser where the streams left open hold its connections, its answer may
+/// wait for them to end.
 async fn two_streaming(
     opened: &Arc<Client>,
     rooms: &[RoomId],
@@ -1726,14 +1709,21 @@ async fn two_streaming(
                 open.push(index);
             }
         }
-        if open.len() == 2 && open != not {
+        if open.len() == 2 && open.iter().all(|room| !not.contains(room)) {
             return Ok(open);
         }
         if now()? >= deadline {
-            let streams = flight(&seen(id).await?, "in_flight", "events");
+            let asked = now()?;
+            let saw = seen(id).await?;
+            let took = now()? - asked;
+            let (streams, most) = (
+                flight(&saw, "in_flight", "events"),
+                flight(&saw, "max_in_flight", "events"),
+            );
             return Err(fail(format!(
-                "two rooms with their stream open, other than {not:?}, within {WAIT_MS} ms: the \
-                 rooms {open:?} have it, and the via has {streams} streams in flight"
+                "two rooms with their stream open, none of them in {not:?}, within {WAIT_MS} ms: \
+                 the rooms {open:?} have it; asked then, the via answered after {took:.0} ms that \
+                 it had {streams} streams in flight, and {most} at most at once"
             )));
         }
         sleep(20).await?;
@@ -1783,8 +1773,9 @@ async fn streams_swapped(run: &str) -> Result<(), JsError> {
 }
 
 /// Swaps the rooms that have a stream four times ([`swap`]), and then writes in the first room:
-/// what the step notes, or why it fails. The swaps have to end well before the tokens, which came
-/// from `first` on, expire.
+/// what the step notes, or why it fails. The swaps have to end within 12 s of `first`, when the
+/// client began to open: its tokens came from then on, and the server rounds their expiry down to
+/// the second, so they end at least 7 s before the first of them expires.
 async fn swap_and_write(
     opened: &Arc<Client>,
     rooms: &[RoomId],
@@ -1792,7 +1783,8 @@ async fn swap_and_write(
     first: f64,
 ) -> Result<String, JsError> {
     const ROUNDS: usize = 4;
-    // The write may take its deadline (4 s), and its time with a margin.
+    // The write may take its deadline (4 s), and its time with a margin: 7 s at least, as the
+    // server rounds the expiry of a token down to the second.
     const BEFORE_EXPIRY_MS: f64 = 8000.0;
     swap(opened, rooms, ROUNDS, id).await?;
     let started = now()?;
@@ -1819,8 +1811,9 @@ async fn swap_and_write(
     let late = swapped_in > SWAPPED_TTL_SECS as f64 * 1000.0 - BEFORE_EXPIRY_MS;
     check(!late, || {
         format!(
-            "{said}; but the swaps ended {swapped_in:.0} ms after the tokens came, too close to \
-             their expiry ({SWAPPED_TTL_SECS} s) for a stream left open to show"
+            "{said}; but the swaps ended {swapped_in:.0} ms after the client began to open, too \
+             close to the expiry of its tokens ({SWAPPED_TTL_SECS} s) for a stream left open to \
+             show"
         )
     })?;
     // The streams of the rooms put in `Live` open only once those of the others went, as the
@@ -1836,9 +1829,9 @@ async fn swap_and_write(
     Ok(said)
 }
 
-/// `rounds` times, once two of `rooms` have their stream open, and not the two that the last
-/// round put in `Periodic`, allocates memory and puts those two in `Periodic` and the others in
-/// `Live`; and then waits for the others to have theirs open.
+/// `rounds` times, once two of `rooms` have their stream open, and share none with the two that
+/// the last round put in `Periodic`, allocates memory and puts those two in `Periodic` and the
+/// others in `Live`; and then waits for the others to have theirs open.
 async fn swap(
     opened: &Arc<Client>,
     rooms: &[RoomId],

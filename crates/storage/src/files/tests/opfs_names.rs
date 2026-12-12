@@ -310,9 +310,11 @@ fn each_error_of_the_browser_has_its_kind() {
     }
 }
 
-/// A file that another handle has open is the error each browser gives it: for a `move()`, the
-/// same as for `createSyncAccessHandle` (Safari's included, which only Safari gives); for a
-/// `removeEntry`, the same in the three, where `InvalidStateError` is another error.
+/// A file that a handle has open is the error each browser gives it: for a `move()`, the same as
+/// for `createSyncAccessHandle` (Safari's included, which Safari gives only to a `move()` through
+/// the handle that has the file open, which the layer never makes: it moves a file that another
+/// handle has open); for a `removeEntry`, the same in the three, where `InvalidStateError` is
+/// another error. The test compares the lists only: what each browser gives, the harness checks.
 #[test]
 fn a_taken_file_is_the_error_that_each_browser_gives_it() {
     assert_eq!(

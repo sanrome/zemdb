@@ -331,10 +331,10 @@ async fn an_empty_chunk_is_read_and_the_body_goes_on() {
 
 /// A `Content-Length` that is not all digits is not taken as a length: not a number, negative, with
 /// a sign, in another notation, repeated (two headers, which the browser joins with a comma), or
-/// with whitespace around it that the browser leaves (a vertical tab). Each would be above a frame
-/// if it were taken: the body, of ten bytes, is read with the limit of a frame. One with spaces
-/// around it is taken: the browser takes spaces and tabs out of the value of a header before the
-/// transport sees it.
+/// with whitespace around it that the browser leaves (a vertical tab or a form feed). Each that is
+/// a number would be above a frame if it were taken: the body, of ten bytes, is read with the limit
+/// of a frame. One with spaces around it is taken: the browser takes spaces and tabs out of the
+/// value of a header before the transport sees it.
 #[wasm_bindgen_test]
 async fn a_content_length_that_is_not_a_length_is_not_trusted() {
     let transport = transport("/");
@@ -348,6 +348,7 @@ async fn a_content_length_that_is_not_a_length_is_not_trusted() {
         format!("{over}, {over}"),
         format!("0x{over:x}"),
         format!("\u{b}{over}\u{b}"),
+        format!("\u{c}{over}\u{c}"),
         String::new(),
     ];
     for length in &lengths {
@@ -427,15 +428,17 @@ async fn a_stream_that_fails_after_a_block_ends_frees_its_place_and_aborts_its_r
     );
 }
 
-/// Until it aborts, the guard of a request holds its `Request` and the very `Response` that `fetch`
-/// gave, not a clone (whose body would wait unread): a browser that lets the abort of a `fetch` go
-/// once the collector took its `Request` still gets it while the guard lives. Dropping the guard
-/// aborts the `Request`.
+/// Until it aborts, the guard of a request holds its `Request`, the one that `fetch` took (for a
+/// `POST`, its body is used), and the very `Response` that `fetch` gave, not clones (the body of a
+/// clone of the `Response` would wait unread): a browser that lets the abort of a `fetch` go once
+/// the collector took its `Request` still gets it while the guard lives. Dropping the guard aborts
+/// the `Request`.
 #[wasm_bindgen_test]
 async fn the_guard_holds_the_request_and_the_response_until_it_aborts() {
     let transport = transport("/");
     let url = format!("{}/nowhere", transport.url);
     for (method, body) in [("GET", None), ("POST", Some(Uint8Array::from(&[1u8][..])))] {
+        let posted = body.is_some();
         let requested = transport.request(method, &url, "token", body).await;
         let (response, aborting) = requested.unwrap();
         let request = aborting
@@ -447,6 +450,12 @@ async fn the_guard_holds_the_request_and_the_response_until_it_aborts() {
             .clone()
             .expect("the guard holds the Response");
         assert!(js_sys::Object::is(&held, &response), "{method}");
+        if posted {
+            assert!(
+                request.body_used(),
+                "{method}: the guard holds the Request that fetch took"
+            );
+        }
         assert!(!request.signal().aborted(), "{method}");
         drop(aborting);
         assert!(

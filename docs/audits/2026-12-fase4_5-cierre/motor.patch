@@ -1,0 +1,253 @@
+diff --git a/crates/storage/src/disk/tests/opfs_like.rs b/crates/storage/src/disk/tests/opfs_like.rs
+index 85e4e48..a2db863 100644
+--- a/crates/storage/src/disk/tests/opfs_like.rs
++++ b/crates/storage/src/disk/tests/opfs_like.rs
+@@ -37,6 +37,9 @@ struct Handles {
+     open: HashMap<PathBuf, usize>,
+     refused: Vec<String>,
+     opened: Vec<(PathBuf, &'static str)>,
++    /// Revisión `a`: cada `move()` de un archivo abierto (en el origen o en el destino) que la capa
++    /// dejó pasar con la semántica de Safari.
++    moved_open: Vec<String>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -51,6 +54,10 @@ struct OpfsLikeFiles {
+     /// the native layer, which fails one whose lock it cannot take for another reason than
+     /// another handle.
+     fail_staged_lock: Arc<AtomicBool>,
++    /// Revisión `a`: la semántica de `move()` de Safari 27.2 (S2 de 4.5): mover un archivo que
++    /// otro handle tiene abierto anda (el handle sigue al archivo, como un descriptor de Unix), y
++    /// mover sobre un destino abierto lo reemplaza.
++    safari: Arc<AtomicBool>,
+ }
+ 
+ impl OpfsLikeFiles {
+@@ -65,6 +72,7 @@ impl OpfsLikeFiles {
+             handles: Arc::default(),
+             fail_reopen: Arc::default(),
+             fail_staged_lock: Arc::default(),
++            safari: Arc::default(),
+         }
+     }
+ 
+@@ -96,6 +104,19 @@ impl OpfsLikeFiles {
+         Ok(())
+     }
+ 
++    /// Revisión `a`: como [`refuse_if_open`](Self::refuse_if_open) para un `move()`, salvo con la
++    /// semántica de Safari, donde lo deja pasar y lo anota.
++    fn refuse_move_if_open(&self, what: &str, path: &Path, own: usize) -> io::Result<()> {
++        if !self.safari.load(Ordering::SeqCst) {
++            return self.refuse_if_open(what, path, own);
++        }
++        let mut handles = self.handles();
++        if handles.open.get(path).copied().unwrap_or(0) > own {
++            handles.moved_open.push(format!("{what} {path:?}, open elsewhere"));
++        }
++        Ok(())
++    }
++
+     /// Whether opening `path` is refused, as `createSyncAccessHandle` refuses a file that another
+     /// handle has open, with the refusal recorded.
+     fn taken(&self, path: &Path) -> bool {
+@@ -198,8 +219,8 @@ impl RoomFiles for OpfsLikeFiles {
+     }
+ 
+     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+-        self.refuse_if_open("cannot move", from, 0)?;
+-        self.refuse_if_open("cannot move to", to, 0)?;
++        self.refuse_move_if_open("cannot move", from, 0)?;
++        self.refuse_move_if_open("cannot move to", to, 0)?;
+         self.native.rename(&self.real(from), &self.real(to)).await
+     }
+ 
+@@ -285,8 +306,8 @@ impl RoomFile for OpfsLikeFile {
+     /// failed). If it cannot be opened again, the handle is dead.
+     async fn rename(&mut self, to: &Path) -> io::Result<()> {
+         self.native()?;
+-        self.layer.refuse_if_open("cannot move", &self.path, 1)?;
+-        self.layer.refuse_if_open("cannot move to", to, 0)?;
++        self.layer.refuse_move_if_open("cannot move", &self.path, 1)?;
++        self.layer.refuse_move_if_open("cannot move to", to, 0)?;
+         self.close();
+         let layer = self.layer.clone();
+         let moved = layer
+@@ -848,3 +869,101 @@ async fn a_rollback_that_leaves_a_dead_handle_marks_the_room_failed() {
+     assert_rows(&engine, &room, 6).await;
+     assert_clean(engine, &layer, &room).await;
+ }
++
++/// Revisión de cierre de 4.5, revisor `a` (INV-S3, INV-S4 e INV-L7 sobre el OPFS; la pregunta 2 de
++/// S2). La capa de prueba con la semántica de `move()` de Safari 27.2 (S2): un `move()` de un
++/// archivo que otro handle tiene abierto anda, y uno sobre un destino abierto lo reemplaza; la capa
++/// lo deja pasar y lo anota. (a) El ciclo del motor (compactación, absorción que falla al escribir y
++/// al renombrar su copia, la vuelta atrás de una rotación, `apply_snapshot` sobre un
++/// `.wal.compacting` que quedó, una compactación cortada mientras prepara su snapshot y la
++/// recuperación al reabrir) no pide ningún `move()` de un archivo abierto, ni en el origen ni en el
++/// destino. (b) Con un handle que quedó de otra instancia (el de un Worker terminado que el
++/// navegador todavía no soltó, DC41) sobre cada archivo de la sala que la apertura lee o borra
++/// (`.snap`, `.wal.compacting`, `.wal.compacting.tmp` y un `.snap.tmp.*`), la apertura falla con el
++/// error de un archivo tomado (el que el cliente reintenta mientras dura `taken_wait`), sin mover
++/// nada ni cambiar los archivos con datos, y una vez soltado abre con todas las filas. Lo que
++/// Safari hace distinto no se alcanza por ningún camino del motor.
++#[tokio::test]
++async fn review_a_con_la_semantica_de_safari_ningun_camino_mueve_un_archivo_abierto() {
++    let dir = tempfile::tempdir().unwrap();
++    let layer = OpfsLikeFiles::new(dir.path());
++    layer.safari.store(true, Ordering::SeqCst);
++    let room = RoomId::new("opfs-safari").unwrap();
++    let engine = open_on(&layer, &room).await;
++    let (snap_path, wal_path) = (engine.snap_file_path(&room), engine.wal_file_path(&room));
++
++    // (a) El ciclo del motor.
++    apply_range(&engine, &room, 1..=5).await;
++    engine.compact_room(&room).await.unwrap();
++    apply_range(&engine, &room, 6..=8).await;
++    fail_compaction_leaving_compacting_wal(&engine, &room).await;
++    apply_range(&engine, &room, 9..=10).await;
++    for point in ["compaction.absorb_write", "compaction.absorb_rename"] {
++        fail_point::arm(point, &wal_path);
++        assert!(engine.compact_room(&room).await.is_err(), "{point}");
++    }
++    engine.compact_room(&room).await.unwrap();
++    apply_range(&engine, &room, 11..=12).await;
++    fail_point::arm("compaction.rotate_open", &wal_path);
++    assert!(engine.compact_room(&room).await.is_err());
++    apply_range(&engine, &room, 13..=13).await;
++    fail_compaction_leaving_compacting_wal(&engine, &room).await;
++    let snapshot = snapshot_with_rows(&room, 1, 20).await;
++    let head = SequenceNumber::from(20u64);
++    engine
++        .apply_snapshot(&room, schema(), snapshot.into(), head)
++        .await
++        .unwrap();
++    apply_range(&engine, &room, 21..=21).await;
++    fail_point::arm("snapshot.stage_write", &snap_path);
++    assert!(engine.compact_room(&room).await.is_err());
++    let engine = reopen_on(engine, &layer, &room).await;
++    assert_rows(&engine, &room, 21).await;
++    engine.close_room(&room).await.unwrap();
++    drop(engine);
++    assert_eq!(layer.refused(), Vec::<String>::new());
++    assert_eq!(layer.handles().moved_open, Vec::<String>::new());
++
++    // (b) Un handle que quedó sobre cada archivo que la apertura lee o borra.
++    let compacting = compacting_wal_path(&wal_path);
++    let absorbing = absorbing_wal_path(&wal_path);
++    let staged = snap_path.with_extension("snap.tmp.dead");
++    let data_dir = layer.real(&layer.virtual_root.join("data"));
++    let with_data = [&snap_path, &wal_path, &compacting].map(|path| layer.real(path));
++    let data = || {
++        file_contents(&data_dir)
++            .into_iter()
++            .filter(|(name, _)| with_data.iter().any(|path| path.ends_with(name)))
++            .collect::<Vec<_>>()
++    };
++    let mut last = 21;
++    for held in [&snap_path, &compacting, &absorbing, &staged] {
++        let engine = open_on(&layer, &room).await;
++        apply_range(&engine, &room, last + 1..=last + 2).await;
++        fail_compaction_leaving_compacting_wal(&engine, &room).await;
++        apply_range(&engine, &room, last + 3..=last + 3).await;
++        last += 3;
++        engine.close_room(&room).await.unwrap();
++        drop(engine);
++        for temporary in [&absorbing, &staged] {
++            let file = layer.create(temporary).await.unwrap();
++            file.write_at(0, b"partial".to_vec()).await.unwrap();
++        }
++        let before = data();
++        assert_eq!(before.len(), 3, "{before:?}");
++
++        let lingering = layer.open_read(held).await.unwrap();
++        let engine = engine_on(&layer);
++        let opened = engine.open_room(&room, schema()).await;
++        assert!(
++            matches!(&opened, Err(StorageError::Io(err)) if FileTaken::is(err)),
++            "{held:?}: {opened:?}"
++        );
++        drop(lingering);
++        assert_eq!(data(), before, "{held:?}");
++        engine.open_room(&room, schema()).await.unwrap();
++        assert_rows(&engine, &room, last).await;
++        engine.close_room(&room).await.unwrap();
++    }
++    assert_eq!(layer.handles().moved_open, Vec::<String>::new());
++}
+diff --git a/crates/storage/src/disk/tests/wasm32.rs b/crates/storage/src/disk/tests/wasm32.rs
+index d179202..bc7c82e 100644
+--- a/crates/storage/src/disk/tests/wasm32.rs
++++ b/crates/storage/src/disk/tests/wasm32.rs
+@@ -180,3 +180,71 @@ async fn the_recovery_removes_a_staged_snapshot_left_behind() {
+     assert!(!OpfsFiles.exists(&staged).await.unwrap());
+     assert!(OpfsFiles.exists(&snap).await.unwrap());
+ }
++
++/// What the files of `room` in `dir` that hold its data (`.snap`, `.wal` and `.wal.compacting`)
++/// hold, through the layer, with the names that the room has in the listing.
++async fn review_a_data(dir: &Path, engine: &DiskStorageEngine, room: &RoomId) -> Vec<Vec<u8>> {
++    let wal = engine.wal_file_path(room);
++    let compacting = crate::disk::compactor::compacting_wal_path(&wal);
++    let mut held = Vec::new();
++    for path in [engine.snap_file_path(room), wal, compacting] {
++        let file = OpfsFiles.open_read(&path).await.unwrap();
++        let len = file.size().await.unwrap() as usize;
++        held.push(file.read_at(0, len).await.unwrap());
++    }
++    let names = OpfsFiles.list(dir, "").await.unwrap();
++    held.push(format!("{names:?}").into_bytes());
++    held
++}
++
++/// Revisión de cierre de 4.5, revisor `a` (INV-S4 e INV-L7 sobre el OPFS; la pregunta 2 de S2),
++/// sobre la capa real: con otro handle (como el de un Worker terminado que el navegador todavía
++/// no soltó, DC41) sobre cada archivo de la sala que la apertura lee o borra (`.snap`,
++/// `.wal.compacting`, `.wal.compacting.tmp` y un `.snap.tmp.*`), la apertura falla con el error de
++/// un archivo tomado (`createSyncAccessHandle` o `removeEntry` rechazados), el que el cliente
++/// reintenta mientras dura `taken_wait`, sin mover ni cambiar ningún archivo con datos; y una vez
++/// soltado abre con todas las filas. Ningún paso pide un `move()`: lo que Safari hace distinto
++/// con un `move()` de un archivo abierto por otro handle (S2, caso 1) no entra.
++#[wasm_bindgen_test]
++async fn review_a_otro_handle_sobre_un_archivo_de_la_sala_hace_fallar_la_apertura_sin_tocar_nada() {
++    use crate::disk::compactor::{absorbing_wal_path, compacting_wal_path};
++    use crate::files::FileTaken;
++    let dir = fresh("review-a-held");
++    let options = DiskStorageOptions::new(&dir).auto_compact(false);
++    let room = RoomId::new("held").unwrap();
++    let engine = DiskStorageEngine::new(options.clone()).unwrap();
++    let (snap, wal) = (engine.snap_file_path(&room), engine.wal_file_path(&room));
++    let (compacting, absorbing) = (compacting_wal_path(&wal), absorbing_wal_path(&wal));
++    let staged = snap.with_extension("snap.tmp.0123456789abcdef0123456789abcdef");
++    let mut last = 0;
++    for held in [&snap, &compacting, &absorbing, &staged] {
++        engine.open_room(&room, schema()).await.unwrap();
++        apply_range(&engine, &room, last + 1..=last + 2).await;
++        fail_point::arm("compaction.phase2", &snap);
++        assert!(engine.compact_room(&room).await.is_err());
++        apply_range(&engine, &room, last + 3..=last + 3).await;
++        last += 3;
++        engine.close_room(&room).await.unwrap();
++        for temporary in [&absorbing, &staged] {
++            let file = OpfsFiles.create(temporary).await.unwrap();
++            file.write_at(0, b"partial".to_vec()).await.unwrap();
++        }
++        let before = review_a_data(&dir, &engine, &room).await;
++
++        let lingering = OpfsFiles.open_read(held).await.unwrap();
++        let other = DiskStorageEngine::new(options.clone()).unwrap();
++        let opened = other.open_room(&room, schema()).await;
++        assert!(
++            matches!(&opened, Err(StorageError::Io(err)) if FileTaken::is(err)),
++            "{held:?}: {opened:?}"
++        );
++        drop(lingering);
++        let after = review_a_data(&dir, &engine, &room).await;
++        // Los temporales pueden haberse borrado antes del que estaba tomado (INV-S4 lo permite);
++        // los archivos con datos, no.
++        assert_eq!(after[..3], before[..3], "{held:?}");
++        other.open_room(&room, schema()).await.unwrap();
++        assert_rows(&other, &room, last).await;
++        other.close_room(&room).await.unwrap();
++    }
++}
