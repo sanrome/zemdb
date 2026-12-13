@@ -1,0 +1,1 @@
+{ "name": "spike-4-6-s1", "private": true, "type": "module", "devDependencies": { "playwright": "latest" } }

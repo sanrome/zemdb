@@ -1,0 +1,11 @@
+node_modules/
+dist/
+pkg/dist/
+crate/target/
+*.tgz
+safari/log.jsonl
+results*.jsonl
+app/package-lock.json
+app-tgz/package-lock.json
+package-lock.json
+crate/Cargo.lock

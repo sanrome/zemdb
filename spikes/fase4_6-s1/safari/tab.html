@@ -1,0 +1,37 @@
+<!doctype html><html><head><meta charset="utf-8"><title>tab</title></head><body><pre id="o"></pre>
+<script type="module">
+// Spike: a tab of the step S1 (2). `who` is lead or follow; with `mode=terminate`, the page
+// terminates its Worker once it has been hidden `after` seconds, and starts another when shown.
+import { log, ticker, params } from './common.js';
+const who = params.get('who');
+const after = Number(params.get('after') ?? 180) * 1000;
+let gen = 0;
+let worker;
+let timer;
+const startWorker = () => {
+  gen += 1;
+  const q = new URLSearchParams(params); q.set('gen', String(gen));
+  worker = new Worker(`./worker.js?${q}`, { type: 'module' });
+  log(`${who}-page`, 'worker created', { gen });
+};
+document.addEventListener('visibilitychange', () => {
+  log(`${who}-page`, 'visibility', { state: document.visibilityState });
+  if (params.get('mode') !== 'terminate') return;
+  if (document.visibilityState === 'hidden') {
+    const set = Date.now();
+    timer = setTimeout(() => {
+      log(`${who}-page`, 'terminate', { late: Date.now() - set - after });
+      worker.terminate(); worker = undefined;
+    }, after);
+  } else {
+    clearTimeout(timer);
+    if (worker === undefined) startWorker();
+  }
+});
+for (const ev of ['pagehide', 'pageshow', 'freeze', 'resume']) {
+  addEventListener(ev, (e) => log(`${who}-page`, ev, { persisted: e.persisted }));
+}
+ticker(`${who}-page`, 10000);
+startWorker();
+document.getElementById('o').textContent = `${who} ${params}`;
+</script></body></html>
