@@ -2,7 +2,7 @@
 
 **Fecha:** 12 de Diciembre de 2026
 **Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
-**Estado:** En curso desde el 12 de Diciembre de 2026: el Lote 0 (el contrato), con su revisión cruzada en verde en su sexta ronda (§2, Lote 0). Las decisiones DC47 a DC54 (§1) están en estado *Propuesta*: el dueño del proyecto las confirma antes del Lote 1 (`docs/METODOLOGIA.md` §2).
+**Estado:** En curso desde el 12 de Diciembre de 2026: el Lote 0 (el contrato), con su revisión cruzada en verde en su sexta ronda (§2, Lote 0). El dueño del proyecto adoptó DC47 a DC54 (§1) el 13 de Diciembre de 2026, una por una y sin cambios: en DC50, la salida de Safari con la líder en segundo plano (terminar el Worker de una página oculta a los ~180 s, o nada) se fija con el paso S1, y DC52 se confirma con él. Sigue el paso S1.
 **Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.6. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
 **Parte de:** el SDK en el navegador de 4.5 ([plan](2026-11-fase4_5-navegador.md)): el despachador y su punto de entrada en el Worker (DC42), las claves en el Worker (DC43), la pestaña líder y su protocolo (DC41, DC46); y la fachada de 4.4 ([plan](2026-11-fase4_4-api-rust.md)). 4.5 cerró el 12 de Diciembre de 2026 (`690a9ff`): ningún lote de 4.6 la espera.
@@ -21,7 +21,7 @@
 - **Dónde.** El paquete, en `packages/zemdb/` (TypeScript, y un crate chico que exporta el punto de entrada del Worker con `wasm-bindgen`, DC47). Lo que es Rust de producción (los valores de la página en el despachador y el codec de objetos de JavaScript) vive en `zemdb-client`, en el alcance auditado. El TypeScript del paquete también es producción: cada lote que lo toca tiene su revisión de delta, y cuenta para las ~300 líneas de la regla 1 de `docs/METODOLOGIA.md` §4. El servidor, el storage y el núcleo no cambian.
 - **El modelo de amenaza.** No cambia de forma: el paquete corre en la página, que ya es la aplicación (§2 de `INVARIANTES.md`, DC11), y lo que cruza el límite del Worker ya estaba en DC14 y DC42. §2 precisa que el paquete es parte de la aplicación, y lo que la página le pide al navegador (`persist()`, el prerender y los eventos del ciclo de vida de la página). No pide una auditoría amplia (§1.4): INV-K14, que es nueva en el código, se audita en la revisión de cierre (§3), con las demás que toca 4.6.
 - **Qué no.** Los tipos de TypeScript generados desde el esquema y los bindings para apps móviles (fuera de la v0.1, §A.12 del plan de la fase); publicar el paquete en npm (DC47); un `SharedWorker` o un Service Worker; un *ping* entre pestañas (DC46, *No hay ping en la v0.1*); otros bundlers que Vite más allá de la opción de dar el Worker (DC52); un hook de React propio (`watch` se usa con `useSyncExternalStore`, sin depender de React).
-- **Decisiones nuevas:** DC47 a DC54 (§1), *Propuestas*. Precisan decisiones de la fase y de 4.5:
+- **Decisiones nuevas:** DC47 a DC54 (§1), adoptadas el 13 de Diciembre de 2026. Precisan decisiones de la fase y de 4.5:
   - DC14 (las representaciones, con los valores que la líder resuelve contra el esquema, el modo `int64` por página y los códigos de error, DC48 y DC49);
   - DC42 (el codec de objetos de JavaScript y su punto de entrada, DC48);
   - DC46 (los valores de la página entre las pestañas, con otra versión del protocolo, DC48; la salida de una líder que no corre, DC50);
@@ -40,14 +40,14 @@ Las de la fase que implementa esta sub-fase: DC8 (`persist()`), DC14 (la API de 
 
 | ID | Decisión | Lotes | Estado |
 |---|---|---|---|
-| **DC47** | El paquete: dónde vive, cómo se arma y cómo se distribuye | 1 | Propuesta |
-| **DC48** | Los valores de la página: el codec de objetos de JavaScript en el Worker, y la líder que los resuelve contra el esquema (INV-K14) | 2, 3 | Propuesta |
-| **DC49** | La forma de la API de TypeScript, sus errores y `watch` | 4, 5 | Propuesta |
-| **DC50** | El ciclo de vida de la página: `persist()`, el prerender, `pagehide`, `freeze`, el `error` del Worker, la vuelta del bfcache y la líder en segundo plano | 4, 6 | Propuesta (la salida de Safari, con el paso S1) |
-| **DC51** | El token y las claves, desde la página | 4 | Propuesta |
-| **DC52** | La carga del Worker y del wasm con Vite | 1, 7 | Propuesta (con el paso S1) |
-| **DC53** | Las pruebas del paquete y la aceptación | 1, 3, 5, 6, 7 | Propuesta |
-| **DC54** | El paquete nunca repite una escritura ni un `discard` | 4, 6 | Propuesta |
+| **DC47** | El paquete: dónde vive, cómo se arma y cómo se distribuye | 1 | Adoptada (13 de Diciembre de 2026) |
+| **DC48** | Los valores de la página: el codec de objetos de JavaScript en el Worker, y la líder que los resuelve contra el esquema (INV-K14) | 2, 3 | Adoptada (13 de Diciembre de 2026) |
+| **DC49** | La forma de la API de TypeScript, sus errores y `watch` | 4, 5 | Adoptada (13 de Diciembre de 2026) |
+| **DC50** | El ciclo de vida de la página: `persist()`, el prerender, `pagehide`, `freeze`, el `error` del Worker, la vuelta del bfcache y la líder en segundo plano | 4, 6 | Adoptada (13 de Diciembre de 2026); la salida de Safari, con el paso S1 |
+| **DC51** | El token y las claves, desde la página | 4 | Adoptada (13 de Diciembre de 2026) |
+| **DC52** | La carga del Worker y del wasm con Vite | 1, 7 | Adoptada (13 de Diciembre de 2026); a confirmar con el paso S1 |
+| **DC53** | Las pruebas del paquete y la aceptación | 1, 3, 5, 6, 7 | Adoptada (13 de Diciembre de 2026) |
+| **DC54** | El paquete nunca repite una escritura ni un `discard` | 4, 6 | Adoptada (13 de Diciembre de 2026) |
 
 ### DC47 · El paquete
 - **Dónde:** `packages/zemdb/`, un paquete de npm (`zemdb`, con `"private": true` en la v0.1), con:
@@ -150,7 +150,7 @@ Preguntas escritas antes de correrlo (`docs/METODOLOGIA.md` §3). El código del
 
 | Orden | Lote | Dónde | Decisiones | Invariantes | Progreso |
 |---|---|---|---|---|---|
-| 0 | Contrato | Documentos | DC47 a DC54 | K14, y ajustes en §2, K2, K9 a K13 y K15 | ✅ Revisión cruzada en verde; las *Propuestas*, a confirmar |
+| 0 | Contrato | Documentos | DC47 a DC54 | K14, y ajustes en §2, K2, K9 a K13 y K15 | ✅ Hecho (13 de Diciembre de 2026) |
 | S1 | Spikes: Vite, Safari con la líder en segundo plano, lo que cruza el límite | Fuera del repo | DC48, DC50, DC52 | — | ⬜ |
 | 1 | El paquete y sus pruebas: el esqueleto, el crate del export, el armado y la CI | `packages/zemdb` y CI | DC47, DC52, DC53 | — | ⬜ |
 | 2 | Los valores de la página en el despachador | client | DC48 | K14, K2, K15 | ⬜ |
@@ -178,17 +178,17 @@ Preguntas escritas antes de correrlo (`docs/METODOLOGIA.md` §3). El código del
 - El claro de una columna cifrada llega a la aplicación y a ningún otro lado: el paquete no lo guarda fuera del último valor de un `watch` ni lo registra (INV-K9).
 - Un mensaje de la página que no es del codec no hace entrar en pánico al Worker (DC42).
 
-### Lote 0 · Contrato · ✅ Revisión cruzada en verde (12 de Diciembre de 2026)
+### Lote 0 · Contrato · ✅ Hecho (13 de Diciembre de 2026)
 **Objetivo:** el contrato contra el que se revisa cada lote de 4.6. Solo documentos.
 
 **Qué se hace:**
-- **Este plan,** con DC47 a DC54 (*Propuestas*), los spikes (§1.2) y la revisión de cierre (§3).
+- **Este plan,** con DC47 a DC54 (*Propuestas* al escribirlo; adoptadas el 13 de Diciembre de 2026), los spikes (§1.2) y la revisión de cierre (§3).
 - **`INVARIANTES.md`, versión 73:**
   - **§2:** el paquete de JavaScript, en la página, es parte de la aplicación; lo que la página le pide al navegador (`persist()`, que su prerender difiera los Web Locks y los eventos `pagehide`, `freeze` y `pageshow`).
   - **INV-K14:** el enunciado con la resolución contra el esquema en la líder (DC48), los errores (`InvalidOperation` al escribir, `OutOfRange` al leer), `Uuid` en cualquier caso al escribir, el `Date` inválido y el modo `int64` por página; *Sostenida por*, con los lotes de 4.6.
   - **El resumen:** las partes de 4.6 en K2 (los errores sin mandar nada, y el paquete que no repite, DC54), K9 (la clave y el claro en el codec y en la página), K10 (`watch` por el paquete y su restauración), K11 (`freeze` y el `error` del Worker), K12 (los mensajes del codec de objetos), K13 (la vuelta con otro Worker), K14 y K15 (los topes del codec y lo que retiene la página), 🆕 con su lote.
   - **§1.6:** las decisiones hasta DC54.
-- **El plan de la fase:** DC47 a DC54 en la tabla de decisiones (*Propuestas*); la nota en DC14 (los valores que resuelve la líder, el modo `int64` por página y los códigos del paquete); 4.6 en curso, con el enlace a este plan (encabezado, §4, §4.6 y §8).
+- **El plan de la fase:** DC47 a DC54 en la tabla de decisiones (*Propuestas* al escribirlo); la nota en DC14 (los valores que resuelve la líder, el modo `int64` por página y los códigos del paquete); 4.6 en curso, con el enlace a este plan (encabezado, §4, §4.6 y §8).
 - **`ROADMAP.md`:** 4.6 en curso, con el enlace a este plan.
 - `ARCHITECTURE.md` no cambia: describe comportamiento implementado. Cada lote suma lo suyo en §11.
 
@@ -264,6 +264,6 @@ Con dos revisores de contexto fresco y solo lectura (`docs/METODOLOGIA.md` §6):
 
 ## 4. Seguimiento
 
-**Avance:** el Lote 0 hecho el 12 de Diciembre de 2026, con su revisión cruzada en verde en su sexta ronda (1 bloqueante, 13 ajustes y 8 menores en la primera; 4 ajustes y 7 menores en la segunda; 2 ajustes y 2 menores en la tercera; 3 ajustes y 4 menores en la cuarta; 2 ajustes y 3 menores en la quinta; y 1 menor en la sexta, corregidos). DC47 a DC54, *Propuestas*, a confirmar por el dueño del proyecto antes del Lote 1.
+**Avance:** DC47 a DC54, adoptadas por el dueño del proyecto el 13 de Diciembre de 2026, sin cambios; sigue el paso S1. El Lote 0 escrito el 12 de Diciembre de 2026, con su revisión cruzada en verde en su sexta ronda (1 bloqueante, 13 ajustes y 8 menores en la primera; 4 ajustes y 7 menores en la segunda; 2 ajustes y 2 menores en la tercera; 3 ajustes y 4 menores en la cuarta; 2 ajustes y 3 menores en la quinta; y 1 menor en la sexta, corregidos).
 
 **Backlog abierto por 4.6:** ninguno todavía.
