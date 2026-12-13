@@ -44,7 +44,7 @@ tell application "Safari"
 end tell
 OSA
 }
-for mode in none terminate; do
+for mode in ${OPEN_MODES:-}; do
   run="$mode-$(date +%s)"
   echo "== question 2, mode $mode, run $run"
   open -a Safari "http://127.0.0.1:8090/tab.html?who=lead&run=$run&mode=$mode&after=180"
@@ -56,6 +56,13 @@ for mode in none terminate; do
   osascript -e 'tell application "Safari" to get URL of every tab of every window' 2>&1
   osascript -e 'quit app "Safari"'; sleep 3; pkill -9 Safari; sleep 2
 done
+sudo safaridriver --enable
+safaridriver -p 4444 & driver=$!
+sleep 2
+for mode in none terminate; do
+  node safari/driver.mjs "$mode" "${HIDDEN:-420}" 2>&1
+done
+kill $driver
 kill $server
 echo "== log"
 cat "$here/safari/log.jsonl"
