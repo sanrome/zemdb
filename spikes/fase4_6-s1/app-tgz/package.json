@@ -1,8 +1,0 @@
-{
-  "name": "spike-app",
-  "private": true,
-  "type": "module",
-  "scripts": { "dev": "vite", "build": "vite build", "preview": "vite preview" },
-  "dependencies": { "zemdb": "file:../zemdb-0.0.0.tgz" },
-  "devDependencies": { "vite": "latest" }
-}
