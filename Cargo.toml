@@ -7,9 +7,10 @@ members = [
     "crates/client",
     "crates/storage",
 ]
-# The measurement harness (tools/perf/README.md) and the harness of the tests in a browser
-# (tools/browser/README.md), workspaces of their own.
-exclude = ["tools/perf", "tools/browser"]
+# The measurement harness (tools/perf/README.md), the harness of the tests in a browser
+# (tools/browser/README.md) and the Rust of the JavaScript package (packages/zemdb/README.md),
+# workspaces of their own.
+exclude = ["tools/perf", "tools/browser", "packages/zemdb"]
 
 [workspace.package]
 version = "0.1.0"

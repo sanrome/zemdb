@@ -1,0 +1,30 @@
+# The Rust of the package (README.md): the crate of the module of its Worker, and the codec of its
+# tests. A workspace of its own, outside the root workspace (its `exclude`), as the browser harness,
+# with its own Cargo.lock: the version of wasm-bindgen in it is the one of the root's lock and of
+# the CLI, which build.sh checks.
+[workspace]
+resolver = "3"
+members = ["crate", "test/codec"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+clone_on_ref_ptr = "warn"
+inefficient_to_string = "warn"
+large_types_passed_by_value = "warn"
+
+# The module of the Worker, as the package ships it. With `opt-level = 3` it takes some 2.5 MB, and
+# some 770 KB with gzip; with `"z"`, some 2.0 MB and 575 KB, but the code that decodes and applies
+# snapshots and batches, and hashes them, runs slower, and that is the work of the Worker.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

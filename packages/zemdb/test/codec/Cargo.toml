@@ -1,0 +1,20 @@
+[package]
+name = "zemdb-js-test-codec"
+description = "The binary codec of the client, for the page of the tests of the package zemdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Only in wasm32: elsewhere the crate is empty.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+zemdb-client = { path = "../../../../crates/client", default-features = false, features = ["wasm"] }
+wasm-bindgen = "=0.2.129"
+serde_json = "1.0"

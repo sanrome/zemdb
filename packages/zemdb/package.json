@@ -1,0 +1,21 @@
+{
+  "name": "zemdb",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The JavaScript SDK of ZemDB: the client in a dedicated Worker, over the Origin Private File System (README.md)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "sh build.sh",
+    "build:test": "sh test/build.sh",
+    "check": "tsc --noEmit",
+    "test": "node --test 'test/*.test.mjs' && node test/run.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0",
+    "typescript": "6.0.2"
+  }
+}
