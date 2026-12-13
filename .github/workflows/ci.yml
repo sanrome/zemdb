@@ -148,6 +148,9 @@ jobs:
       # The package only: with --all it would also check the crates of the root, as the job fmt.
       - run: cargo fmt -- --check
       - run: cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - run: cargo doc --no-deps --target wasm32-unknown-unknown
+        env:
+          RUSTDOCFLAGS: -D warnings
       # The test server of the browser harness, which serves the page of the tests.
       - run: cargo build -p zemdb-browser-server
         working-directory: tools/browser

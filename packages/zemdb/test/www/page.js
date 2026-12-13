@@ -59,6 +59,8 @@ const cases = {
   async open() {
     const worker = new Worker('/dist/worker.js', { type: 'module' });
     const { reply, failed } = listen(worker);
+    // Posted in the same task as the Worker is created: it comes before the script of the Worker
+    // fetched and compiled its module, while the script keeps its messages.
     send(worker, open_command(TAB, 1n, location.origin, `zemdb-package-tests/${run}`, false));
     const error = failed.then((message) => { throw new Error(`the Worker failed: ${message}`); });
     const opened = await within(Promise.race([reply(1n), error]), 'reply to the Open');

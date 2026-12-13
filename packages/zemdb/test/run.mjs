@@ -57,10 +57,15 @@ function assemble() {
     }
   }
   const www = mkdtempSync(join(tmpdir(), 'zemdb-package-www-'));
-  cpSync(join(here, 'www'), www, { recursive: true });
-  cpSync(join(root, 'dist'), join(www, 'dist'), { recursive: true });
-  cpSync(join(root, 'dist'), join(www, 'broken'), { recursive: true });
-  rmSync(join(www, 'broken', 'zemdb_bg.wasm'));
+  try {
+    cpSync(join(here, 'www'), www, { recursive: true });
+    cpSync(join(root, 'dist'), join(www, 'dist'), { recursive: true });
+    cpSync(join(root, 'dist'), join(www, 'broken'), { recursive: true });
+    rmSync(join(www, 'broken', 'zemdb_bg.wasm'));
+  } catch (error) {
+    rmSync(www, { recursive: true, force: true });
+    throw error;
+  }
   return www;
 }
 

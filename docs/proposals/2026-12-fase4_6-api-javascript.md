@@ -2,7 +2,7 @@
 
 **Fecha:** 12 de Diciembre de 2026
 **Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
-**Estado:** En curso desde el 12 de Diciembre de 2026: el Lote 0 (el contrato), con su revisión cruzada en verde en su sexta ronda (§2, Lote 0). El dueño del proyecto adoptó DC47 a DC54 (§1) el 13 de Diciembre de 2026, una por una y sin cambios: en DC50, la salida de Safari con la líder en segundo plano (terminar el Worker de una página oculta a los ~180 s, o nada) se fija con el paso S1, y DC52 se confirma con él. El paso S1 (los spikes), hecho el 13 de Diciembre de 2026 en Chromium, Firefox y Safari (§1.2.1): fija la opción 1 de DC50 en Safari (terminar el Worker de una página oculta 180 s) y precisa DC52 (sin `optimizeDeps.exclude`; `server.fs.allow` por ruta; el Worker sin *top-level await*). Sigue el Lote 1.
+**Estado:** En curso desde el 12 de Diciembre de 2026: el Lote 0 (el contrato), con su revisión cruzada en verde en su sexta ronda (§2, Lote 0). El dueño del proyecto adoptó DC47 a DC54 (§1) el 13 de Diciembre de 2026, una por una y sin cambios: en DC50, la salida de Safari con la líder en segundo plano (terminar el Worker de una página oculta a los ~180 s, o nada) se fija con el paso S1, y DC52 se confirma con él. El paso S1 (los spikes), hecho el 13 de Diciembre de 2026 en Chromium, Firefox y Safari (§1.2.1): fija la opción 1 de DC50 en Safari (terminar el Worker de una página oculta 180 s) y precisa DC52 (sin `optimizeDeps.exclude`; `server.fs.allow` por ruta; el Worker sin *top-level await*). El Lote 1 (el paquete y sus pruebas), hecho el 13 de Diciembre de 2026. Sigue el Lote 2.
 **Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.6. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
 **Parte de:** el SDK en el navegador de 4.5 ([plan](2026-11-fase4_5-navegador.md)): el despachador y su punto de entrada en el Worker (DC42), las claves en el Worker (DC43), la pestaña líder y su protocolo (DC41, DC46); y la fachada de 4.4 ([plan](2026-11-fase4_4-api-rust.md)). 4.5 cerró el 12 de Diciembre de 2026 (`690a9ff`): ningún lote de 4.6 la espera.
@@ -180,7 +180,7 @@ El código del spike estuvo en la rama de trabajo de la sesión (`spikes/fase4_6
 |---|---|---|---|---|---|
 | 0 | Contrato | Documentos | DC47 a DC54 | K14, y ajustes en §2, K2, K9 a K13 y K15 | ✅ Hecho (13 de Diciembre de 2026) |
 | S1 | Spikes: Vite, Safari con la líder en segundo plano, lo que cruza el límite | Fuera del repo | DC48, DC50, DC52 | — | ✅ Hecho (13 de Diciembre de 2026) |
-| 1 | El paquete y sus pruebas: el esqueleto, el crate del export, el armado y la CI | `packages/zemdb` y CI | DC47, DC52, DC53 | — | ⬜ |
+| 1 | El paquete y sus pruebas: el esqueleto, el crate del export, el armado y la CI | `packages/zemdb` y CI | DC47, DC52, DC53 | — | ✅ Hecho (13 de Diciembre de 2026) |
 | 2 | Los valores de la página en el despachador | client | DC48 | K14, K2, K15 | ⬜ |
 | 3 | El codec de objetos de JavaScript en el Worker | client | DC48, DC42 | K14, K2, K9, K12, K15 | ⬜ |
 | 4 | El paquete: el cliente, las salas, las tablas, los errores, el token y las claves | `packages/zemdb` | DC49, DC50, DC51, DC54 | K2, K9, K14, K15 | ⬜ |
@@ -241,11 +241,52 @@ El código del spike estuvo en la rama de trabajo de la sesión (`spikes/fase4_6
    - **Los menores:** una líder que deja de correr después de contestar la búsqueda deja esperando también al `Open`; los dos casos valen con `share`; y camelCase en las dos direcciones, también en las opciones de `open` y en `details`.
 6. **Sexta ronda, acotada a las correcciones de la quinta: sin bloqueantes ni ajustes, y 1 menor (la nota de la cuarta ronda, que había tomado una corrección de la quinta), corregido. Verde.**
 
-### Lote 1 · El paquete y sus pruebas · ⬜
+### Lote 1 · El paquete y sus pruebas · ✅ Hecho (13 de Diciembre de 2026)
 **Objetivo:** el esqueleto del paquete, que arma y carga el Worker del SDK con el codec binario de hoy, y su paso en la CI. Sin la API de DC49.
 **Archivos:** `packages/zemdb/` (`package.json`, `tsconfig.json`, `build.sh`, `src/worker.ts`, `crate/`), `packages/zemdb/test/`, `.github/workflows/ci.yml`.
 **Tests exigidos:** el Worker del paquete carga y contesta el `ClientId` de un `Open` en Chromium y Firefox; un mensaje antes de que cargue el wasm no se pierde; `build.sh` falla con versiones distintas de `wasm-bindgen`.
 **Interacciones a revisar:** el `build.sh` del arnés (la misma verificación de versiones), el job `browser` (el servidor de pruebas compartido), el cache de Playwright de la CI, el script del Worker sin *top-level await* (DC52), y el perfil de release del crate (el paso S1 midió 2,51 MB y 768 KB con gzip con `opt-level = 3`, y 2,00 MB y 575 KB con `"z"`: el lote elige uno y anota el peso).
+
+**Hecho** (13 de Diciembre de 2026).
+- **Qué entró.**
+  - **El paquete** `packages/zemdb/` (`zemdb`, `"private": true`, `"files": ["dist"]`): `package.json` (TypeScript 6.0.2 y Playwright 1.63.0, el del arnés, con su lock), `tsconfig.json` (ESM con sus `.d.ts`; `lib` del Worker por ahora: la página, con el DOM, en el Lote 4), `build.sh` y un `README.md`.
+  - **`src/worker.ts`**, unas 30 líneas: guarda los mensajes desde su primera línea, carga el wasm con `new URL('./zemdb_bg.wasm', import.meta.url)` dentro de una función (sin *top-level await*, DC52), y arranca el punto de entrada con esos mensajes primero, en su orden, entregándole la lista (no se queda con ninguno: un mensaje puede traer un buffer grande). Un error de la carga o del arranque se lanza en una tarea propia, para que llegue a la página como el `error` del Worker (un rechazo de una promesa queda en la consola del Worker): es el `error` de DC50, que el Lote 6 maneja.
+  - **El crate `zemdb-js`** (`crate/`), unas 15 líneas: un solo export, `start`, sobre `zemdb_client::dispatch::start_worker`, que lanza el error del cliente si no arranca.
+  - **El perfil de release:** `opt-level = 3`, LTO y una unidad de código. El wasm pesa 2.531.972 bytes, y 768.390 con `gzip -9` (lo que midió el paso S1). Se eligió antes que `"z"` (2,00 MB y 575 KB) porque el trabajo del Worker es de CPU (decodificar y aplicar snapshots y lotes, y sus hashes); los 190 KB comprimidos de diferencia se bajan una vez y quedan en el caché.
+  - **`build.sh`** (`npm run build`), como DC47: la verificación de versiones del arnés (el mismo `awk` y las mismas tres comparaciones), el crate en release para `wasm32-unknown-unknown`, `wasm-bindgen --target web --out-name zemdb` y `tsc` a `dist/`.
+  - **El job `package` de la CI:** instala el CLI de la versión del lock del paquete; `cargo fmt`, `clippy` y `doc` del workspace del paquete en wasm32; arma el servidor de pruebas del arnés; `npm ci`, `npm run build`, `npm run check` (`tsc --noEmit`), los tests de Node, y los del navegador en Chromium y Firefox.
+- **Desvíos.**
+  - **La forma del workspace:** su raíz es `packages/zemdb/Cargo.toml`, con los miembros `crate` y `test/codec`, y no `crate/` solo, como dice DC47. Es la forma de `tools/browser`, que DC47 da de modelo, y con un solo lock los bytes del codec binario son los mismos en la página de prueba y en el Worker. El workspace raíz lo excluye (`exclude`).
+  - **Un crate solo de pruebas,** `zemdb-js-test-codec` (`test/codec/`), que DC53 no nombra: la página de prueba arma los comandos y lee los mensajes del codec binario con él (sobre `encode_command` y `decode_message` del cliente, sin lógica propia), hasta que el Lote 3 cambie el codec por objetos de JavaScript y el Lote 4 traiga la API. No se envía en el paquete (`build.sh` arma solo `-p zemdb-js`).
+- **Tests agregados.**
+  - **En el navegador** (`test/run.mjs`, sobre el servidor de pruebas del arnés con `--www` en un directorio temporal: la página, `dist/` como `/dist/`, y el paquete sin su wasm como `/broken/`; cada caso en un contexto propio):
+    - `open`: un `Open` mandado en la misma tarea que crea el Worker, antes de que cargue su módulo, recibe el `ClientId`, y después un `Shutdown` recibe `Done`, sin errores en la consola. En Chromium, en la sesión y en la CI; en Firefox, en la CI.
+    - `broken`: un Worker cuyo wasm no carga (404) da el `error` del Worker, y no contesta nada.
+  - **En Node** (`node --test 'test/*.test.mjs'`):
+    - `build.test.mjs`: una copia de `build.sh` en un árbol propio, con locks y CLI falsos: la misma versión sigue a `cargo`, y otra en el CLI, en el lock del paquete o en el de la raíz falla antes (4 tests).
+    - `early.test.mjs`: `dist/worker.js` con un módulo falso del cliente: tres mensajes antes de la carga llegan al punto de entrada, todos y en su orden; después no queda ningún listener, y ningún mensaje retenido (un `WeakRef` y el `gc` de V8).
+    - `worker.test.mjs`: `dist/worker.js` no tiene *top-level await* (con el parser de TypeScript), con un test del buscador.
+- **Mutaciones verificadas** (cada una hizo fallar un test, y se restauró):
+  - `start([])` en lugar de los mensajes guardados, y sin el listener desde la primera línea: `open` (sin respuesta en 20 s) y `early.test.mjs`;
+  - guardar solo el último mensaje, darlos en orden inverso, no sacar el listener, y pasarle al punto de entrada la lista del módulo (que la retiene): `early.test.mjs`;
+  - no lanzar el error de la carga en una tarea (`void load()`): `broken` (sin `error` en 20 s), en Chromium;
+  - en `build.sh`, no comparar el lock de la raíz, no comparar el CLI, y no salir ante una diferencia: el test de cada caso;
+  - un `await load()` en el nivel superior de `dist/worker.js`: `worker.test.mjs`.
+- **Interacciones revisadas.**
+  - **El `build.sh` del arnés:** la misma verificación; `build.test.mjs`.
+  - **El servidor de pruebas compartido y el job `browser`:** el job `package` arma el servidor él mismo y lo usa con `--www`; las rutas de la página (`/index.html`, `/page.js`, `/codec/`, `/dist/`, `/broken/`) no chocan con las del router (`/rooms/`, `/admin`) ni con `/harness/`, y el servidor da el wasm como `application/wasm`. Lo ejercitan `open` y `broken`.
+  - **El cache de Playwright de la CI:** una clave propia, con el hash del lock del paquete; la misma versión 1.63.0 que el arnés.
+  - **El script del Worker sin *top-level await* (DC52):** `worker.test.mjs`.
+  - **El paso de los mensajes tempranos al punto de entrada:** sacar el listener y llamar a `start` van en la misma tarea, así que ningún mensaje cae entre los dos; `start_worker` toma los guardados y después fija su `onmessage`, también en esa tarea. `early.test.mjs` y `open`.
+  - **La memoria de lo guardado:** los mensajes antes de la carga (cada uno, hasta un comando entero) no quedan en el Worker después del arranque; `early.test.mjs`.
+  - **El `error` del Worker (DC50):** un wasm que no carga llega a él; `broken`. Que un rechazo sin manejar no llegue se vio en Chromium; en Firefox corre solo el caso positivo.
+  - **El workspace raíz:** `packages/zemdb` en su `exclude`; los comandos de cargo de la raíz no lo arman, y su `Cargo.lock` no cambia.
+  - **Las versiones del lock del paquete:** salen del de la raíz (el lock se armó copiándolo, y cargo sacó lo que no usa), así que el módulo se compila con las mismas que prueba la raíz; `build.sh` compara solo `wasm-bindgen`, como el arnés, y la CI no usa `--locked`, como el arnés.
+  - **`.cargo/config.toml` de la raíz** (el runner de wasm32) rige en el paquete: no tiene tests en wasm32, así que no cambia nada.
+  - **`rust-version`:** el job `msrv` es de la raíz; el workspace del paquete declara 1.85 sin un job que lo verifique, como el arnés.
+- **Revisión de delta:** un agente aparte, de contexto fresco y solo lectura. Sin bloqueantes; 2 ajustes y 7 menores.
+  - **Los ajustes, corregidos:** el caso `open` mandaba un solo mensaje temprano, así que "todos" y "en su orden" no tenían test; y sacar el listener no tenía test, y el script retenía la lista de los mensajes tempranos toda la vida del Worker. Los dos, con `early.test.mjs` y la lista entregada al punto de entrada.
+  - **Los menores:** la forma del workspace y el crate de pruebas (anotados arriba, en *Desvíos*); las versiones del lock y `rust-version` (anotadas en las interacciones); `cargo doc` del workspace del paquete, sumado al job; en qué navegador se verificó la mutación del `error` (anotado); un comentario sobre por qué el `Open` de `open` llega antes de la carga; el directorio temporal del runner, que quedaba si el armado fallaba a medias (corregido); y `npm run check`, que necesita el paquete armado (está en el README, y la CI respeta el orden).
 
 ### Lote 2 · Los valores de la página en el despachador · ⬜
 **Objetivo:** `PageValue` en los comandos de las tablas y de `watch`, y su resolución contra el esquema en el despachador (DC48), con la versión del protocolo entre pestañas.
@@ -292,6 +333,6 @@ Con dos revisores de contexto fresco y solo lectura (`docs/METODOLOGIA.md` §6):
 
 ## 4. Seguimiento
 
-**Avance:** DC47 a DC54, adoptadas por el dueño del proyecto el 13 de Diciembre de 2026, sin cambios. El paso S1, hecho el 13 de Diciembre de 2026 (§1.2.1): la opción 1 de DC50 en Safari, y DC52 precisada. Sigue el Lote 1. El Lote 0 escrito el 12 de Diciembre de 2026, con su revisión cruzada en verde en su sexta ronda (1 bloqueante, 13 ajustes y 8 menores en la primera; 4 ajustes y 7 menores en la segunda; 2 ajustes y 2 menores en la tercera; 3 ajustes y 4 menores en la cuarta; 2 ajustes y 3 menores en la quinta; y 1 menor en la sexta, corregidos).
+**Avance:** DC47 a DC54, adoptadas por el dueño del proyecto el 13 de Diciembre de 2026, sin cambios. El paso S1, hecho el 13 de Diciembre de 2026 (§1.2.1): la opción 1 de DC50 en Safari, y DC52 precisada. El Lote 1, hecho el 13 de Diciembre de 2026: el paquete, su Worker y sus pruebas, con el job `package` de la CI. Sigue el Lote 2. El Lote 0 escrito el 12 de Diciembre de 2026, con su revisión cruzada en verde en su sexta ronda (1 bloqueante, 13 ajustes y 8 menores en la primera; 4 ajustes y 7 menores en la segunda; 2 ajustes y 2 menores en la tercera; 3 ajustes y 4 menores en la cuarta; 2 ajustes y 3 menores en la quinta; y 1 menor en la sexta, corregidos).
 
 **Backlog abierto por 4.6:** ninguno todavía.

@@ -20,9 +20,10 @@ addEventListener('message', keep);
 
 async function load(): Promise<void> {
   await init({ module_or_path: new URL('./zemdb_bg.wasm', import.meta.url) });
-  // No message comes between the two: each comes in a task of its own.
+  // No message comes between the two: each comes in a task of its own. The entry point takes
+  // them out of the list, which keeps none of them from then on.
   removeEventListener('message', keep);
-  start(early);
+  start(early.splice(0));
 }
 
 load().catch((error: unknown) => {
