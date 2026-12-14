@@ -902,25 +902,28 @@ async fn on_table(client: ZemdbClient, table: Table, call: TableCall) -> Outcome
     let table = client.handle(table.room_id).table(&table.name)?;
     match call {
         TableCall::Get(key) => {
-            let key = table.resolve(|schema| page::key(schema, key))?;
+            let columns = page::columns(&table, &key)?;
+            let key = page::key(&columns, key)?;
             table.get(&key).await.map(Answer::Row)
         }
         TableCall::Scan(scan) => {
-            let scan = table.resolve(|schema| page::scan(schema, scan))?;
+            let columns = page::columns(&table, page::bounds(&scan))?;
+            let scan = page::scan(&columns, scan)?;
             table.scan(&scan).await.map(Answer::Rows)
         }
         TableCall::Insert(row) => {
-            let row = table.resolve(|schema| page::row(schema, row))?;
+            let columns = page::columns(&table, &row)?;
+            let row = page::row(&columns, row)?;
             table.insert(&row).await.map(Answer::Key)
         }
         TableCall::Update(key, changes) => {
-            let resolved =
-                table.resolve(|schema| Ok((page::key(schema, key)?, page::row(schema, changes)?)));
-            let (key, changes) = resolved?;
+            let columns = page::columns(&table, key.iter().chain(&changes))?;
+            let (key, changes) = (page::key(&columns, key)?, page::row(&columns, changes)?);
             table.update(&key, &changes).await.map(|()| Answer::Done)
         }
         TableCall::Delete(key) => {
-            let key = table.resolve(|schema| page::key(schema, key))?;
+            let columns = page::columns(&table, &key)?;
+            let key = page::key(&columns, key)?;
             table.delete(&key).await.map(|()| Answer::Done)
         }
     }

@@ -4905,7 +4905,11 @@ async fn a_leader_that_goes_away(seed: u64) {
         tabs.push((page, tab, worker, dir, queued));
     }
     let (page, _, _, _, queued) = &mut tabs[0];
-    let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON).into()));
+    // Its key is of values of the page, which the leader resolves, and the next leader again.
+    let key = PageKey::new()
+        .with("number", PageValue::Number(1.0))
+        .with("author", PageValue::String(PERSON.to_string()));
+    let watch = Request::Watch(notes_of(&a), Watch::Row(key));
     let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
         panic!("No subscription");
     };

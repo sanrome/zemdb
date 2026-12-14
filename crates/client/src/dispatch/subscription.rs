@@ -102,7 +102,8 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
     let client = client.ok_or_else(not_held);
     let resolved = client.and_then(|client| {
         let handle = client.handle(room_id.clone()).table(&table.name)?;
-        let read = (table, handle.resolve(|schema| page::watch(schema, watch))?);
+        let columns = page::columns(&handle, page::watched(&watch))?;
+        let read = (table, page::watch(&columns, watch)?);
         Ok((stream(&client, &read)?, read))
     });
     let (values, read) = match resolved {

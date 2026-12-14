@@ -37,7 +37,7 @@ use zemdb_client::dispatch::{
 };
 use zemdb_client::{
     ClientConfig, ClientError, Direction, FileMetadata, Freshness, Key, Rejection, RoomHandle,
-    RoomStatus, Row, Scan, Violation, WorkerStatus, ZemdbClient,
+    RoomStatus, Row, Scan, TransportError, Violation, WorkerStatus, ZemdbClient,
 };
 use zemdb_core::{
     ClientId, ClientMessage, ClientMessageKind, DataType, ErrorCode, OwnerIdentity, RoomId,
@@ -4831,4 +4831,57 @@ async fn a_watch_resolves_its_values_of_the_page_as_it_subscribes_and_goes_on_wi
         confirm(&mut page, TAB, subscription).await;
     }
     assert_eq!(last_one, Some(Answer::Row(Some(five))));
+}
+
+/// While the replica is empty, after the SDK discarded it until the room registers again, a
+/// `Watch` is `RoomClosed`, with no subscription, as the handle of its table is: with values of
+/// the page or typed.
+#[tokio::test]
+async fn a_watch_while_the_replica_is_empty_is_room_closed_with_no_subscription() {
+    let server = TestServer::new();
+    let dir = tempdir().unwrap();
+    let room_id = server
+        .create_room_with("room-m", "measures", measures_schema())
+        .await;
+    let (mut page, _, transport) = opened(&server, dir.path()).await;
+    open_room(&mut page, TAB, &room_id).await;
+    // The room is created again: the replica is discarded for it (`RoomReset`), and its
+    // registration again gets no reply.
+    server
+        .state
+        .room_manager
+        .delete_room(&room_id)
+        .await
+        .unwrap();
+    server
+        .create_room_with("room-m", "measures", measures_schema())
+        .await;
+    let mut registrations = 0;
+    transport.answer(move |message| {
+        let ClientMessage::RegisterClient { .. } = message else {
+            return None;
+        };
+        registrations += 1;
+        (registrations > 1).then(|| Err(TransportError("Offline".to_string())))
+    });
+    let synced = page.call(TAB, on_room(&room_id, RoomCall::Sync)).await;
+    assert!(matches!(synced, Err(ClientError::Network(_))), "{synced:?}");
+    let table = Table {
+        room_id: room_id.clone(),
+        name: "measures".to_string(),
+    };
+    let closed = Err(ClientError::RoomClosed(room_id.clone()));
+    for what in [
+        Watch::Row(measure_key(1.0)),
+        Watch::Row(Key::new().with("id", 1).into()),
+    ] {
+        let watched = page.call(TAB, Request::Watch(table.clone(), what)).await;
+        assert_eq!(watched, closed);
+    }
+    // No value comes of a subscription: the room registers, and a read gives the row.
+    transport.answer(|_| None);
+    let synced = page.call(TAB, on_room(&room_id, RoomCall::Sync)).await;
+    assert_eq!(synced, Ok(Answer::Done));
+    assert_eq!(status_of(&mut page, &room_id).await.watches, 0);
+    assert!(page.notices.is_empty(), "{:?}", page.notices);
 }

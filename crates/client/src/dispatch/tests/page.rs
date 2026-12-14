@@ -25,11 +25,16 @@ const UUID_BYTES: [u8; 16] = [
     0x01, 0x23, 0xab, 0xcd, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
 ];
 
+/// Every column of `table`, as a call that names them copies them.
+fn all(table: &TableSchema) -> Columns {
+    Columns::of(table, table.columns().iter().map(|column| column.name()))
+}
+
 /// The value of `value` in the column `column` of `table`, resolved as a row.
 fn resolved(table: &str, column: &str, value: PageValue) -> Result<Value, ClientError> {
     let schema = schema();
     let table = schema.get_table_by_name(table).unwrap();
-    let mut resolved = row(table, PageRow::new().with(column, value))?;
+    let mut resolved = row(&all(table), PageRow::new().with(column, value))?;
     Ok(resolved.remove(column).unwrap())
 }
 
@@ -107,7 +112,7 @@ fn an_int_takes_a_safe_integer_or_a_bigint_and_nothing_rounded() {
     ] {
         let resolved = resolved("kinds", "int", PageValue::Number(number));
         assert!(
-            refused(resolved.clone(), "kinds", "int", ""),
+            refused(resolved.clone(), "kinds", "int", &number.to_string()),
             "{number}: {resolved:?}"
         );
     }
@@ -139,16 +144,17 @@ fn a_float_is_built_as_rust_builds_it_and_refuses_nan_only_in_a_column_of_the_ke
     let floats = schema.get_table_by_name("floats").unwrap();
     let nan_key = || PageKey::new().with("x", PageValue::Number(f64::NAN));
     assert!(matches!(
-        key(floats, nan_key()),
+        key(&all(floats), nan_key()),
         Err(ClientError::InvalidOperation(_))
     ));
     let scan_of = |bound| PageScan {
         start: bound,
         ..Scan::new().into()
     };
-    let scanned = scan(floats, scan_of(Bound::Excluded(nan_key())));
+    let scanned = scan(&all(floats), scan_of(Bound::Excluded(nan_key())));
     assert!(matches!(scanned, Err(ClientError::InvalidOperation(_))));
-    let scanned = scan(floats, scan_of(Bound::Included(nan_key().with("x", 2.5))));
+    let number = nan_key().with("x", PageValue::Number(2.5));
+    let scanned = scan(&all(floats), scan_of(Bound::Included(number)));
     assert!(scanned.is_ok(), "{scanned:?}");
 }
 
@@ -162,7 +168,7 @@ fn a_timestamp_takes_a_valid_date_only() {
     for time in [f64::NAN, next, -next, 0.5, f64::INFINITY, f64::NEG_INFINITY] {
         let resolved = resolved("kinds", "time", PageValue::Date(time));
         assert!(
-            refused(resolved.clone(), "kinds", "time", ""),
+            refused(resolved.clone(), "kinds", "time", &time.to_string()),
             "{time}: {resolved:?}"
         );
     }
@@ -219,7 +225,7 @@ fn a_watch_resolves_its_key_or_its_scan() {
     let schema = schema();
     let kinds = schema.get_table_by_name("kinds").unwrap();
     let page = PageKey::new().with("id", PageValue::Number(3.0));
-    let Ok(Read::Row(read)) = watch(kinds, super::super::Watch::Row(page.clone())) else {
+    let Ok(Read::Row(read)) = watch(&all(kinds), super::super::Watch::Row(page.clone())) else {
         panic!("not a row");
     };
     assert_eq!(read, Key::new().with("id", 3));
@@ -229,7 +235,7 @@ fn a_watch_resolves_its_key_or_its_scan() {
         columns: Some(vec!["int".to_string()]),
         ..Scan::new().into()
     };
-    let Ok(Read::Rows(read)) = watch(kinds, super::super::Watch::Rows(scan_of)) else {
+    let Ok(Read::Rows(read)) = watch(&all(kinds), super::super::Watch::Rows(scan_of)) else {
         panic!("not rows");
     };
     let expected = Scan {
@@ -240,7 +246,7 @@ fn a_watch_resolves_its_key_or_its_scan() {
     };
     assert_eq!(read, expected);
     let wrong = PageKey::new().with("id", PageValue::Number(0.5));
-    let read = watch(kinds, super::super::Watch::Row(wrong));
+    let read = watch(&all(kinds), super::super::Watch::Row(wrong));
     assert!(
         matches!(read, Err(ClientError::InvalidOperation(_))),
         "{read:?}"
@@ -256,4 +262,22 @@ fn a_value_of_the_page_is_equal_to_another_by_its_bits() {
     assert_ne!(PageValue::Date(1.0), PageValue::Number(1.0));
     assert_ne!(PageValue::BigInt(1), PageValue::Typed(Value::Int(1)));
     assert_eq!(PageValue::from(1), PageValue::Typed(Value::Int(1)));
+}
+
+#[test]
+fn a_call_copies_of_the_schema_only_the_columns_that_it_names_and_the_table_has() {
+    let schema = schema();
+    let kinds = schema.get_table_by_name("kinds").unwrap();
+    let columns = Columns::of(kinds, ["int", "nope", "id"]);
+    assert_eq!(columns.table, "kinds");
+    let named = Vec::from_iter(
+        columns
+            .columns
+            .iter()
+            .map(|(name, column)| (name.as_str(), column.data_type, column.in_key)),
+    );
+    assert_eq!(
+        named,
+        [("id", DataType::Int, true), ("int", DataType::Int, false)]
+    );
 }

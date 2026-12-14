@@ -4,11 +4,12 @@
 //! `String` or a `Uuid`), and the schema, which says it, is in the client of the leader.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use zemdb_core::{DataType, TableSchema, Value};
 
 use crate::api::row::columns;
-use crate::{ClientError, Direction, Key, Row, Scan};
+use crate::{ClientError, Direction, Key, Row, Scan, TableHandle};
 
 /// A value of a page: one case for each kind of value of JavaScript that goes to a column, and one
 /// with a [`Value`] already typed, which the binary codec and the tests give.
@@ -123,37 +124,105 @@ pub(super) enum Read {
     Rows(Scan),
 }
 
-/// What `watch` reads in `table`.
-pub(super) fn watch(table: &TableSchema, watch: super::Watch) -> Result<Read, ClientError> {
-    match watch {
-        super::Watch::Row(page) => key(table, page).map(Read::Row),
-        super::Watch::Rows(page) => scan(table, page).map(Read::Rows),
+/// The type of a column, and whether it is of the primary key.
+#[derive(Debug, Clone, Copy)]
+struct Column {
+    data_type: DataType,
+    in_key: bool,
+}
+
+/// What the resolution of some values of the page needs of their table, copied from the schema of
+/// the replica at the call: its name, and the type of each column that those values name and the
+/// table has. The values are resolved with it once the lock of the schema is let go, so that
+/// building them (a string or the bytes of a `Uint8Array`, which may be of many MiB) copies
+/// nothing under it.
+#[derive(Debug)]
+pub(super) struct Columns {
+    table: String,
+    columns: BTreeMap<String, Column>,
+}
+
+impl Columns {
+    /// The columns `names` of `table`, those that it has.
+    fn of<'a>(table: &TableSchema, names: impl IntoIterator<Item = &'a str>) -> Self {
+        let primary_key = table.primary_key();
+        let columns = names.into_iter().filter_map(|name| {
+            let column = table.columns().get(table.column_index(name)?)?;
+            let in_key = primary_key.iter().any(|key| key == name);
+            let data_type = column.data_type();
+            Some((name.to_string(), Column { data_type, in_key }))
+        });
+        Self {
+            table: table.name().to_string(),
+            columns: columns.collect(),
+        }
     }
 }
 
-/// The row of `row` in `table`.
-pub(super) fn row(table: &TableSchema, row: PageRow) -> Result<Row, ClientError> {
+/// The columns of `table` that the values of the page `values` need, from the schema of the
+/// replica now (those of a value already typed it does not need): a replica that is not open is
+/// `RoomClosed`, and a table that its schema lacks, `InvalidOperation`.
+pub(super) fn columns<'a>(
+    table: &TableHandle,
+    values: impl IntoIterator<Item = (&'a String, &'a PageValue)>,
+) -> Result<Columns, ClientError> {
+    let values = values.into_iter();
+    let untyped = values.filter(|(_, value)| !matches!(value, PageValue::Typed(_)));
+    let names = untyped.map(|(name, _)| name.as_str());
+    table.resolve(|schema| Ok(Columns::of(schema, names)))
+}
+
+/// The values of the page of the bounds of `scan`.
+pub(super) fn bounds(scan: &PageScan) -> impl Iterator<Item = (&String, &PageValue)> {
+    fn bound(bound: &Bound<PageKey>) -> Option<&PageKey> {
+        match bound {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key),
+            Bound::Unbounded => None,
+        }
+    }
+    let keys = bound(&scan.start).into_iter().chain(bound(&scan.end));
+    keys.flat_map(|key| key.iter())
+}
+
+/// The values of the page of what `watch` reads.
+pub(super) fn watched(watch: &super::Watch) -> Vec<(&String, &PageValue)> {
+    match watch {
+        super::Watch::Row(key) => key.iter().collect(),
+        super::Watch::Rows(scan) => bounds(scan).collect(),
+    }
+}
+
+/// What `watch` reads, resolved with `columns`.
+pub(super) fn watch(columns: &Columns, watch: super::Watch) -> Result<Read, ClientError> {
+    match watch {
+        super::Watch::Row(page) => key(columns, page).map(Read::Row),
+        super::Watch::Rows(page) => scan(columns, page).map(Read::Rows),
+    }
+}
+
+/// The row of `row`, resolved with `columns`.
+pub(super) fn row(columns: &Columns, row: PageRow) -> Result<Row, ClientError> {
     let resolved = row.into_iter().map(|(name, value)| {
-        let value = resolve(table, &name, value)?;
+        let value = resolve(columns, &name, value)?;
         Ok((name, value))
     });
     resolved.collect()
 }
 
-/// The key of `key` in `table`.
-pub(super) fn key(table: &TableSchema, key: PageKey) -> Result<Key, ClientError> {
+/// The key of `key`, resolved with `columns`.
+pub(super) fn key(columns: &Columns, key: PageKey) -> Result<Key, ClientError> {
     let resolved = key.into_iter().map(|(name, value)| {
-        let value = resolve(table, &name, value)?;
+        let value = resolve(columns, &name, value)?;
         Ok((name, value))
     });
     resolved.collect()
 }
 
-/// The scan of `scan` in `table`.
-pub(super) fn scan(table: &TableSchema, scan: PageScan) -> Result<Scan, ClientError> {
+/// The scan of `scan`, resolved with `columns`.
+pub(super) fn scan(columns: &Columns, scan: PageScan) -> Result<Scan, ClientError> {
     let bound = |bound: Bound<PageKey>| match bound {
-        Bound::Included(bound) => key(table, bound).map(Bound::Included),
-        Bound::Excluded(bound) => key(table, bound).map(Bound::Excluded),
+        Bound::Included(bound) => key(columns, bound).map(Bound::Included),
+        Bound::Excluded(bound) => key(columns, bound).map(Bound::Excluded),
         Bound::Unbounded => Ok(Bound::Unbounded),
     };
     Ok(Scan {
@@ -165,26 +234,21 @@ pub(super) fn scan(table: &TableSchema, scan: PageScan) -> Result<Scan, ClientEr
     })
 }
 
-/// The value of `value` in the column `name` of `table`, built as the API of Rust builds it: a
-/// column that the table does not have, or a combination that the type of the column does not
-/// take, is `InvalidOperation`, which names the table and the column, without the value. A value
-/// already typed is left as it is, for the facade to check.
-fn resolve(table: &TableSchema, name: &str, value: PageValue) -> Result<Value, ClientError> {
+/// The value of `value` in the column `name`, built as the API of Rust builds it: a column that
+/// the table does not have, or a combination that the type of the column does not take, is
+/// `InvalidOperation`, which names the table and the column, without the value. A value already
+/// typed is left as it is, for the facade to check.
+fn resolve(columns: &Columns, name: &str, value: PageValue) -> Result<Value, ClientError> {
     if let PageValue::Typed(value) = value {
         // The facade checks it, as it checks a value of the API of Rust.
         return Ok(value);
     }
-    let column = table
-        .column_index(name)
-        .and_then(|i| table.columns().get(i));
-    let Some(column) = column else {
-        let table = table.name();
+    let table = &columns.table;
+    let Some(&Column { data_type, in_key }) = columns.columns.get(name) else {
         let message = format!("The table '{table}' has no column '{name}'");
         return Err(ClientError::InvalidOperation(message));
     };
-    let data_type = column.data_type();
     let refused = |what: &str| {
-        let table = table.name();
         let message = format!("The column '{name}' of the table '{table}' is {data_type}: {what}");
         ClientError::InvalidOperation(message)
     };
@@ -195,13 +259,10 @@ fn resolve(table: &TableSchema, name: &str, value: PageValue) -> Result<Value, C
             None => Err(refused("the number is not a safe integer")),
         },
         (DataType::Int, PageValue::BigInt(int)) => Ok(Value::Int(int)),
-        (DataType::Float, PageValue::Number(number)) => {
-            let in_key = table.primary_key().iter().any(|key| key == name);
-            match in_key && number.is_nan() {
-                true => Err(refused("NaN is not a value of a column of the key")),
-                false => Ok(Value::from(number)),
-            }
-        }
+        (DataType::Float, PageValue::Number(number)) => match in_key && number.is_nan() {
+            true => Err(refused("NaN is not a value of a column of the key")),
+            false => Ok(Value::from(number)),
+        },
         (DataType::Timestamp, PageValue::Date(time)) => match valid(time) {
             Some(time) => Ok(Value::Timestamp(time)),
             None => Err(refused("the Date is invalid")),
