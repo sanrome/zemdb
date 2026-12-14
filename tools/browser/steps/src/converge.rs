@@ -96,7 +96,8 @@ async fn converging(run: &str) -> Result<(), JsError> {
         let row = Row::new()
             .with("id", Value::Int(*id))
             .with("name", Value::from(name.as_str()));
-        tab.ok(on_users(&room_id, TableCall::Insert(row.into()))).await?;
+        tab.ok(on_users(&room_id, TableCall::Insert(row.into())))
+            .await?;
     }
     barrier(&at(run, "written"), PAGES, BARRIER_MS).await?;
     let all = 3 * WRITES as u64;

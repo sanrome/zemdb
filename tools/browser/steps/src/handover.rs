@@ -369,7 +369,8 @@ async fn handover_key(run: &str) -> Result<(), JsError> {
     .await?;
     let secret = |id: i64, text: &str| row(id, "a secret", &[("text", Value::from(text))]);
     let one = secret(1, &sealed("one"));
-    let insert = |written: &Row| Request::Table(table.clone(), TableCall::Insert(written.clone().into()));
+    let insert =
+        |written: &Row| Request::Table(table.clone(), TableCall::Insert(written.clone().into()));
     let writing = follower.send(insert(&one))?;
     let keying = follower.send_with(Request::Key(room_id.clone()), &after)?;
     let (_, _, written) = follower.reply(writing).await?;

@@ -900,7 +900,10 @@ async fn watch(run: &str) -> Result<(), JsError> {
     let room_id = create_room(run, "watch").await?;
     let sdk = Sdk::start(true, true)?;
     opened(&sdk, config(run, "watch", "/", false), &room_id).await?;
-    let watching = sdk.send(Request::Watch(users(&room_id), Watch::Rows(Scan::new().into())))?;
+    let watching = sdk.send(Request::Watch(
+        users(&room_id),
+        Watch::Rows(Scan::new().into()),
+    ))?;
     let (replied, _, subscription) = sdk.reply(watching).await?;
     let Ok(Answer::Subscription(subscription)) = subscription else {
         return Err(fail(format!("the watch gave {subscription:?}")));
@@ -1015,7 +1018,10 @@ async fn worker_keys(run: &str) -> Result<(), JsError> {
         &[("text", Value::from(sealed("two").as_str()))],
     );
     let unsealed = sdk
-        .call(Request::Table(table.clone(), TableCall::Insert(more.into())))
+        .call(Request::Table(
+            table.clone(),
+            TableCall::Insert(more.into()),
+        ))
         .await?;
     check(matches!(unsealed, Err(ClientError::Crypto(_))), || {
         format!("a write without a key gave {unsealed:?}")
