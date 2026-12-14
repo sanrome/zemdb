@@ -13,7 +13,7 @@
 mod client;
 mod crypto;
 mod room;
-mod row;
+pub(crate) mod row;
 mod scan;
 mod table;
 mod watch;

@@ -10,6 +10,7 @@
 
 mod codec;
 mod command;
+mod page;
 mod subscription;
 mod tabs;
 mod token;
@@ -33,6 +34,7 @@ pub use command::{
     Answer, Command, DispatchConfig, Message, Notice, Reply, Request, RoomCall, Table, TableCall,
     Watch,
 };
+pub use page::{PageKey, PageRow, PageScan, PageValue};
 pub use tabs::{
     decode_tab_message, encode_tab_message, tab_message_reads, tab_name, Body, Channel, Channels,
     Discovery, Entered, Found, Front, Hub, Keys, Locks, NotRead, Received, Search, Tab, TabMessage,
@@ -894,15 +896,33 @@ impl Shared {
     }
 }
 
-/// The call `call` on `table`.
+/// The call `call` on `table`, with its values of the page resolved against the schema of the
+/// table now.
 async fn on_table(client: ZemdbClient, table: Table, call: TableCall) -> Outcome {
     let table = client.handle(table.room_id).table(&table.name)?;
     match call {
-        TableCall::Get(key) => table.get(&key).await.map(Answer::Row),
-        TableCall::Scan(scan) => table.scan(&scan).await.map(Answer::Rows),
-        TableCall::Insert(row) => table.insert(&row).await.map(Answer::Key),
-        TableCall::Update(key, delta) => table.update(&key, &delta).await.map(|()| Answer::Done),
-        TableCall::Delete(key) => table.delete(&key).await.map(|()| Answer::Done),
+        TableCall::Get(key) => {
+            let key = table.resolve(|schema| page::key(schema, key))?;
+            table.get(&key).await.map(Answer::Row)
+        }
+        TableCall::Scan(scan) => {
+            let scan = table.resolve(|schema| page::scan(schema, scan))?;
+            table.scan(&scan).await.map(Answer::Rows)
+        }
+        TableCall::Insert(row) => {
+            let row = table.resolve(|schema| page::row(schema, row))?;
+            table.insert(&row).await.map(Answer::Key)
+        }
+        TableCall::Update(key, changes) => {
+            let resolved =
+                table.resolve(|schema| Ok((page::key(schema, key)?, page::row(schema, changes)?)));
+            let (key, changes) = resolved?;
+            table.update(&key, &changes).await.map(|()| Answer::Done)
+        }
+        TableCall::Delete(key) => {
+            let key = table.resolve(|schema| page::key(schema, key))?;
+            table.delete(&key).await.map(|()| Answer::Done)
+        }
     }
 }
 

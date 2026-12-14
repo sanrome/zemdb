@@ -242,6 +242,21 @@ impl TableHandle {
         prechecked(checked, room_id)
     }
 
+    /// What `resolve` gives of the table in the schema of the replica now, as a call plans against
+    /// it: the dispatcher resolves the values of a page so, before it makes the call. A replica
+    /// that is not open is `RoomClosed`, and a table that is not of the schema, `InvalidOperation`.
+    pub(crate) fn resolve<T>(
+        &self,
+        resolve: impl FnOnce(&TableSchema) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        let core = self.room.client().core();
+        let room_id = self.room.room_id();
+        let resolved = core.read_schema(room_id, |schema| {
+            table(schema, &self.name).and_then(resolve)
+        });
+        resolved?.1
+    }
+
     /// The read that `plan` makes against the schema of the replica, given whether the
     /// application has a `CryptoEngine`, with the epoch of the replica.
     fn plan(

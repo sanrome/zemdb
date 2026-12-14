@@ -32,7 +32,7 @@ use crate::ClientError;
 /// this codec: it goes up by hand whenever the bytes of any command or message change, so that
 /// two tabs of builds whose codecs differ, during a deploy, send each other nothing more than the
 /// fixed header that names it. Between a page and its Worker, of one build, it does not go.
-pub const TABS_PROTOCOL_VERSION: u32 = 1;
+pub const TABS_PROTOCOL_VERSION: u32 = 2;
 
 /// The most bytes of a command: twice a message of the protocol, for a row whose values take a
 /// whole message, with the names of its columns. A longer one does not decode.

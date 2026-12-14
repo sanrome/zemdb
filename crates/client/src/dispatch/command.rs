@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use zemdb_core::{ClientId, RoomId};
 
-use crate::{ClientConfig, ClientError, Freshness, Key, RoomStatus, Row, Scan};
+use super::{PageKey, PageRow, PageScan};
+use crate::{ClientConfig, ClientError, Freshness, Key, RoomStatus, Row};
 
 /// The configuration of the client of a dispatcher, which the page gives in its
 /// [`Request::Open`]: what the application chooses of the client, and what the platform opens it
@@ -133,28 +134,32 @@ pub struct Table {
     pub name: String,
 }
 
-/// A call on a table, as the [`TableHandle`](crate::TableHandle) of the table makes it.
+/// A call on a table, as the [`TableHandle`](crate::TableHandle) of the table makes it, with
+/// values of the page, which the dispatcher resolves against the schema of the table as it runs
+/// the call, before it calls the table ([`PageValue`](super::PageValue)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableCall {
     /// The row of a key ([`Answer::Row`]).
-    Get(Key),
+    Get(PageKey),
     /// The rows of a scan ([`Answer::Rows`]).
-    Scan(Scan),
+    Scan(PageScan),
     /// Inserts a row ([`Answer::Key`]).
-    Insert(Row),
+    Insert(PageRow),
     /// Updates the row of a key with some changes.
-    Update(Key, Row),
+    Update(PageKey, PageRow),
     /// Deletes the row of a key.
-    Delete(Key),
+    Delete(PageKey),
 }
 
-/// What a subscription reads of its table.
+/// What a subscription reads of its table, with values of the page, which the dispatcher resolves
+/// against the schema of the table as it subscribes: from then on, the subscription reads with
+/// the values they resolved to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Watch {
     /// The row of a key ([`Answer::Row`]).
-    Row(Key),
+    Row(PageKey),
     /// The rows of a scan ([`Answer::Rows`]).
-    Rows(Scan),
+    Rows(PageScan),
 }
 
 /// What a command, or a value of a subscription, gives.

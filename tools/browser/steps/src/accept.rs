@@ -142,7 +142,7 @@ fn pairs(answer: &Answer) -> Result<Rows, JsError> {
 /// The rows of `users` that `tab` scans in `room_id`.
 pub(crate) async fn scanned(tab: &Sdk, room_id: &RoomId) -> Result<Rows, JsError> {
     pairs(
-        &tab.ok(on_users(room_id, TableCall::Scan(Scan::new())))
+        &tab.ok(on_users(room_id, TableCall::Scan(Scan::new().into())))
             .await?,
     )
 }
@@ -225,7 +225,7 @@ async fn write(run: &str) -> Result<(), JsError> {
     tab.ok(on_room(&room_id, RoomCall::Open)).await?;
     tab.ok(on_room(&room_id, RoomCall::Sync)).await?;
     for id in [3, 4] {
-        tab.ok(on_users(&room_id, TableCall::Insert(user(id))))
+        tab.ok(on_users(&room_id, TableCall::Insert(user(id).into())))
             .await?;
     }
     tab.ok(on_room(&room_id, RoomCall::Sync)).await?;
@@ -442,7 +442,7 @@ async fn lead(run: &str) -> Result<(), JsError> {
     })?;
     let (secret, control) = rows_of(run);
     for written in [&secret, &control] {
-        let insert = Request::Table(secrets(&room_id), TableCall::Insert(written.clone()));
+        let insert = Request::Table(secrets(&room_id), TableCall::Insert(written.clone().into()));
         leader.ok(insert).await?;
     }
     let read = leader.ok(get_secret(&room_id)).await?;
@@ -462,7 +462,7 @@ fn rows_of(run: &str) -> (Row, Row) {
 }
 
 fn get_secret(room_id: &RoomId) -> Request {
-    Request::Table(secrets(room_id), TableCall::Get(key(1)))
+    Request::Table(secrets(room_id), TableCall::Get(key(1).into()))
 }
 
 /// In the first page: two tabs follow the leader of the second page. Through it, without a call to
@@ -499,7 +499,7 @@ async fn follow(run: &str) -> Result<(), JsError> {
         check(rows == named(1, 2), || format!("a follower scans {rows:?}"))?;
     }
     other
-        .ok(on_users(&room_id, TableCall::Insert(user(3))))
+        .ok(on_users(&room_id, TableCall::Insert(user(3).into())))
         .await?;
     let (secret, _) = rows_of(run);
     let read = asker.ok(get_secret(&room_id)).await?;
@@ -564,7 +564,7 @@ async fn led(run: &str) -> Result<(), JsError> {
     // The room opened without network: in `Manual`, a write is `Offline` until a sync registers.
     asker.ok(on_room(&room_id, RoomCall::Sync)).await?;
     other
-        .ok(on_users(&room_id, TableCall::Insert(user(6))))
+        .ok(on_users(&room_id, TableCall::Insert(user(6).into())))
         .await?;
     asker.ok(on_room(&room_id, RoomCall::Sync)).await?;
     let mut all = named(1, 3);

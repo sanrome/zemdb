@@ -58,7 +58,7 @@ async fn lead(run: &str) -> Result<(), JsError> {
     opened(&leader, config(run, NAME, "/", false)).await?;
     leader.ok(on_room(&room_id, RoomCall::Open)).await?;
     leader
-        .ok(on_users(&room_id, TableCall::Insert(user(3))))
+        .ok(on_users(&room_id, TableCall::Insert(user(3).into())))
         .await?;
     leader.ok(on_room(&room_id, RoomCall::Sync)).await?;
     expect(&leader, &room_id, &named(1, 3), 3, true).await?;
@@ -110,7 +110,7 @@ async fn led(run: &str) -> Result<(), JsError> {
     note("pagehide_led: the tab of the follower leads");
     offline(async { expect(&tab, &room_id, &named(1, 3), 3, false).await }).await?;
     tab.ok(on_room(&room_id, RoomCall::Sync)).await?;
-    tab.ok(on_users(&room_id, TableCall::Insert(user(4))))
+    tab.ok(on_users(&room_id, TableCall::Insert(user(4).into())))
         .await?;
     let touched = tab.touched().await?;
     check(touched.values().sum::<u64>() > 0, || {

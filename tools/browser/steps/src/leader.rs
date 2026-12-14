@@ -344,30 +344,30 @@ async fn follow(run: &str) -> Result<(), JsError> {
 
     follower.ok(on_room(&room_id, RoomCall::Open)).await?;
     leader
-        .ok(on_users(&room_id, TableCall::Insert(user(1))))
+        .ok(on_users(&room_id, TableCall::Insert(user(1).into())))
         .await?;
-    let inserted = follower.ok(on_users(&room_id, TableCall::Insert(user(2))));
+    let inserted = follower.ok(on_users(&room_id, TableCall::Insert(user(2).into())));
     let inserted = inserted.await?;
     check(inserted == Answer::Key(user_key(2)), || {
         format!("the insert of the follower gave {inserted:?}")
     })?;
-    let rows = follower.ok(on_users(&room_id, TableCall::Scan(Scan::new())));
+    let rows = follower.ok(on_users(&room_id, TableCall::Scan(Scan::new().into())));
     let rows = ids(&rows.await?)?;
     check(rows == [1, 2], || format!("the follower scans {rows:?}"))?;
-    let subscription = watched(&follower, users(&room_id), Watch::Row(user_key(3))).await?;
+    let subscription = watched(&follower, users(&room_id), Watch::Row(user_key(3).into())).await?;
     let first = next_value(&follower, subscription).await?;
     check(first == Ok(Answer::Row(None)), || {
         format!("the first value of the watch is {first:?}")
     })?;
     follower.ok(Request::Confirm(subscription)).await?;
     leader
-        .ok(on_users(&room_id, TableCall::Insert(user(3))))
+        .ok(on_users(&room_id, TableCall::Insert(user(3).into())))
         .await?;
     let next = next_value(&follower, subscription).await?;
     check(next == Ok(Answer::Row(Some(user(3)))), || {
         format!("the next value of the watch is {next:?}")
     })?;
-    let theirs = leader.ok(on_users(&room_id, TableCall::Get(user_key(2))));
+    let theirs = leader.ok(on_users(&room_id, TableCall::Get(user_key(2).into())));
     let theirs = theirs.await?;
     check(theirs == Answer::Row(Some(user(2))), || {
         format!("the leader reads {theirs:?} of the follower")
@@ -477,7 +477,7 @@ async fn three(run: &str) -> Result<(), JsError> {
     let mut subscriptions = Vec::new();
     for (page, row) in &pages {
         page.ok(on_room(&room_id, RoomCall::Open)).await?;
-        let watch = Watch::Row(user_key(*row));
+        let watch = Watch::Row(user_key(*row).into());
         let subscription = watched(page, users(&room_id), watch).await?;
         let first = next_value(page, subscription).await?;
         check(first == Ok(Answer::Row(None)), || {
@@ -489,7 +489,7 @@ async fn three(run: &str) -> Result<(), JsError> {
 
     // The write of the first follower, whose first attempt the via holds.
     let (follower, row) = &pages[1];
-    let inserted = follower.ok(on_users(&room_id, TableCall::Insert(user(*row))));
+    let inserted = follower.ok(on_users(&room_id, TableCall::Insert(user(*row).into())));
     let inserted = inserted.await?;
     check(inserted == Answer::Key(user_key(*row)), || {
         format!("the write of the follower gave {inserted:?}")
@@ -500,7 +500,7 @@ async fn three(run: &str) -> Result<(), JsError> {
         writes.push((
             page,
             *row,
-            page.send(on_users(&room_id, TableCall::Insert(user(*row))))?,
+            page.send(on_users(&room_id, TableCall::Insert(user(*row).into())))?,
         ));
     }
     for (page, row, command) in writes {
@@ -520,7 +520,7 @@ async fn three(run: &str) -> Result<(), JsError> {
     let mut reads = Vec::new();
     for (page, _) in &pages {
         for row in 1..=3 {
-            let get = on_users(&room_id, TableCall::Get(user_key(row)));
+            let get = on_users(&room_id, TableCall::Get(user_key(row).into()));
             reads.push((page, row, page.send(get)?));
         }
     }
@@ -660,9 +660,9 @@ async fn writing(
     let follower = Sdk::start(true, true)?.ids_from(first);
     opened(&follower, config(run, name, path, true)).await?;
     follower.ok(on_room(room_id, RoomCall::Open)).await?;
-    watched(&follower, users(room_id), Watch::Row(user_key(row))).await?;
+    watched(&follower, users(room_id), Watch::Row(user_key(row).into())).await?;
     holds(leader, room_id, 1, 0).await?;
-    let write = follower.send(on_users(room_id, TableCall::Insert(user(row))))?;
+    let write = follower.send(on_users(room_id, TableCall::Insert(user(row).into())))?;
     until("the via takes the write", || async {
         Ok(mutations(id).await?.len() == commits)
     })
@@ -704,7 +704,7 @@ async fn close(run: &str) -> Result<(), JsError> {
     check(commits.len() == 1, || {
         format!("the via saw the commits {commits:?}: the write was attempted again")
     })?;
-    let got = leader.ok(on_users(&room_id, TableCall::Get(user_key(5))));
+    let got = leader.ok(on_users(&room_id, TableCall::Get(user_key(5).into())));
     let got = got.await?;
     check(got == Answer::Row(None), || {
         format!("the write wrote {got:?}")
@@ -721,7 +721,7 @@ async fn close(run: &str) -> Result<(), JsError> {
     check(retried && commits[0] != commits[1], || {
         format!("the via saw the commits {commits:?}")
     })?;
-    let got = leader.ok(on_users(&room_id, TableCall::Get(user_key(6))));
+    let got = leader.ok(on_users(&room_id, TableCall::Get(user_key(6).into())));
     let got = got.await?;
     check(got == Answer::Row(Some(user(6))), || {
         format!("the write of the Worker that terminated wrote {got:?}")
@@ -766,7 +766,7 @@ async fn key_behind(run: &str) -> Result<(), JsError> {
     let opening = follower.send(open(config(run, name, "/", true)))?;
     let writing = follower.send(Request::Table(
         table.clone(),
-        TableCall::Insert(secret.clone()),
+        TableCall::Insert(secret.clone().into()),
     ))?;
     let keying = follower.send_with(Request::Key(room_id.clone()), &after)?;
     let (_, _, followed) = follower.reply(opening).await?;
@@ -781,7 +781,7 @@ async fn key_behind(run: &str) -> Result<(), JsError> {
     check(keyed == Ok(Answer::Done), || {
         format!("the new key gave {keyed:?}")
     })?;
-    let get = || Request::Table(table.clone(), TableCall::Get(key(1)));
+    let get = || Request::Table(table.clone(), TableCall::Get(key(1).into()));
     let with_new = follower.call(get()).await?;
     check(matches!(with_new, Err(ClientError::Decryption(_))), || {
         format!("with the new key, the row reads {with_new:?}")
@@ -844,10 +844,10 @@ async fn clear(run: &str) -> Result<(), JsError> {
     );
     let control = row(4, CLEAR, &[]);
     for written in [&secret, &control] {
-        let insert = Request::Table(table.clone(), TableCall::Insert(written.clone()));
+        let insert = Request::Table(table.clone(), TableCall::Insert(written.clone().into()));
         follower.ok(insert).await?;
     }
-    let get = || Request::Table(table.clone(), TableCall::Get(key(1)));
+    let get = || Request::Table(table.clone(), TableCall::Get(key(1).into()));
     for (page, which) in [(&follower, "follower"), (&leader, "leader")] {
         let read = page.ok(get()).await?;
         check(
@@ -897,14 +897,14 @@ async fn watch_decryption(run: &str) -> Result<(), JsError> {
         "a secret",
         &[("text", Value::from(sealed("one").as_str()))],
     );
-    let insert = Request::Table(table.clone(), TableCall::Insert(secret.clone()));
+    let insert = Request::Table(table.clone(), TableCall::Insert(secret.clone().into()));
     leader.ok(insert).await?;
     leader.ok(Request::RemoveKey(room_id.clone())).await?;
 
     let follower = Sdk::start(true, true)?.ids_from(SECOND);
     opened(&follower, config(run, name, "/", true)).await?;
     follower.ok(on_room(&room_id, RoomCall::Open)).await?;
-    let subscription = watched(&follower, table, Watch::Row(key(1))).await?;
+    let subscription = watched(&follower, table, Watch::Row(key(1).into())).await?;
     let undecrypted =
         |value: &Result<Answer, ClientError>| matches!(value, Err(ClientError::Decryption(_)));
     let first = next_value(&follower, subscription).await?;

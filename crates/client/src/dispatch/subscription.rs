@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::{oneshot, Notify};
 use zemdb_core::RoomId;
 
+use super::page::{self, Read};
 use super::{Answer, Notice, Outcome, Shared, State, Table, Watch};
 use crate::rt::{self, BoxStream};
 use crate::{ClientError, ZemdbClient};
@@ -68,8 +69,8 @@ impl Drop for Watcher {
 pub(super) struct Running {
     shared: Arc<Shared>,
     subscription: u64,
-    /// What it reads, and its stream.
-    read: (Table, Watch),
+    /// What it reads, with its values of the page resolved as it subscribed, and its stream.
+    read: (Table, Read),
     values: BoxStream<'static, Outcome>,
     _ended: oneshot::Sender<()>,
 }
@@ -81,7 +82,10 @@ impl Drop for Running {
 }
 
 /// Subscribes `tab` to `watch` of `table`, with the command `id`, whose reply, with the id of the
-/// subscription, comes before its first value. The stream subscribes now, before its first read.
+/// subscription, comes before its first value. Its values of the page are resolved now against
+/// the schema of the table, once, and the stream subscribes now, before its first read: a replica
+/// that is not open is `RoomClosed`, and a table that is not of its schema or a value that its
+/// column does not take, `InvalidOperation`, with no subscription.
 /// A room that the tab does not hold, or whose `Left` is in flight, is `RoomClosed`, with no
 /// subscription: checked as the stream subscribes and the subscription enters the dispatcher, all
 /// under the lock under which a close or the `Left` of the tab ends its subscriptions of the room
@@ -95,11 +99,14 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
     let client = state.client.clone();
     let client = client.filter(|_| !state.shut_down && state.holds(&room_id, tab));
     let not_held = || ClientError::RoomClosed(room_id.clone());
-    let read = (table, watch);
-    let values = client.ok_or_else(not_held);
-    let values = values.and_then(|client| stream(&client, &read));
-    let values = match values {
-        Ok(values) => values,
+    let client = client.ok_or_else(not_held);
+    let resolved = client.and_then(|client| {
+        let handle = client.handle(room_id.clone()).table(&table.name)?;
+        let read = (table, handle.resolve(|schema| page::watch(schema, watch))?);
+        Ok((stream(&client, &read)?, read))
+    });
+    let (values, read) = match resolved {
+        Ok(resolved) => resolved,
         Err(err) => {
             drop(state);
             return shared.reply(tab, id, Err(err));
@@ -117,12 +124,12 @@ pub(super) fn start(shared: &Arc<Shared>, tab: u64, id: u64, table: Table, watch
 /// The stream of `read` in `client`, which subscribes now, before its first read.
 fn stream(
     client: &ZemdbClient,
-    (table, watch): &(Table, Watch),
+    (table, read): &(Table, Read),
 ) -> Result<BoxStream<'static, Outcome>, ClientError> {
     let table = client.handle(table.room_id.clone()).table(&table.name)?;
-    Ok(match watch {
-        Watch::Row(key) => rt::boxed(table.watch(key).map(|row| row.map(Answer::Row))),
-        Watch::Rows(scan) => rt::boxed(table.watch_scan(scan).map(|rows| rows.map(Answer::Rows))),
+    Ok(match read {
+        Read::Row(key) => rt::boxed(table.watch(key).map(|row| row.map(Answer::Row))),
+        Read::Rows(scan) => rt::boxed(table.watch_scan(scan).map(|rows| rows.map(Answer::Rows))),
     })
 }
 
@@ -139,7 +146,7 @@ impl State {
 pub(super) fn entered(
     shared: &Arc<Shared>,
     tab: u64,
-    read: (Table, Watch),
+    read: (Table, Read),
     subscription: u64,
     values: BoxStream<'static, Outcome>,
 ) -> (Watcher, oneshot::Sender<()>) {

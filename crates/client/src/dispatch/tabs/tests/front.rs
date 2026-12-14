@@ -215,8 +215,8 @@ fn a_room_opened_twice_is_in_the_registry_once_and_leaves_with_its_close_its_dis
 fn a_subscription_is_in_the_registry_with_what_it_reads_until_its_unwatch_or_its_end() {
     let mut test = Test::new();
     let room_a = room("room-a");
-    let row = Watch::Row(Key::new().with("number", 1));
-    let rows = Watch::Rows(Scan::new().limit(3));
+    let row = Watch::Row(Key::new().with("number", 1).into());
+    let rows = Watch::Rows(Scan::new().limit(3).into());
     let watch = |watch: &Watch| Request::Watch(notes(&room_a), watch.clone());
     // Once it answers with a subscription, with the id that the front gives it.
     let own = test.send(watch(&row)).unwrap();
@@ -361,7 +361,7 @@ fn end(test: &Test, shutdown: bool, kept: Option<u64>) -> Vec<Message> {
 /// A subscription that `test` opens from its page, of the id `leader` in the leader: its id in the
 /// front.
 fn subscribed(test: &mut Test, leader: u64) -> u64 {
-    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new()));
+    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new().into()));
     let own = test.send(watch).unwrap();
     match &test.answer(own, Ok(Answer::Subscription(leader)))[..] {
         [Message::Reply(Reply {
@@ -411,9 +411,12 @@ fn what_went_on_without_a_reply_ends_or_goes_again_as_its_command_says_once_the_
         };
         // Each command, and how it ends.
         let commands = [
-            (table(TableCall::Insert(row())), unknown.clone()),
-            (table(TableCall::Update(key(), row())), unknown.clone()),
-            (table(TableCall::Delete(key())), unknown.clone()),
+            (table(TableCall::Insert(row().into())), unknown.clone()),
+            (
+                table(TableCall::Update(key().into(), row().into())),
+                unknown.clone(),
+            ),
+            (table(TableCall::Delete(key().into())), unknown.clone()),
             (Request::Room(room_b.clone(), RoomCall::Discard), unknown),
             (Request::Unwatch(subscription), Some(Ok(Answer::Done))),
             (Request::Room(room_a.clone(), RoomCall::Close), Some(close)),
@@ -429,10 +432,10 @@ fn what_went_on_without_a_reply_ends_or_goes_again_as_its_command_says_once_the_
                 Request::Room(room_b.clone(), RoomCall::Sync),
                 of_room(&room_b),
             ),
-            (table(TableCall::Get(key())), of_room(&room_b)),
-            (table(TableCall::Scan(Scan::new())), of_room(&room_b)),
+            (table(TableCall::Get(key().into())), of_room(&room_b)),
+            (table(TableCall::Scan(Scan::new().into())), of_room(&room_b)),
             (
-                Request::Watch(notes(&room_a), Watch::Rows(Scan::new())),
+                Request::Watch(notes(&room_a), Watch::Rows(Scan::new().into())),
                 of_room(&room_a),
             ),
             (Request::ClientId, shutdown.then(|| Err(gone()))),
@@ -574,7 +577,7 @@ fn without_a_leader_a_key_that_comes_while_the_front_gives_those_of_its_room_wai
     front.alone(true);
     // A write of A, and then a key and the removal of the key of A, which wait for it.
     let row = crate::Row::new().with("text", "Hi");
-    let write = Request::Table(notes(&room_a), TableCall::Insert(row));
+    let write = Request::Table(notes(&room_a), TableCall::Insert(row.into()));
     take(front, 1, write);
     take(front, 2, Request::Key(room_a.clone()));
     take(front, 3, Request::RemoveKey(room_a.clone()));
@@ -672,7 +675,7 @@ fn without_a_leader_a_subscription_lives_on_and_ends_once_the_tab_shut_down() {
     test.open(&room("room-a"), Ok(Answer::Done));
     test.open(&room_b, Ok(Answer::Done));
     let lives = subscribed(&mut test, 60);
-    let watch = Request::Watch(notes(&room_b), Watch::Rows(Scan::new()));
+    let watch = Request::Watch(notes(&room_b), Watch::Rows(Scan::new().into()));
     let own = test.send(watch).unwrap();
     test.answer(own, Ok(Answer::Subscription(70)));
     let of_b = |(own, (leader, ..)): (&u64, &(u64, Table, Watch))| (*leader == 70).then_some(*own);
@@ -922,7 +925,7 @@ fn a_subscription_restored_keeps_its_id_and_one_that_does_not_subscribe_again_en
     assert!(!test.front.waits(status));
     // Once it answered, the three subscribe again, in their order.
     let again = test.sent.lock().unwrap()[before..].to_vec();
-    let watch = Request::Watch(notes(&room_a), Watch::Rows(Scan::new()));
+    let watch = Request::Watch(notes(&room_a), Watch::Rows(Scan::new().into()));
     assert_eq!(again.len(), 3, "{again:?}");
     assert!(again.iter().all(|(_, request)| *request == watch));
     // The page lets go of the third meanwhile, at once, as it has no leader yet.
@@ -949,7 +952,7 @@ fn a_subscription_restored_keeps_its_id_and_one_that_does_not_subscribe_again_en
     assert_eq!(test.answer(again[2].0, Ok(Answer::Subscription(100))), []);
     let sent = test.sent.lock().unwrap()[before..].to_vec();
     assert!(matches!(sent[..], [(_, Request::Unwatch(100))]), "{sent:?}");
-    let watching = (90, notes(&room_a), Watch::Rows(Scan::new()));
+    let watching = (90, notes(&room_a), Watch::Rows(Scan::new().into()));
     assert_eq!(test.subscriptions(), HashMap::from([(kept, watching)]));
 }
 
@@ -976,7 +979,7 @@ fn a_restoration_that_got_no_reply_starts_over_with_the_next_leader_and_a_late_r
     assert_eq!(test.answer(*late, Ok(Answer::Done)), []);
     assert_eq!(test.sent.lock().unwrap().len(), before);
     assert_eq!(test.answer(*own, Ok(Answer::Done)), []);
-    let watch = Request::Watch(notes(&room_a), Watch::Rows(Scan::new()));
+    let watch = Request::Watch(notes(&room_a), Watch::Rows(Scan::new().into()));
     let sent = test.sent.lock().unwrap()[before..].to_vec();
     assert!(
         matches!(&sent[..], [(_, request)] if *request == watch),
@@ -1040,7 +1043,7 @@ fn a_subscription_that_waits_for_a_confirmation_to_subscribe_again_gets_no_in_us
     let page = test.page.lock().unwrap().len();
     let own = test.send(Request::Confirm(subscription)).unwrap();
     assert_eq!(replies(&test.since(page)), [(test.last, Ok(Answer::Done))]);
-    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new()));
+    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new().into()));
     assert_eq!(last_request(&test), watch);
     assert_eq!(test.answer(own, Ok(Answer::Subscription(90))), []);
     // A `close` of its room that answers, or a `Released` of it, ends it once the page confirms,
@@ -1078,7 +1081,7 @@ fn a_subscription_that_waits_for_its_confirmation_as_that_leader_goes_away_too_s
         panic!("{restored:?}");
     };
     assert_eq!(test.answer(*own, Ok(Answer::Done)), []);
-    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new()));
+    let watch = Request::Watch(notes(&room("room-a")), Watch::Rows(Scan::new().into()));
     let sent = test.sent.lock().unwrap()[before..].to_vec();
     let watches = sent.iter().filter(|(_, request)| *request == watch).count();
     assert_eq!(watches, 1, "{sent:?}");

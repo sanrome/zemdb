@@ -332,7 +332,7 @@ fn a_watch_of_a_tab_cut_once_it_was_dispatched_gets_no_reply_and_no_subscription
         room_id: room("room-a"),
         name: "notes".to_string(),
     };
-    subscription::start(shared, 1, 10, table, Watch::Rows(crate::Scan::new()));
+    subscription::start(shared, 1, 10, table, Watch::Rows(crate::Scan::new().into()));
     assert!(replies.lock().unwrap().is_empty());
     assert!(shared.state().subscriptions.is_empty());
 }

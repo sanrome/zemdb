@@ -671,7 +671,7 @@ async fn commands(run: &str) -> Result<(), JsError> {
         .map(|id| {
             Ok((
                 id,
-                sdk.send(on_users(&room_id, TableCall::Insert(user(id))))?,
+                sdk.send(on_users(&room_id, TableCall::Insert(user(id).into())))?,
             ))
         })
         .collect::<Result<_, JsError>>()?;
@@ -685,11 +685,11 @@ async fn commands(run: &str) -> Result<(), JsError> {
         .map(|id| {
             Ok((
                 id,
-                sdk.send(on_users(&room_id, TableCall::Get(user_key(id))))?,
+                sdk.send(on_users(&room_id, TableCall::Get(user_key(id).into())))?,
             ))
         })
         .collect::<Result<_, JsError>>()?;
-    let scan = sdk.send(on_users(&room_id, TableCall::Scan(Scan::new())))?;
+    let scan = sdk.send(on_users(&room_id, TableCall::Scan(Scan::new().into())))?;
     for (id, command) in gets.into_iter().rev() {
         let (_, _, got) = sdk.reply(command).await?;
         check(got == Ok(Answer::Row(Some(user(id)))), || {
@@ -704,20 +704,20 @@ async fn commands(run: &str) -> Result<(), JsError> {
     let changes = Row::new().with("name", Value::from("changed"));
     sdk.ok(on_users(
         &room_id,
-        TableCall::Update(user_key(1), changes.clone()),
+        TableCall::Update(user_key(1).into(), changes.clone().into()),
     ))
     .await?;
-    sdk.ok(on_users(&room_id, TableCall::Delete(user_key(2))))
+    sdk.ok(on_users(&room_id, TableCall::Delete(user_key(2).into())))
         .await?;
     let changed = sdk
-        .ok(on_users(&room_id, TableCall::Get(user_key(1))))
+        .ok(on_users(&room_id, TableCall::Get(user_key(1).into())))
         .await?;
     let expected = user(1).with("name", Value::from("changed"));
     check(changed == Answer::Row(Some(expected)), || {
         format!("the updated row reads {changed:?}")
     })?;
     let deleted = sdk
-        .ok(on_users(&room_id, TableCall::Get(user_key(2))))
+        .ok(on_users(&room_id, TableCall::Get(user_key(2).into())))
         .await?;
     check(deleted == Answer::Row(None), || {
         format!("the deleted row reads {deleted:?}")
@@ -726,7 +726,7 @@ async fn commands(run: &str) -> Result<(), JsError> {
     // Closed, the room reads `RoomClosed`; opened again, it reads its rows; and it is discarded.
     sdk.ok(on_room(&room_id, RoomCall::Close)).await?;
     let closed = sdk
-        .call(on_users(&room_id, TableCall::Get(user_key(3))))
+        .call(on_users(&room_id, TableCall::Get(user_key(3).into())))
         .await?;
     check(
         closed == Err(ClientError::RoomClosed(room_id.clone())),
@@ -734,7 +734,7 @@ async fn commands(run: &str) -> Result<(), JsError> {
     )?;
     sdk.ok(on_room(&room_id, RoomCall::Open)).await?;
     let reopened = sdk
-        .ok(on_users(&room_id, TableCall::Get(user_key(3))))
+        .ok(on_users(&room_id, TableCall::Get(user_key(3).into())))
         .await?;
     check(reopened == Answer::Row(Some(user(3))), || {
         format!("the room opened again reads {reopened:?}")
@@ -830,7 +830,7 @@ async fn undecodable(run: &str) -> Result<(), JsError> {
             room_id: RoomId::new("room-a").map_err(|err| fail(err.to_string()))?,
             name: "users".to_string(),
         },
-        TableCall::Get(user_key(1)),
+        TableCall::Get(user_key(1).into()),
     ));
     // A request that is not one, one cut short and one with a byte left over.
     let broken: [Vec<u8>; 3] = [
@@ -900,7 +900,7 @@ async fn watch(run: &str) -> Result<(), JsError> {
     let room_id = create_room(run, "watch").await?;
     let sdk = Sdk::start(true, true)?;
     opened(&sdk, config(run, "watch", "/", false), &room_id).await?;
-    let watching = sdk.send(Request::Watch(users(&room_id), Watch::Rows(Scan::new())))?;
+    let watching = sdk.send(Request::Watch(users(&room_id), Watch::Rows(Scan::new().into())))?;
     let (replied, _, subscription) = sdk.reply(watching).await?;
     let Ok(Answer::Subscription(subscription)) = subscription else {
         return Err(fail(format!("the watch gave {subscription:?}")));
@@ -916,7 +916,7 @@ async fn watch(run: &str) -> Result<(), JsError> {
         || format!("the first value, {came} after the reply {replied}, is {first:?}"),
     )?;
     for id in 1..=3 {
-        sdk.ok(on_users(&room_id, TableCall::Insert(user(id))))
+        sdk.ok(on_users(&room_id, TableCall::Insert(user(id).into())))
             .await?;
     }
     check(sdk.no_notice().await?, || {
@@ -934,7 +934,7 @@ async fn watch(run: &str) -> Result<(), JsError> {
         "a value came without a change".to_string()
     })?;
     sdk.ok(Request::Unwatch(subscription)).await?;
-    sdk.ok(on_users(&room_id, TableCall::Insert(user(4))))
+    sdk.ok(on_users(&room_id, TableCall::Insert(user(4).into())))
         .await?;
     check(sdk.no_notice().await?, || {
         "a value came after the unwatch".to_string()
@@ -974,12 +974,12 @@ async fn worker_keys(run: &str) -> Result<(), JsError> {
     );
     let control = row(4, CLEAR, &[]);
     for written in [&secret, &control] {
-        let insert = Request::Table(table.clone(), TableCall::Insert(written.clone()));
+        let insert = Request::Table(table.clone(), TableCall::Insert(written.clone().into()));
         sdk.ok(insert).await?;
     }
     reads(&sdk, &table, &secret).await?;
     let watching = sdk
-        .ok(Request::Watch(table.clone(), Watch::Row(key(1))))
+        .ok(Request::Watch(table.clone(), Watch::Row(key(1).into())))
         .await?;
     let Answer::Subscription(subscription) = watching else {
         return Err(fail(format!("the watch gave {watching:?}")));
@@ -1004,7 +1004,7 @@ async fn worker_keys(run: &str) -> Result<(), JsError> {
     }
     reads(&sdk, &table, &secret).await?;
     sdk.ok(Request::RemoveKey(room_id.clone())).await?;
-    let get = Request::Table(table.clone(), TableCall::Get(key(1)));
+    let get = Request::Table(table.clone(), TableCall::Get(key(1).into()));
     let without = sdk.call(get).await?;
     check(matches!(without, Err(ClientError::Decryption(_))), || {
         format!("the secret without a key reads {without:?}")
@@ -1015,7 +1015,7 @@ async fn worker_keys(run: &str) -> Result<(), JsError> {
         &[("text", Value::from(sealed("two").as_str()))],
     );
     let unsealed = sdk
-        .call(Request::Table(table.clone(), TableCall::Insert(more)))
+        .call(Request::Table(table.clone(), TableCall::Insert(more.into())))
         .await?;
     check(matches!(unsealed, Err(ClientError::Crypto(_))), || {
         format!("a write without a key gave {unsealed:?}")
@@ -1038,7 +1038,7 @@ async fn worker_keys(run: &str) -> Result<(), JsError> {
 /// Reads the row 1 of `table` through `sdk`, which has to be `expected`.
 async fn reads(sdk: &Sdk, table: &Table, expected: &Row) -> Result<(), JsError> {
     let got = sdk
-        .ok(Request::Table(table.clone(), TableCall::Get(key(1))))
+        .ok(Request::Table(table.clone(), TableCall::Get(key(1).into())))
         .await?;
     check(
         matches!(&got, Answer::Row(Some(got)) if same(got, expected)),
@@ -1100,10 +1100,10 @@ async fn token(run: &str) -> Result<(), JsError> {
 /// the 6th, without waiting for it.
 async fn written(sdk: &Sdk, room_id: &RoomId) -> Result<(), JsError> {
     for id in 1..=5 {
-        sdk.ok(on_users(room_id, TableCall::Insert(user(id))))
+        sdk.ok(on_users(room_id, TableCall::Insert(user(id).into())))
             .await?;
     }
-    sdk.send(on_users(room_id, TableCall::Insert(user(6))))?;
+    sdk.send(on_users(room_id, TableCall::Insert(user(6).into())))?;
     Ok(())
 }
 
@@ -1112,7 +1112,7 @@ async fn written(sdk: &Sdk, room_id: &RoomId) -> Result<(), JsError> {
 async fn applied(sdk: &Sdk, room_id: &RoomId) -> Result<(), JsError> {
     sdk.ok(on_room(room_id, RoomCall::Open)).await?;
     let rows = sdk
-        .ok(on_users(room_id, TableCall::Scan(Scan::new())))
+        .ok(on_users(room_id, TableCall::Scan(Scan::new().into())))
         .await?;
     let ids = ids(&rows)?;
     let taken: Vec<i64> = (1..=5).collect();

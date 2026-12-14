@@ -10,7 +10,7 @@
 //! module panicked, an entry point that takes no message and posts nothing.
 
 use super::*;
-use crate::dispatch::{Answer, Command, Request, Table, TableCall};
+use crate::dispatch::{Answer, Command, PageRow, PageValue, Request, Table, TableCall};
 use crate::rt;
 use crate::{Key, Row, Scan};
 use js_sys::{Function, Object, Reflect};
@@ -128,7 +128,7 @@ fn a_command_that_declares_lengths_beyond_what_it_holds_grows_the_memory_by_litt
     let command = Command {
         tab: 1,
         id: 2,
-        request: Request::Table(table, TableCall::Insert(row)),
+        request: Request::Table(table, TableCall::Insert(row.into())),
     };
     let bytes = codec::encode_command(&command);
     // The bytes of the blob, or the string, declare 2^31 instead of 3, as a varint of `bincode`.
@@ -199,10 +199,10 @@ fn push_columns(bytes: &mut Vec<u8>, count: usize, value: &[u8]) {
     }
 }
 
-/// Appends to `bytes` those of the value of a column `name` of one character: a `Value::Bytes` of
-/// `len` bytes.
+/// Appends to `bytes` those of the value of a column `name` of one character: a `Uint8Array` of
+/// the page, of `len` bytes.
 fn push_bytes_value(bytes: &mut Vec<u8>, name: u8, len: usize) {
-    bytes.extend([1, name, 6]);
+    bytes.extend([1, name, 5]);
     bytes.extend(varint(len));
     bytes.resize(bytes.len() + len, 0xab);
 }
@@ -243,7 +243,7 @@ fn a_command_of_more_columns_than_a_table_has_does_not_decode_and_reserves_nothi
         columns: Some(vec!["q".to_string()]),
         ..Scan::new()
     };
-    let bytes = command_of(Request::Table(table(), TableCall::Scan(scan)));
+    let bytes = command_of(Request::Table(table(), TableCall::Scan(scan.into())));
     let at = bytes.windows(3).position(|w| w == [1, 1, b'q']).unwrap();
     let count = codec::MAX_COMMAND_BYTES - bytes.len() - 8;
     let mut huge = bytes[..at].to_vec();
@@ -267,10 +267,11 @@ fn a_command_of_more_columns_than_a_table_has_does_not_decode_and_reserves_nothi
 fn a_command_with_its_collections_full_decodes_within_the_bound_of_a_command() {
     // An update whose key and changes have every column of a table, each a string of one
     // character, and a scan whose bounds and names do: the most elements of a command.
+    // A string of the page of one character.
     let text: &[u8] = &[4, 1, b'x'];
     let update = command_of(Request::Table(
         table(),
-        TableCall::Update(Key::new(), Row::new()),
+        TableCall::Update(Key::new().into(), Row::new().into()),
     ));
     let (head, tail) = update.split_at(update.len() - 2);
     assert_eq!(tail, [0, 0]);
@@ -284,7 +285,7 @@ fn a_command_with_its_collections_full_decodes_within_the_bound_of_a_command() {
         columns: Some(Vec::new()),
         ..Scan::new()
     };
-    let scan = command_of(Request::Table(table(), TableCall::Scan(bounded)));
+    let scan = command_of(Request::Table(table(), TableCall::Scan(bounded.into())));
     let (head, tail) = scan.split_at(scan.len() - 8);
     assert_eq!(tail, [1, 0, 2, 0, 0, 0, 1, 0]);
     let mut full_scan = Vec::with_capacity(4 << 20);
@@ -321,7 +322,7 @@ fn a_command_with_its_collections_full_decodes_within_the_bound_of_a_command() {
 fn a_command_of_one_value_as_long_as_the_limit_decodes_within_the_bound_of_a_command() {
     let blob = command_of(Request::Table(
         table(),
-        TableCall::Insert(Row::new().with("blob", Value::Bytes(Box::new([0xab])))),
+        TableCall::Insert(PageRow::new().with("blob", PageValue::Bytes(vec![0xab]))),
     ));
     let at = blob.windows(2).position(|w| w == [1, 0xab]).unwrap();
     let room = codec::MAX_COMMAND_BYTES - blob.len() - 8;
@@ -335,7 +336,7 @@ fn a_command_of_one_value_as_long_as_the_limit_decodes_within_the_bound_of_a_com
         Ok(Request::Table(_, TableCall::Insert(row))) => row,
         other => panic!("the command decodes as {other:?}"),
     };
-    assert!(matches!(row.get("blob"), Some(Value::Bytes(blob)) if blob.len() == room));
+    assert!(matches!(row.get("blob"), Some(PageValue::Bytes(blob)) if blob.len() == room));
     assert!(grown <= VALUE_BOUND, "the memory grew {grown} bytes");
 }
 
@@ -343,7 +344,10 @@ fn a_command_of_one_value_as_long_as_the_limit_decodes_within_the_bound_of_a_com
 fn a_command_of_values_just_past_a_power_of_two_decodes_within_the_bound_of_a_command() {
     // A value of 16 MiB and a byte, whose bytes grow by doubling up to 32 MiB as they are read,
     // and leave the blocks they freed: some 4 times its bytes.
-    let insert = command_of(Request::Table(table(), TableCall::Insert(Row::new())));
+    let insert = command_of(Request::Table(
+        table(),
+        TableCall::Insert(Row::new().into()),
+    ));
     let (head, tail) = insert.split_at(insert.len() - 1);
     assert_eq!(tail, [0]);
     let past = (16 << 20) + 1;
@@ -358,7 +362,7 @@ fn a_command_of_values_just_past_a_power_of_two_decodes_within_the_bound_of_a_co
     // another up to the limit of a command: within the bound of a command, with its copy.
     let update = command_of(Request::Table(
         table(),
-        TableCall::Update(Key::new(), Row::new()),
+        TableCall::Update(Key::new().into(), Row::new().into()),
     ));
     let (head, tail) = update.split_at(update.len() - 2);
     assert_eq!(tail, [0, 0]);

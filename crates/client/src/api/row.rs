@@ -1,22 +1,24 @@
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
-use std::collections::btree_map::{self, BTreeMap};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use zemdb_core::schema::MAX_COLUMNS;
 use zemdb_core::Value;
 
-/// A map of the values of some columns of a table, by the names of the columns. It deserializes
-/// with at most [`MAX_COLUMNS`] entries ([`Columns`]).
+/// A map of the values of some columns of a table, of the type `$value`, by the names of the
+/// columns. It deserializes with at most [`MAX_COLUMNS`] entries ([`Columns`]).
 macro_rules! columns {
-    ($(#[$doc:meta])* $name:ident) => {
+    ($(#[$doc:meta])* $name:ident, $value:ty) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+        #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
         #[serde(transparent)]
-        pub struct $name(BTreeMap<String, Value>);
+        pub struct $name(std::collections::BTreeMap<String, $value>);
 
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                deserializer.deserialize_map(Columns).map(Self)
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let columns = $crate::api::row::Columns::default();
+                deserializer.deserialize_map(columns).map(Self)
             }
         }
 
@@ -27,7 +29,7 @@ macro_rules! columns {
             }
 
             /// With `value` in `column`, in place of the value it had.
-            pub fn with(mut self, column: impl Into<String>, value: impl Into<Value>) -> Self {
+            pub fn with(mut self, column: impl Into<String>, value: impl Into<$value>) -> Self {
                 self.set(column, value);
                 self
             }
@@ -36,18 +38,18 @@ macro_rules! columns {
             pub fn set(
                 &mut self,
                 column: impl Into<String>,
-                value: impl Into<Value>,
-            ) -> Option<Value> {
+                value: impl Into<$value>,
+            ) -> Option<$value> {
                 self.0.insert(column.into(), value.into())
             }
 
             /// The value of `column`, if it has one.
-            pub fn get(&self, column: &str) -> Option<&Value> {
+            pub fn get(&self, column: &str) -> Option<&$value> {
                 self.0.get(column)
             }
 
             /// Takes `column` out, with its value.
-            pub fn remove(&mut self, column: &str) -> Option<Value> {
+            pub fn remove(&mut self, column: &str) -> Option<$value> {
                 self.0.remove(column)
             }
 
@@ -62,12 +64,12 @@ macro_rules! columns {
             }
 
             /// Its columns with their values, in the order of their names.
-            pub fn iter(&self) -> btree_map::Iter<'_, String, Value> {
+            pub fn iter(&self) -> std::collections::btree_map::Iter<'_, String, $value> {
                 self.0.iter()
             }
         }
 
-        impl<C: Into<String>, V: Into<Value>> FromIterator<(C, V)> for $name {
+        impl<C: Into<String>, V: Into<$value>> FromIterator<(C, V)> for $name {
             fn from_iter<I: IntoIterator<Item = (C, V)>>(columns: I) -> Self {
                 let columns = columns.into_iter();
                 Self(columns.map(|(column, value)| (column.into(), value.into())).collect())
@@ -75,8 +77,8 @@ macro_rules! columns {
         }
 
         impl IntoIterator for $name {
-            type Item = (String, Value);
-            type IntoIter = btree_map::IntoIter<String, Value>;
+            type Item = (String, $value);
+            type IntoIter = std::collections::btree_map::IntoIter<String, $value>;
 
             fn into_iter(self) -> Self::IntoIter {
                 self.0.into_iter()
@@ -84,8 +86,8 @@ macro_rules! columns {
         }
 
         impl<'a> IntoIterator for &'a $name {
-            type Item = (&'a String, &'a Value);
-            type IntoIter = btree_map::Iter<'a, String, Value>;
+            type Item = (&'a String, &'a $value);
+            type IntoIter = std::collections::btree_map::Iter<'a, String, $value>;
 
             fn into_iter(self) -> Self::IntoIter {
                 self.0.iter()
@@ -94,12 +96,20 @@ macro_rules! columns {
     };
 }
 
+pub(crate) use columns;
+
 /// What deserializes the columns of a [`Row`] or a [`Key`], and the names of the columns of a
 /// scan ([`column_names`]): at most [`MAX_COLUMNS`], as many as a table has columns. Those that
 /// declare more do not deserialize, before any is read, and those that bring more, once they do:
 /// so what a command holds is bounded by the columns of a table, and not only by its bytes, of
-/// which an empty name takes one.
-struct Columns;
+/// which an empty name takes one. Its values are of the type `V`.
+pub(crate) struct Columns<V>(PhantomData<V>);
+
+impl<V> Default for Columns<V> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
 
 /// The error of more than [`MAX_COLUMNS`], once `count` is.
 fn at_most<E: de::Error>(count: usize) -> Result<(), E> {
@@ -109,8 +119,8 @@ fn at_most<E: de::Error>(count: usize) -> Result<(), E> {
     }
 }
 
-impl<'de> Visitor<'de> for Columns {
-    type Value = BTreeMap<String, Value>;
+impl<'de, V: Deserialize<'de>> Visitor<'de> for Columns<V> {
+    type Value = BTreeMap<String, V>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         write!(formatter, "at most {MAX_COLUMNS} columns")
@@ -135,7 +145,7 @@ impl<'de> Visitor<'de> for Names {
     type Value = Vec<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        Columns.expecting(formatter)
+        Columns::<Value>::default().expecting(formatter)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -172,7 +182,8 @@ columns! {
     /// A row that a read gives has every column of the schema it was read with (those a short
     /// row, written before a column was added, does not have, in `NULL`), or the columns that its
     /// scan asks for.
-    Row
+    Row,
+    Value
 }
 
 columns! {
@@ -180,5 +191,6 @@ columns! {
     /// names. The key of a read has every column of the primary key, the owner column too, if it
     /// is one of them; that of a write may lack the owner column, which the client fills, or have
     /// it with the owner of the client, as the key that an insert returns has it.
-    Key
+    Key,
+    Value
 }

@@ -42,9 +42,9 @@ use tokio::sync::mpsc;
 use zemdb_client::dispatch::{
     decode_tab_message, encode_command, encode_message, encode_tab_message, tab_message_reads,
     tab_name, Answer, Body, Channel, Channels, Command, Cut, Discovery, DispatchConfig, Dispatcher,
-    Entered, Found, Front, Granted, Hub, Keys, Locks, Message, NotRead, Notice, PageTokens,
-    Platform, Reply, Request, RoomCall, Search, Tab, TabMessage, Table, TableCall, Undecodable,
-    Watch, MAX_COMMAND_BYTES, TABS_PROTOCOL_VERSION, TAB_HEADER_BYTES,
+    Entered, Found, Front, Granted, Hub, Keys, Locks, Message, NotRead, Notice, PageKey, PageRow,
+    PageTokens, PageValue, Platform, Reply, Request, RoomCall, Search, Tab, TabMessage, Table,
+    TableCall, Undecodable, Watch, MAX_COMMAND_BYTES, TABS_PROTOCOL_VERSION, TAB_HEADER_BYTES,
 };
 use zemdb_client::{
     ClientConfig, ClientError, FileMetadata, Freshness, Key, Row, Scan, TransportError, ZemdbClient,
@@ -107,7 +107,7 @@ fn examples() -> Vec<(TabMessage, Vec<u8>)> {
         id: 2,
         result: Ok(Answer::Done),
     });
-    let version = [1, 0, 0, 0];
+    let version = [2, 0, 0, 0];
     let command = [&[0; 8][..], &[5, 0, 0, 0, 0, 0, 0, 0], &[1]].concat();
     let cases = [
         (Body::Question(discovery(NONCE)), [prefix(1), fixed(NONCE)]),
@@ -156,7 +156,7 @@ fn each_message_between_the_tabs_has_these_bytes() {
     // The prefix and the most of a message of discovery, written as numbers: they never change.
     assert_eq!(TAB_HEADER_BYTES, 22);
     assert_eq!(MAX_DISCOVERY_BYTES, 131_116);
-    assert_eq!(TABS_PROTOCOL_VERSION, 1);
+    assert_eq!(TABS_PROTOCOL_VERSION, 2);
     for (message, bytes) in examples() {
         assert_eq!(
             encode_tab_message(&message),
@@ -280,14 +280,14 @@ fn a_message_of_another_mark_format_kind_or_version_is_ignored() {
             // Of another version, a message of data is ignored, also a command, which gets no
             // reply.
             Body::Command(_) | Body::Message(_) => {
-                for version in [0, 2, u32::MAX] {
+                for version in [0, 1, 3, u32::MAX] {
                     let other = changed(22, &version.to_le_bytes());
                     assert!(is_ignored(&decode(&other)), "{other:?}");
                 }
             }
             // And a message of discovery is read with its version, whatever it is.
             Body::Question(ref discovery) => {
-                for version in [0, 2, u32::MAX] {
+                for version in [0, 1, 3, u32::MAX] {
                     let other = changed(38, &version.to_le_bytes());
                     let read = decode(&other).unwrap();
                     let with = Discovery {
@@ -443,7 +443,7 @@ fn bytes_at_random_never_make_a_message_panic() {
         let bytes = match rng.below(3) {
             0 => body,
             1 => [prefix, body].concat(),
-            _ => [prefix, vec![1, 0, 0, 0], body].concat(),
+            _ => [prefix, vec![2, 0, 0, 0], body].concat(),
         };
         let length = match rng.chance(10) {
             true => rng.next_u64(),
@@ -680,7 +680,7 @@ async fn the_page_of_a_front_sees_its_own_ids_and_gets_its_confirms_and_tokens_a
         room_id: room_id.clone(),
         name: "notes".to_string(),
     };
-    let watching = page.send(Request::Watch(table, Watch::Rows(Scan::new())));
+    let watching = page.send(Request::Watch(table, Watch::Rows(Scan::new().into())));
     let (own, _) = last_sent(&sent);
     front.publish(reply_to(own, Ok(Answer::Subscription(55))));
     let Some(Ok(Answer::Subscription(subscription))) = page.replied(watching) else {
@@ -1220,53 +1220,61 @@ async fn the_page_of_the_leader_gives_what_the_dispatcher_gives() {
         // In `Manual`, the replica catches up with a sync.
         room(RoomCall::Sync),
         room(RoomCall::Status),
-        notes(TableCall::Get(key(1, "bob"))),
-        notes(TableCall::Get(key(7, "bob"))),
-        notes(TableCall::Scan(Scan::new())),
-        notes(TableCall::Insert(new_note(2, "World"))),
+        notes(TableCall::Get(key(1, "bob").into())),
+        notes(TableCall::Get(key(7, "bob").into())),
+        notes(TableCall::Scan(Scan::new().into())),
+        notes(TableCall::Insert(new_note(2, "World").into())),
         // The precheck, on by default: a text that another note has, and a note that is not there.
-        notes(TableCall::Insert(new_note(3, "Hello"))),
-        notes(TableCall::Update(key(9, "ana"), changes("Nope"))),
-        notes(TableCall::Update(key(2, "ana"), changes("Bye"))),
-        notes(TableCall::Scan(
-            Scan::new().backward().limit(1).columns(["text"]),
+        notes(TableCall::Insert(new_note(3, "Hello").into())),
+        notes(TableCall::Update(
+            key(9, "ana").into(),
+            changes("Nope").into(),
         )),
-        notes(TableCall::Delete(key(2, "ana"))),
-        notes(TableCall::Scan(Scan::new())),
+        notes(TableCall::Update(
+            key(2, "ana").into(),
+            changes("Bye").into(),
+        )),
+        notes(TableCall::Scan(
+            Scan::new().backward().limit(1).columns(["text"]).into(),
+        )),
+        notes(TableCall::Delete(key(2, "ana").into())),
+        notes(TableCall::Scan(Scan::new().into())),
         // What the schema does not take: a column, an update without changes, and a table.
-        notes(TableCall::Insert(new_note(4, "Hi").with("mood", "glad"))),
-        notes(TableCall::Update(key(1, "bob"), Row::new())),
+        notes(TableCall::Insert(
+            new_note(4, "Hi").with("mood", "glad").into(),
+        )),
+        notes(TableCall::Update(key(1, "bob").into(), Row::new().into())),
         Request::Table(
             Table {
                 room_id: room_id.clone(),
                 name: "nope".to_string(),
             },
-            TableCall::Get(Key::new()),
+            TableCall::Get(Key::new().into()),
         ),
         room(RoomCall::Sync),
         room(RoomCall::SetFreshness(Freshness::Manual)),
         room(RoomCall::Status),
         room(RoomCall::Close),
-        notes(TableCall::Get(key(1, "bob"))),
+        notes(TableCall::Get(key(1, "bob").into())),
         room(RoomCall::Status),
         room(RoomCall::Sync),
         // The mode of a room that is closed is for its next open.
         room(RoomCall::SetFreshness(Freshness::Periodic)),
         room(RoomCall::Open),
         room(RoomCall::Status),
-        notes(TableCall::Scan(Scan::new())),
+        notes(TableCall::Scan(Scan::new().into())),
         room(RoomCall::Discard),
-        notes(TableCall::Get(key(1, "bob"))),
+        notes(TableCall::Get(key(1, "bob").into())),
         // Opened again, as new.
         room(RoomCall::Open),
         room(RoomCall::Sync),
         room(RoomCall::Status),
-        notes(TableCall::Scan(Scan::new())),
+        notes(TableCall::Scan(Scan::new().into())),
         // A room that the server does not have.
         Request::Room(absent, RoomCall::Open),
         Request::Shutdown,
         room(RoomCall::Open),
-        notes(TableCall::Get(key(1, "bob"))),
+        notes(TableCall::Get(key(1, "bob").into())),
     ];
     // Each gives what the other gives, but the client id, and sends what the other sends, in the
     // same order (the heartbeats get no reply, and are not logged).
@@ -1369,7 +1377,7 @@ async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
 
     // A subscription, with an id of the front, which its values carry and its confirmations and
     // its `Unwatch` take.
-    let watch = Request::Watch(notes_of(&room_id), Watch::Row(key(2, "ana")));
+    let watch = Request::Watch(notes_of(&room_id), Watch::Row(key(2, "ana").into()));
     let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
         panic!("No subscription");
     };
@@ -1395,14 +1403,17 @@ async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
         page.call(Request::Confirm(subscription)).await,
         Ok(Answer::Done)
     );
-    let insert = Request::Table(notes_of(&room_id), TableCall::Insert(new_note(2, "World")));
+    let insert = Request::Table(
+        notes_of(&room_id),
+        TableCall::Insert(new_note(2, "World").into()),
+    );
     assert_eq!(page.call(insert).await, Ok(Answer::Key(key(2, "ana"))));
     assert_eq!(page.notice().await, value(Some(note(2, "ana", "World"))));
     assert_eq!(
         page.call(Request::Unwatch(subscription)).await,
         Ok(Answer::Done)
     );
-    let update = TableCall::Update(key(2, "ana"), Row::new().with("text", "Bye"));
+    let update = TableCall::Update(key(2, "ana").into(), Row::new().with("text", "Bye").into());
     let update = Request::Table(notes_of(&room_id), update);
     assert_eq!(page.call(update).await, Ok(Answer::Done));
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1416,7 +1427,7 @@ async fn the_page_of_the_leader_has_its_own_ids_of_subscriptions_and_tokens() {
         matches!(left, Some(Err(ClientError::Config(_)))),
         "{left:?}"
     );
-    let watch = Request::Watch(notes_of(&room_id), Watch::Row(key(2, "ana")));
+    let watch = Request::Watch(notes_of(&room_id), Watch::Row(key(2, "ana").into()));
     let watched = page.call(watch).await;
     assert!(
         matches!(watched, Ok(Answer::Subscription(_))),
@@ -2589,9 +2600,9 @@ fn a_tab_sends_nothing_but_its_question_to_a_leader_of_another_version_person_or
             ..said([0; 16])
         };
         let cases = [
-            (2, other(2, PERSON, SERVER), "version 2"),
-            (3, other(1, "bob", SERVER), "person bob"),
-            (4, other(1, PERSON, "http://z"), "server http://z"),
+            (2, other(1, PERSON, SERVER), "version 1"),
+            (3, other(2, "bob", SERVER), "person bob"),
+            (4, other(2, PERSON, "http://z"), "server http://z"),
         ];
         let names = cases.iter().map(|(n, ..)| tab_name(&[*n; 16]));
         let names = names.chain([DIRECTORY.to_string(), tab_name(&LEADING)]);
@@ -2670,7 +2681,7 @@ fn the_hub_ignores_the_commands_of_a_tab_not_registered_or_gone_and_its_left_com
         let opening = gone.send(room(&a, RoomCall::Open));
         gone.give(&a, &client_id).await;
         assert_eq!(gone.reply(opening).await, Ok(Answer::Done));
-        let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, "bob")));
+        let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, "bob").into()));
         let watched = gone.call(watch).await;
         assert!(
             matches!(watched, Ok(Answer::Subscription(_))),
@@ -2815,7 +2826,10 @@ fn each_reply_and_notice_goes_through_the_channel_of_its_tab_in_its_order_and_no
         const SECRET: &str = "the plaintext of an encrypted column";
         let row = Row::new().with("number", 1).with("text", SECRET);
         assert_eq!(page.call(room(RoomCall::Open)).await, Ok(Answer::Done));
-        let written = page.call(Request::Table(secrets(), TableCall::Insert(row.clone())));
+        let written = page.call(Request::Table(
+            secrets(),
+            TableCall::Insert(row.clone().into()),
+        ));
         assert!(written.await.is_ok());
         for tab in [&mut reading, &mut other] {
             assert_eq!(tab.call(room(RoomCall::Open)).await, Ok(Answer::Done));
@@ -2832,9 +2846,12 @@ fn each_reply_and_notice_goes_through_the_channel_of_its_tab_in_its_order_and_no
         }
         // One tab reads the secret, and watches it.
         let key = Key::new().with("number", 1);
-        let read = reading.call(Request::Table(secrets(), TableCall::Get(key.clone())));
+        let read = reading.call(Request::Table(
+            secrets(),
+            TableCall::Get(key.clone().into()),
+        ));
         assert_eq!(read.await, Ok(Answer::Row(Some(row.clone()))));
-        let watch = Request::Watch(secrets(), Watch::Row(key));
+        let watch = Request::Watch(secrets(), Watch::Row(key.into()));
         let Ok(Answer::Subscription(subscription)) = reading.call(watch).await else {
             panic!("No subscription");
         };
@@ -2899,7 +2916,7 @@ fn a_farewell_to_a_busy_leader_cuts_its_write_and_its_reply_comes_after_those_of
         failing_commits(&transport);
         let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
         let mode = leaving.send(room(RoomCall::SetFreshness(Freshness::Manual)));
-        let insert = TableCall::Insert(new_note(2, "World"));
+        let insert = TableCall::Insert(new_note(2, "World").into());
         let writing = leaving.send(Request::Table(notes_of(&a), insert));
         held.replied().await;
         let farewell = leaving.send(Request::Left);
@@ -2947,7 +2964,7 @@ fn a_farewell_after_a_discard_that_began_waits_for_it_and_the_hub_serves_another
         // A write, so that the worker of A acknowledges its head as it stops; then the discard,
         // which waits in the stop of the worker for its last acknowledgement, held, and the
         // farewell.
-        let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "World")));
+        let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "World").into()));
         assert_eq!(leaving.call(insert).await, Ok(Answer::Key(key(2, "ana"))));
         let mut held = transport.hold_next_reply(ClientMessageKind::Ack);
         let discarding = leaving.send(room(RoomCall::Discard));
@@ -2998,7 +3015,7 @@ fn a_hub_dropped_without_a_shutdown_cuts_the_commands_of_the_others_before_it_le
         // still ran would send it again.
         failing_commits(&transport);
         let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
-        let insert = TableCall::Insert(new_note(2, "World"));
+        let insert = TableCall::Insert(new_note(2, "World").into());
         following.send(Request::Table(notes_of(&a), insert));
         held.replied().await;
         // The hub goes, as the Worker that holds it ends: once the lock of the tab of the leader
@@ -3068,9 +3085,9 @@ fn the_shutdown_of_the_leader_cuts_the_others_lets_go_of_its_tab_and_then_closes
         let opening = page.send(room(RoomCall::Open));
         give(&mut page, &a, token(&client_id, &a)).await;
         assert_eq!(page.reply(opening).await, Ok(Answer::Done));
-        let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "World")));
+        let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "World").into()));
         assert_eq!(page.call(insert).await, Ok(Answer::Key(key(2, "ana"))));
-        let watch = Request::Watch(notes_of(&a), Watch::Row(key(2, "ana")));
+        let watch = Request::Watch(notes_of(&a), Watch::Row(key(2, "ana").into()));
         let Ok(Answer::Subscription(watching)) = page.call(watch).await else {
             panic!("No subscription");
         };
@@ -3092,7 +3109,7 @@ fn the_shutdown_of_the_leader_cuts_the_others_lets_go_of_its_tab_and_then_closes
         let given = following.call(Request::Token(request, Some(expired)));
         assert_eq!(given.await, Ok(Answer::Done));
         assert_eq!(following.reply(opening).await, Ok(Answer::Done));
-        let watch = Request::Watch(notes_of(&a), Watch::Row(key(9, "ana")));
+        let watch = Request::Watch(notes_of(&a), Watch::Row(key(9, "ana").into()));
         let Ok(Answer::Subscription(of_following)) = following.call(watch).await else {
             panic!("No subscription");
         };
@@ -3102,7 +3119,7 @@ fn the_shutdown_of_the_leader_cuts_the_others_lets_go_of_its_tab_and_then_closes
         // Its write: its commit is refused for that token, with the refusal held, so that a
         // write that still ran would ask for another token.
         let mut refused = transport.hold_next_reply(ClientMessageKind::Commit);
-        let insert = TableCall::Insert(new_note(3, "Late"));
+        let insert = TableCall::Insert(new_note(3, "Late").into());
         following.send(Request::Table(notes_of(&a), insert));
         refused.replied().await;
         let (late, _) = *commits(&transport).last().unwrap();
@@ -3252,7 +3269,8 @@ fn the_shutdown_of_the_leader_closes_its_client_only_once_the_commands_of_the_ot
             name: "secrets".to_string(),
         };
         let row = |number: i64| Row::new().with("number", number).with("text", "a secret");
-        let insert = |number| Request::Table(secrets.clone(), TableCall::Insert(row(number)));
+        let insert =
+            |number| Request::Table(secrets.clone(), TableCall::Insert(row(number).into()));
         assert_eq!(page.call(room(RoomCall::Open)).await, Ok(Answer::Done));
         assert!(page.call(insert(1)).await.is_ok());
         assert_eq!(following.call(room(RoomCall::Open)).await, Ok(Answer::Done));
@@ -3317,7 +3335,7 @@ fn a_hub_dropped_lets_go_of_its_tab_only_once_the_commands_of_the_others_ended_w
             name: "secrets".to_string(),
         };
         let row = Row::new().with("number", 2).with("text", "a secret");
-        following.send(Request::Table(secrets, TableCall::Insert(row)));
+        following.send(Request::Table(secrets, TableCall::Insert(row.into())));
         blocked.await.unwrap();
         let leading = tab_name(&LEADING);
         let mut gone = Box::pin(following.worker.shared(&leading));
@@ -3350,7 +3368,7 @@ fn a_command_of_a_follower_that_does_not_decode_gets_config_with_its_id_and_its_
         following.join([2; 16]).await;
         // A write cut short by a byte: `Config`, with its id, as the entry point of a Worker
         // gives it; one cut in its id is ignored; and then a command that runs.
-        let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "World")));
+        let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "World").into()));
         let insert = command_from(following.id, 7, insert);
         following
             .leader
@@ -3688,12 +3706,18 @@ async fn three_tabs(seed: u64) {
         pages.push(page);
         followers.push((tab, dir, queued));
     }
-    // Each page opens the room, and watches the note of its number, with an id that it sees.
+    // Each page opens the room, and watches the note of its number, with an id that it sees: the
+    // values of its key are of the page, which the leader resolves, also those of a follower.
+    let page_key = |number: i64| {
+        PageKey::new()
+            .with("number", PageValue::Number(number as f64))
+            .with("author", PageValue::String(PERSON.to_string()))
+    };
     let mut watching = Vec::new();
     for (number, page) in (10..).zip(&mut pages) {
         let room = page.call(Request::Room(room_id.clone(), RoomCall::Open));
         assert_eq!(room.await, Ok(Answer::Done));
-        let watch = Request::Watch(notes_of(&room_id), Watch::Row(key(number, PERSON)));
+        let watch = Request::Watch(notes_of(&room_id), Watch::Row(page_key(number)));
         let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
             panic!("No subscription");
         };
@@ -3710,10 +3734,27 @@ async fn three_tabs(seed: u64) {
     // A write of a follower whose first reply is lost: one mutation id, which the server
     // sequences once.
     let text = |number| format!("Hi from {number}");
-    let insert = |number| {
-        let row = new_note(number, &text(number));
+    let insert = |number: i64| {
+        let row = PageRow::new()
+            .with("number", PageValue::Number(number as f64))
+            .with("text", PageValue::String(text(number)));
         Request::Table(notes_of(&room_id), TableCall::Insert(row))
     };
+    // One that its column does not take, from a follower: the leader refuses it, and sends
+    // nothing.
+    let before = commits(&transport).len();
+    let half = PageRow::new()
+        .with("number", PageValue::Number(10.5))
+        .with("text", PageValue::String("half".to_string()));
+    let refused = pages[2].call(Request::Table(notes_of(&room_id), TableCall::Insert(half)));
+    let Err(ClientError::InvalidOperation(message)) = refused.await else {
+        panic!("not refused");
+    };
+    assert!(
+        message.contains("'notes'") && message.contains("'number'"),
+        "{message}"
+    );
+    assert_eq!(commits(&transport).len(), before);
     let (before, at) = (commits(&transport).len(), head(&server, &room_id).await);
     transport.lose_next_reply(ClientMessageKind::Commit);
     let written = pages[1].call(insert(11)).await;
@@ -3934,7 +3975,10 @@ fn without_a_leader_the_commands_of_a_tab_wait_and_go_to_the_first_that_answers(
         assert_eq!(page.reply(following).await, opened);
         assert_eq!(page.reply(asking).await, opened);
         assert_eq!(page.reply(room).await, Ok(Answer::Done));
-        let write = Request::Table(notes_of(&room_id), TableCall::Insert(new_note(2, "World")));
+        let write = Request::Table(
+            notes_of(&room_id),
+            TableCall::Insert(new_note(2, "World").into()),
+        );
         assert_eq!(page.call(write).await, Ok(Answer::Key(key(2, PERSON))));
         assert!(!queued.was_cut());
     });
@@ -4017,7 +4061,7 @@ fn the_commands_that_wait_for_a_tab_that_serves_them_take_at_most_64_mib_of_thei
         let room_id = RoomId::new("room-a").unwrap();
         let insert = |length| {
             let row = new_note(1, &"a".repeat(length));
-            Request::Table(notes_of(&room_id), TableCall::Insert(row))
+            Request::Table(notes_of(&room_id), TableCall::Insert(row.into()))
         };
         let mut length = MAX_COMMAND_BYTES;
         loop {
@@ -4179,7 +4223,7 @@ fn a_follower_lets_go_of_the_directory_with_its_shutdown_or_dropped_and_leads_or
         // room.
         let (page, _, worker, _, queued) = &mut tabs[2];
         let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-        let insert = TableCall::Insert(new_note(2, "Hi"));
+        let insert = TableCall::Insert(new_note(2, "Hi").into());
         let writing = page.send(Request::Table(notes_of(&room_id), insert));
         commit.replied().await;
         queued.lock.add_permits(1);
@@ -4499,7 +4543,10 @@ fn the_10_s_without_a_leader_add_up_over_two_leaders_that_go_away() {
 async fn ends_closed(page: &mut TestPage, room_id: &RoomId, (open, close): (u64, u64)) {
     assert_eq!(page.reply(open).await, Ok(Answer::Done));
     assert_eq!(page.reply(close).await, Ok(Answer::Done));
-    let write = Request::Table(notes_of(room_id), TableCall::Insert(new_note(2, "World")));
+    let write = Request::Table(
+        notes_of(room_id),
+        TableCall::Insert(new_note(2, "World").into()),
+    );
     let closed = Err(ClientError::RoomClosed(room_id.clone()));
     assert_eq!(page.call(write).await, closed);
 }
@@ -4619,7 +4666,7 @@ fn a_follower_whose_directory_comes_in_the_turn_of_the_reply_of_its_open_leads()
         assert_eq!(room.await, Ok(Answer::Done));
         // A write in flight with the leader, whose commit has no reply.
         let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-        let insert = TableCall::Insert(new_note(2, "Hi"));
+        let insert = TableCall::Insert(new_note(2, "Hi").into());
         let writing = page.send(Request::Table(notes_of(&room_id), insert));
         commit.replied().await;
         // The platform tells that the directory came once it opened the client: the reply of the
@@ -4651,7 +4698,10 @@ fn a_command_that_waited_and_does_not_decode_is_config_with_its_id_once_the_tab_
         // A write longer than the most of a command waits, as it would go to a leader, and then
         // a command that decodes.
         let row = new_note(2, &"a".repeat(MAX_COMMAND_BYTES));
-        let long = page.send(Request::Table(notes_of(&room_id), TableCall::Insert(row)));
+        let long = page.send(Request::Table(
+            notes_of(&room_id),
+            TableCall::Insert(row.into()),
+        ));
         let asking = page.send(Request::ClientId);
         queued.lock.add_permits(1);
         let opened = page.reply(opening).await;
@@ -4693,7 +4743,7 @@ async fn a_farewell_to_a_busy_leader(seed: u64, goes: bool) {
     let room = |room_id: &RoomId, call| Request::Room(room_id.clone(), call);
     let insert = |room_id: &RoomId, number| {
         let row = new_note(number, "Hi");
-        Request::Table(notes_of(room_id), TableCall::Insert(row))
+        Request::Table(notes_of(room_id), TableCall::Insert(row.into()))
     };
     for room_id in [&a, &b] {
         let opening = page.call(room(room_id, RoomCall::Open));
@@ -4703,7 +4753,7 @@ async fn a_farewell_to_a_busy_leader(seed: u64, goes: bool) {
     // Two subscriptions: the page confirms the first value of one, and not that of the other.
     let mut subscriptions = Vec::new();
     for number in [1, 2] {
-        let watch = Request::Watch(notes_of(&b), Watch::Row(key(number, PERSON)));
+        let watch = Request::Watch(notes_of(&b), Watch::Row(key(number, PERSON).into()));
         let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
             panic!("No subscription");
         };
@@ -4855,7 +4905,7 @@ async fn a_leader_that_goes_away(seed: u64) {
         tabs.push((page, tab, worker, dir, queued));
     }
     let (page, _, _, _, queued) = &mut tabs[0];
-    let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON)));
+    let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON).into()));
     let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
         panic!("No subscription");
     };
@@ -4870,7 +4920,7 @@ async fn a_leader_that_goes_away(seed: u64) {
     failing_commits(&transport);
     let before = commits(&transport).len();
     let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-    let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "Hi")));
+    let insert = Request::Table(notes_of(&a), TableCall::Insert(new_note(2, "Hi").into()));
     let writing = page.send(insert);
     commit.replied().await;
     let mut registering = transport.hold_next_reply(ClientMessageKind::RegisterClient);
@@ -4982,7 +5032,7 @@ fn what_the_front_ended_once_its_leader_went_away_before_the_tab_took_it_goes_to
         assert_eq!(opening.await, opened);
         let room = page.call(Request::Room(room_id.clone(), RoomCall::Open));
         assert_eq!(room.await, Ok(Answer::Done));
-        let watch = Request::Watch(notes_of(&room_id), Watch::Row(key(1, PERSON)));
+        let watch = Request::Watch(notes_of(&room_id), Watch::Row(key(1, PERSON).into()));
         let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
             panic!("No subscription");
         };
@@ -4994,7 +5044,10 @@ fn what_the_front_ended_once_its_leader_went_away_before_the_tab_took_it_goes_to
         assert_eq!(page.notice().await, value(Ok(Answer::Row(None))));
         // A write whose commit has no reply, in flight.
         let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-        let insert = Request::Table(notes_of(&room_id), TableCall::Insert(new_note(2, "Hi")));
+        let insert = Request::Table(
+            notes_of(&room_id),
+            TableCall::Insert(new_note(2, "Hi").into()),
+        );
         let writing = page.send(insert);
         commit.replied().await;
         // Its confirmation, which the front answers and then sends on: the leader went away in
@@ -5020,7 +5073,7 @@ fn what_the_front_ended_once_its_leader_went_away_before_the_tab_took_it_goes_to
         let restored = [
             Request::Room(room_id.clone(), RoomCall::Open),
             Request::ClientId,
-            Request::Watch(notes_of(&room_id), Watch::Row(key(1, PERSON))),
+            Request::Watch(notes_of(&room_id), Watch::Row(key(1, PERSON).into())),
         ];
         assert_eq!(got[..3], restored, "{got:?}");
         assert!(matches!(got[3..], [Request::Confirm(_)]), "{got:?}");
@@ -5120,7 +5173,7 @@ async fn goes_again_first_past_the_most_that_wait(seed: u64) {
     while got.lock().unwrap().is_empty() {
         quiet(&browser).await;
     }
-    let get = Request::Table(notes_of(&room_id), TableCall::Get(key(1, PERSON)));
+    let get = Request::Table(notes_of(&room_id), TableCall::Get(key(1, PERSON).into()));
     let reads = Vec::from_iter((0..10).map(|_| page.send(get.clone())));
     let asks = Vec::from_iter((0..1020).map(|_| page.send(Request::ClientId)));
     while got.lock().unwrap().len() < 1 + asks.len() {
@@ -5180,7 +5233,7 @@ fn once_its_leader_went_away_each_command_of_a_follower_waits_10_s_and_one_of_an
         tokio::time::sleep(Duration::from_secs(4)).await;
         let write = |number| {
             let row = new_note(number, "Hi");
-            Request::Table(notes_of(&room_id), TableCall::Insert(row))
+            Request::Table(notes_of(&room_id), TableCall::Insert(row.into()))
         };
         let second = page.send(write(2));
         let late = Err(ClientError::InUse(
@@ -5437,7 +5490,10 @@ fn once_its_leader_went_away_a_removal_of_a_key_goes_to_the_next_leader_before_a
         let removing = page.send(Request::RemoveKey(s.clone()));
         assert_eq!(page.reply(removing).await, Ok(Answer::Done));
         let row = Row::new().with("number", 1).with("text", "a secret");
-        let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+        let writing = page.send(Request::Table(
+            secrets_of(&s),
+            TableCall::Insert(row.into()),
+        ));
         quiet(&browser).await;
         assert_eq!(page.replied(writing), None);
         // The first of the queue gets the lock, and leads, and the other tab follows it: the
@@ -5515,7 +5571,7 @@ fn a_follower_dropped_while_its_farewell_waits_for_its_write_is_let_go_once_and_
         failing_commits(&transport);
         let before = commits(&transport).len();
         let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-        let insert = TableCall::Insert(new_note(2, "Hi"));
+        let insert = TableCall::Insert(new_note(2, "Hi").into());
         page.send(Request::Table(notes_of(&a), insert));
         commit.replied().await;
         page.send(Request::Shutdown);
@@ -5571,7 +5627,7 @@ fn without_a_leader_a_follower_answers_its_modes_closes_unwatches_and_keys_and_t
             let opening = page.call(room(room_id, RoomCall::Open));
             assert_eq!(opening.await, Ok(Answer::Done));
         }
-        let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON)));
+        let watch = Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON).into()));
         let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
             panic!("No subscription");
         };
@@ -5686,7 +5742,10 @@ async fn a_key_behind_a_write(seed: u64, leads: bool) {
     assert_eq!(page.call(live).await, Ok(Answer::Done));
     // A write of S, which waits for a leader, and the key 9 of S, which waits for the write.
     let row = Row::new().with("number", 1).with("text", "a secret");
-    let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+    let writing = page.send(Request::Table(
+        secrets_of(&s),
+        TableCall::Insert(row.into()),
+    ));
     let keying = page.send_with(Request::Key(s.clone()), 9);
     quiet(&browser).await;
     assert_eq!(page.replied(keying), None);
@@ -5708,7 +5767,10 @@ async fn a_key_behind_a_write(seed: u64, leads: bool) {
     // With the leader, or as the leader, a write of S and the removal of the key of S: the write
     // takes the key before, 9.
     let row = Row::new().with("number", 2).with("text", "another");
-    let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+    let writing = page.send(Request::Table(
+        secrets_of(&s),
+        TableCall::Insert(row.into()),
+    ));
     let removing = page.send(Request::RemoveKey(s.clone()));
     let written = page.reply(writing).await;
     assert!(matches!(written, Ok(Answer::Key(_))), "{written:?}");
@@ -5751,7 +5813,10 @@ fn without_a_leader_a_key_behind_a_write_that_waited_10_s_unsent_goes_to_the_eng
             quiet(&browser).await;
         }
         let start = tokio::time::Instant::now();
-        let write = Request::Table(notes_of(&room_id), TableCall::Insert(new_note(2, "Hi")));
+        let write = Request::Table(
+            notes_of(&room_id),
+            TableCall::Insert(new_note(2, "Hi").into()),
+        );
         let writing = page.send(write);
         tokio::time::sleep(Duration::from_secs(4)).await;
         let keying = page.send_with(Request::Key(room_id.clone()), 9);
@@ -5846,7 +5911,7 @@ fn without_a_leader_its_modes_go_before_what_waited_once_the_tab_leads_and_a_roo
 /// Subscribes the page to the row 1 of ana in `room_id`, through a leader of [`fake_leader`]: the
 /// id of its subscription, once its value came.
 async fn watched(page: &mut TestPage, room_id: &RoomId) -> u64 {
-    let watch = Request::Watch(notes_of(room_id), Watch::Row(key(1, PERSON)));
+    let watch = Request::Watch(notes_of(room_id), Watch::Row(key(1, PERSON).into()));
     let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
         panic!("No subscription");
     };
@@ -6103,7 +6168,7 @@ fn a_watch_in_decryption_gives_its_value_once_another_tab_gives_the_key_of_its_r
         let given = leader.send_with(Request::Key(s.clone()), 7);
         assert_eq!(leader.reply(given).await, Ok(Answer::Done));
         let row = Row::new().with("number", 1).with("text", "a secret");
-        let insert = TableCall::Insert(row.clone());
+        let insert = TableCall::Insert(row.clone().into());
         let written = leader.call(Request::Table(secrets_of(&s), insert)).await;
         assert!(matches!(written, Ok(Answer::Key(_))), "{written:?}");
         let removed = leader.call(Request::RemoveKey(s.clone()));
@@ -6115,7 +6180,7 @@ fn a_watch_in_decryption_gives_its_value_once_another_tab_gives_the_key_of_its_r
         assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
         assert_eq!(page.call(room(RoomCall::Open)).await, Ok(Answer::Done));
         let row_of = |room_id: &RoomId| {
-            let watch = Watch::Row(Key::new().with("number", 1));
+            let watch = Watch::Row(Key::new().with("number", 1).into());
             Request::Watch(secrets_of(room_id), watch)
         };
         let Ok(Answer::Subscription(subscription)) = page.call(row_of(&s)).await else {
@@ -6370,7 +6435,7 @@ fn row_of(subscription: u64, row: Option<Row>) -> Notice {
 /// Subscribes the page to the note `number` of ana in `room_id`, whose first value is `None`, and
 /// confirms it if `confirms`: the id of the subscription.
 async fn watch_note(page: &mut TestPage, room_id: &RoomId, number: i64, confirms: bool) -> u64 {
-    let watch = Request::Watch(notes_of(room_id), Watch::Row(key(number, PERSON)));
+    let watch = Request::Watch(notes_of(room_id), Watch::Row(key(number, PERSON).into()));
     let Ok(Answer::Subscription(subscription)) = page.call(watch).await else {
         panic!("No subscription");
     };
@@ -6392,13 +6457,13 @@ async fn writes_and_sees(
 ) {
     let (call, answer) = match new {
         true => (
-            TableCall::Insert(new_note(number, text)),
+            TableCall::Insert(new_note(number, text).into()),
             Answer::Key(key(number, PERSON)),
         ),
         false => {
             let changes = Row::new().with("text", text);
             (
-                TableCall::Update(key(number, PERSON), changes),
+                TableCall::Update(key(number, PERSON).into(), changes.into()),
                 Answer::Done,
             )
         }
@@ -6408,7 +6473,7 @@ async fn writes_and_sees(
     let row = Some(note(number, PERSON, text));
     assert_eq!(page.notice().await, row_of(subscription, row.clone()));
     confirmed(page, subscription).await;
-    let get = TableCall::Get(key(number, PERSON));
+    let get = TableCall::Get(key(number, PERSON).into());
     let read = page.call(Request::Table(notes_of(room_id), get));
     assert_eq!(read.await, Ok(Answer::Row(row)));
 }
@@ -6554,7 +6619,7 @@ async fn a_leader_goes_away_in_a_restoration(seed: u64, goes: Goes) {
     tabs[0].found(&browser, 2).await;
     registering.replied().await;
     let changes = Row::new().with("text", "second");
-    let update = TableCall::Update(key(1, PERSON), changes);
+    let update = TableCall::Update(key(1, PERSON).into(), changes.into());
     let page = &mut tabs[0].page;
     let writing = page.send(Request::Table(notes_of(&room_id), update));
     quiet(&browser).await;
@@ -6641,9 +6706,9 @@ fn once_its_leader_went_away_each_command_in_flight_ends_as_its_kind_says_or_goe
         let table = |room_id: &RoomId, call| Request::Table(notes_of(room_id), call);
         let changes = Row::new().with("text", "Bye");
         let unknown = [
-            table(&a, TableCall::Insert(new_note(5, "Hi"))),
-            table(&a, TableCall::Update(key(1, PERSON), changes)),
-            table(&a, TableCall::Delete(key(1, PERSON))),
+            table(&a, TableCall::Insert(new_note(5, "Hi").into())),
+            table(&a, TableCall::Update(key(1, PERSON).into(), changes.into())),
+            table(&a, TableCall::Delete(key(1, PERSON).into())),
             Request::Room(b.clone(), RoomCall::Discard),
         ];
         let unknown = unknown.map(|request| page.send(request));
@@ -6655,10 +6720,10 @@ fn once_its_leader_went_away_each_command_in_flight_ends_as_its_kind_says_or_goe
             Request::Room(a.clone(), RoomCall::Status),
             Request::Room(a.clone(), RoomCall::Sync),
             Request::Room(a.clone(), RoomCall::SetFreshness(Freshness::Periodic)),
-            table(&a, TableCall::Get(key(1, PERSON))),
-            table(&a, TableCall::Scan(Scan::new())),
+            table(&a, TableCall::Get(key(1, PERSON).into())),
+            table(&a, TableCall::Scan(Scan::new().into())),
             Request::ClientId,
-            Request::Watch(notes_of(&a), Watch::Row(key(6, PERSON))),
+            Request::Watch(notes_of(&a), Watch::Row(key(6, PERSON).into())),
             Request::Room(d.clone(), RoomCall::Open),
         ];
         let sent = again.clone().map(|request| page.send(request));
@@ -6687,7 +6752,7 @@ fn once_its_leader_went_away_each_command_in_flight_ends_as_its_kind_says_or_goe
             assert_eq!(page.replied(id), None);
         }
         // What the page sends meanwhile waits behind them.
-        let behind = table(&a, TableCall::Get(key(3, PERSON)));
+        let behind = table(&a, TableCall::Get(key(3, PERSON).into()));
         let late = page.send(behind.clone());
         // The next leader gets the restoration, A and its subscription that lives on, and the
         // rest, once each: nothing of B, C and the subscription that the page let go of.
@@ -6717,7 +6782,7 @@ fn once_its_leader_went_away_each_command_in_flight_ends_as_its_kind_says_or_goe
         assert!(!subscriptions.contains(&subscription));
         let restored = [
             Request::Room(a.clone(), RoomCall::Open),
-            Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON))),
+            Request::Watch(notes_of(&a), Watch::Row(key(1, PERSON).into())),
         ];
         let mut expected = Vec::from_iter(restored.iter().chain(&again));
         expected.push(&behind);
@@ -6770,7 +6835,7 @@ async fn a_write_in_flight_with_a_busy_leader(seed: u64) {
     failing_commits(&transport);
     let (before, at) = (commits(&transport).len(), head(&server, &room_id).await);
     let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-    let insert = TableCall::Insert(new_note(2, "Hi"));
+    let insert = TableCall::Insert(new_note(2, "Hi").into());
     let writing = page.send(Request::Table(notes_of(&room_id), insert));
     commit.replied().await;
     leader.worker.end();
@@ -6831,7 +6896,7 @@ async fn a_write_cut_by_the_shutdown_of_the_leader(seed: u64) {
     assert_eq!(room.await, Ok(Answer::Done));
     let (before, at) = (commits(&transport).len(), head(&server, &room_id).await);
     let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-    let insert = TableCall::Insert(new_note(2, "Hi"));
+    let insert = TableCall::Insert(new_note(2, "Hi").into());
     let writing = page.send(Request::Table(notes_of(&room_id), insert));
     commit.replied().await;
     // The leader shuts down with the write of the follower in flight: it cuts it, lets go of the
@@ -6972,7 +7037,7 @@ fn a_room_whose_restoration_waits_for_its_token_holds_back_no_command_of_another
         next.leads().await;
         let client_id = next.queued.platform.opened().client_id();
         let read = |room_id: &RoomId| {
-            let get = TableCall::Get(key(1, PERSON));
+            let get = TableCall::Get(key(1, PERSON).into());
             Request::Table(notes_of(room_id), get)
         };
         let page = &mut tab[0].page;
@@ -7036,7 +7101,7 @@ fn a_command_that_waited_10_s_for_the_restoration_of_its_room_waits_its_10_s_aga
         leader.go(Goes::Dropped);
         next.leads().await;
         let page = &mut tabs[0].page;
-        let get = TableCall::Get(key(1, PERSON));
+        let get = TableCall::Get(key(1, PERSON).into());
         let read = page.send(Request::Table(notes_of(&room_id), get));
         assert!(matches!(page.notice().await, Notice::Token { .. }));
         tokio::time::sleep(WAIT_PAST).await;
@@ -7116,12 +7181,12 @@ fn the_tab_that_leads_holds_what_its_page_sends_of_a_room_that_it_restores_a_key
         // again, and reads in B: the read answers, and the rest waits.
         let write = |number: i64, text: &str| {
             let row = Row::new().with("number", number).with("text", text);
-            Request::Table(secrets_of(&s), TableCall::Insert(row))
+            Request::Table(secrets_of(&s), TableCall::Insert(row.into()))
         };
         let first = page.send(write(1, "first"));
         let keying = page.send_with(Request::Key(s.clone()), 9);
         let second = page.send(write(2, "second"));
-        let read = Request::Table(notes_of(&b), TableCall::Get(key(1, PERSON)));
+        let read = Request::Table(notes_of(&b), TableCall::Get(key(1, PERSON).into()));
         assert_eq!(page.call(read).await, Ok(Answer::Row(None)));
         for id in [first, keying, second] {
             assert_eq!(page.replied(id), None);
@@ -7135,7 +7200,7 @@ fn the_tab_that_leads_holds_what_its_page_sends_of_a_room_that_it_restores_a_key
         assert_eq!(page.reply(keying).await, Ok(Answer::Done));
         assert_eq!(*keyed.used.lock().unwrap(), [7, 9]);
         let read = |number: i64| {
-            let get = TableCall::Get(Key::new().with("number", number));
+            let get = TableCall::Get(Key::new().with("number", number).into());
             Request::Table(secrets_of(&s), get)
         };
         let (first, second) = (page.call(read(1)).await, page.call(read(2)).await);
@@ -7158,9 +7223,12 @@ fn what_the_tab_that_leads_holds_for_the_rooms_that_it_restores_gets_its_answer_
         // down, and each gets its answer.
         let page = &mut next.page;
         let row = Row::new().with("number", 1).with("text", "a secret");
-        let writing = page.send(Request::Table(secrets_of(&s), TableCall::Insert(row)));
+        let writing = page.send(Request::Table(
+            secrets_of(&s),
+            TableCall::Insert(row.into()),
+        ));
         let keying = page.send_with(Request::Key(s.clone()), 9);
-        let get = TableCall::Get(key(1, PERSON));
+        let get = TableCall::Get(key(1, PERSON).into());
         let reading = page.send(Request::Table(notes_of(&b), get));
         quiet(&browser).await;
         for id in [writing, keying, reading] {
@@ -7204,7 +7272,7 @@ fn a_watch_with_its_value_in_flight_once_its_leader_went_away_gets_the_value_of_
         let next = &mut tabs[0].page;
         let opening = next.call(Request::Room(room_id.clone(), RoomCall::Open));
         assert_eq!(opening.await, Ok(Answer::Done));
-        let insert = TableCall::Insert(new_note(5, "Hi"));
+        let insert = TableCall::Insert(new_note(5, "Hi").into());
         let inserted = next.call(Request::Table(notes_of(&room_id), insert));
         assert_eq!(inserted.await, Ok(Answer::Key(key(5, PERSON))));
         watches_in(&browser, next, &room_id, 1).await;
@@ -7292,7 +7360,7 @@ fn a_room_that_does_not_open_again_with_the_next_leader_ends_its_watches_with_it
         assert_eq!(page.notice().await, value(unconfirmed));
         confirmed(page, unconfirmed).await;
         assert_eq!(page.notice().await, ended(unconfirmed));
-        let rewatched = Request::Watch(notes_of(&b), Watch::Row(key(3, PERSON)));
+        let rewatched = Request::Watch(notes_of(&b), Watch::Row(key(3, PERSON).into()));
         while !got.lock().unwrap().contains(&rewatched) {
             quiet(&browser).await;
         }
@@ -7397,7 +7465,7 @@ async fn the_directory_before_the_lock_of_the_leader(seed: u64) {
     failing_commits(&transport);
     let before = commits(&transport).len();
     let mut commit = transport.hold_next_reply(ClientMessageKind::Commit);
-    let insert = TableCall::Insert(new_note(2, "Hi"));
+    let insert = TableCall::Insert(new_note(2, "Hi").into());
     let writing = page.send(Request::Table(notes_of(&room_id), insert));
     commit.replied().await;
     // The grants are held back: the leader goes away, and the directory comes to the first
@@ -7424,7 +7492,7 @@ async fn the_directory_before_the_lock_of_the_leader(seed: u64) {
     drop(commit);
     transport.settled().await;
     let page = &mut tabs[0].page;
-    let insert = TableCall::Insert(new_note(3, "Hello again"));
+    let insert = TableCall::Insert(new_note(3, "Hello again").into());
     let written = page.call(Request::Table(notes_of(&room_id), insert));
     assert_eq!(written.await, Ok(Answer::Key(key(3, PERSON))));
     let sent = commits(&transport)[before..].to_vec();

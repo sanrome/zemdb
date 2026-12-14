@@ -43,12 +43,12 @@ fn room() -> RoomId {
 }
 
 /// What a subscription of `room` reads: the row of a key of its table.
-fn read() -> (Table, Watch) {
+fn read() -> (Table, Read) {
     let table = Table {
         room_id: room(),
         name: "notes".to_string(),
     };
-    (table, Watch::Row(crate::Key::new().with("number", 1)))
+    (table, Read::Row(crate::Key::new().with("number", 1)))
 }
 
 /// Enters a subscription of `tab` to `values` in `shared`, as a watch enters it, and gives its id

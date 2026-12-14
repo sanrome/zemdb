@@ -31,8 +31,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use zemdb_client::dispatch::{
     decode_command, decode_message, encode_command, encode_message, Answer, Command, Cut,
-    DispatchConfig, Dispatcher, Granted, Message, Notice, PageTokens, Platform, Reply, Request,
-    RoomCall, Table, TableCall, Undecodable, Watch, MAX_COMMAND_BYTES, TABS_PROTOCOL_VERSION,
+    DispatchConfig, Dispatcher, Granted, Message, Notice, PageKey, PageRow, PageScan, PageTokens,
+    PageValue, Platform, Reply, Request, RoomCall, Table, TableCall, Undecodable, Watch,
+    MAX_COMMAND_BYTES, TABS_PROTOCOL_VERSION,
 };
 use zemdb_client::{
     ClientConfig, ClientError, Direction, FileMetadata, Freshness, Key, Rejection, RoomHandle,
@@ -455,16 +456,41 @@ impl Facade {
             Request::Table(table, call) => {
                 let table = self.handles[&table.room_id].table(&table.name)?;
                 match call {
-                    TableCall::Get(key) => table.get(&key).await.map(Answer::Row),
-                    TableCall::Scan(scan) => table.scan(&scan).await.map(Answer::Rows),
-                    TableCall::Insert(row) => table.insert(&row).await.map(Answer::Key),
-                    TableCall::Update(key, changes) => table.update(&key, &changes).await.map(done),
-                    TableCall::Delete(key) => table.delete(&key).await.map(done),
+                    TableCall::Get(key) => table.get(&typed(key)).await.map(Answer::Row),
+                    TableCall::Scan(scan) => table.scan(&typed_scan(scan)).await.map(Answer::Rows),
+                    TableCall::Insert(row) => table.insert(&typed(row)).await.map(Answer::Key),
+                    TableCall::Update(key, changes) => {
+                        let (key, changes): (Key, Row) = (typed(key), typed(changes));
+                        table.update(&key, &changes).await.map(done)
+                    }
+                    TableCall::Delete(key) => table.delete(&typed(key)).await.map(done),
                 }
             }
             Request::Shutdown => self.client.shutdown().await.map(done),
             request => unreachable!("{request:?}"),
         }
+    }
+}
+
+/// The typed values of `page`, all of them already typed.
+fn typed<T: FromIterator<(String, Value)>>(
+    page: impl IntoIterator<Item = (String, PageValue)>,
+) -> T {
+    let typed = page.into_iter().map(|(column, value)| match value {
+        PageValue::Typed(value) => (column, value),
+        value => panic!("{value:?} is not typed"),
+    });
+    typed.collect()
+}
+
+/// The scan of `page`, with its keys already typed.
+fn typed_scan(page: PageScan) -> Scan {
+    Scan {
+        start: page.start.map(typed),
+        end: page.end.map(typed),
+        direction: page.direction,
+        limit: page.limit,
+        columns: page.columns,
     }
 }
 
@@ -509,53 +535,61 @@ async fn every_command_gives_what_its_call_of_the_facade_gives() {
         // In `Manual`, the replica catches up with a sync.
         room(RoomCall::Sync),
         room(RoomCall::Status),
-        notes(TableCall::Get(key(1, "bob"))),
-        notes(TableCall::Get(key(7, "bob"))),
-        notes(TableCall::Scan(Scan::new())),
-        notes(TableCall::Insert(new_note(2, "World"))),
+        notes(TableCall::Get(key(1, "bob").into())),
+        notes(TableCall::Get(key(7, "bob").into())),
+        notes(TableCall::Scan(Scan::new().into())),
+        notes(TableCall::Insert(new_note(2, "World").into())),
         // The precheck, on by default: a text that another note has, and a note that is not there.
-        notes(TableCall::Insert(new_note(3, "Hello"))),
-        notes(TableCall::Update(key(9, "ana"), changes("Nope"))),
-        notes(TableCall::Update(key(2, "ana"), changes("Bye"))),
-        notes(TableCall::Scan(
-            Scan::new().backward().limit(1).columns(["text"]),
+        notes(TableCall::Insert(new_note(3, "Hello").into())),
+        notes(TableCall::Update(
+            key(9, "ana").into(),
+            changes("Nope").into(),
         )),
-        notes(TableCall::Delete(key(2, "ana"))),
-        notes(TableCall::Scan(Scan::new())),
+        notes(TableCall::Update(
+            key(2, "ana").into(),
+            changes("Bye").into(),
+        )),
+        notes(TableCall::Scan(
+            Scan::new().backward().limit(1).columns(["text"]).into(),
+        )),
+        notes(TableCall::Delete(key(2, "ana").into())),
+        notes(TableCall::Scan(Scan::new().into())),
         // What the schema does not take: a column, an update without changes, and a table.
-        notes(TableCall::Insert(new_note(4, "Hi").with("mood", "glad"))),
-        notes(TableCall::Update(key(1, "bob"), Row::new())),
+        notes(TableCall::Insert(
+            new_note(4, "Hi").with("mood", "glad").into(),
+        )),
+        notes(TableCall::Update(key(1, "bob").into(), Row::new().into())),
         Request::Table(
             Table {
                 room_id: room_id.clone(),
                 name: "nope".to_string(),
             },
-            TableCall::Get(Key::new()),
+            TableCall::Get(Key::new().into()),
         ),
         room(RoomCall::Sync),
         room(RoomCall::SetFreshness(Freshness::Manual)),
         room(RoomCall::Status),
         room(RoomCall::Close),
-        notes(TableCall::Get(key(1, "bob"))),
+        notes(TableCall::Get(key(1, "bob").into())),
         room(RoomCall::Status),
         room(RoomCall::Sync),
         // The mode of a room that is closed is for its next open.
         room(RoomCall::SetFreshness(Freshness::Periodic)),
         room(RoomCall::Open),
         room(RoomCall::Status),
-        notes(TableCall::Scan(Scan::new())),
+        notes(TableCall::Scan(Scan::new().into())),
         room(RoomCall::Discard),
-        notes(TableCall::Get(key(1, "bob"))),
+        notes(TableCall::Get(key(1, "bob").into())),
         // Opened again, as new.
         room(RoomCall::Open),
         room(RoomCall::Sync),
         room(RoomCall::Status),
-        notes(TableCall::Scan(Scan::new())),
+        notes(TableCall::Scan(Scan::new().into())),
         // A room that the server does not have.
         on_room(&absent, RoomCall::Open),
         Request::Shutdown,
         room(RoomCall::Open),
-        notes(TableCall::Get(key(1, "bob"))),
+        notes(TableCall::Get(key(1, "bob").into())),
     ];
     // Each gives what the other gives, and sends what the other sends, in the same order (the
     // heartbeats get no reply, and are not logged).
@@ -627,12 +661,15 @@ async fn a_write_that_waits_for_its_commit_ack_does_not_hold_back_a_read_of_its_
     let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
     let write = page.send(
         TAB,
-        on_notes(&room_id, TableCall::Insert(new_note(2, "World"))),
+        on_notes(&room_id, TableCall::Insert(new_note(2, "World").into())),
     );
     held.replied().await;
     // The read and the status, sent after the write, reply while the write waits, each with
     // the id of its command and to its tab.
-    let read = page.send(TAB, on_notes(&room_id, TableCall::Get(key(1, "bob"))));
+    let read = page.send(
+        TAB,
+        on_notes(&room_id, TableCall::Get(key(1, "bob").into())),
+    );
     let reply = page.next().await;
     assert_eq!((reply.tab, reply.id), (TAB, read), "{reply:?}");
     assert_eq!(reply.result, Ok(Answer::Row(Some(note(1, "bob", "Hello")))));
@@ -676,7 +713,7 @@ async fn a_write_is_one_call_of_the_facade_with_one_mutation_id_also_with_retrie
     transport.lose_next_reply(ClientMessageKind::Commit);
     let before = commits(&transport).len();
     let written = page
-        .call(TAB, notes(TableCall::Insert(new_note(2, "World"))))
+        .call(TAB, notes(TableCall::Insert(new_note(2, "World").into())))
         .await;
     assert_eq!(written, Ok(Answer::Key(key(2, "ana"))));
     let sent = &commits(&transport)[before..];
@@ -690,7 +727,7 @@ async fn a_write_is_one_call_of_the_facade_with_one_mutation_id_also_with_retrie
     refuse_commits(&transport);
     let before = commits(&transport).len();
     let written = page
-        .call(TAB, notes(TableCall::Insert(new_note(3, "Again"))))
+        .call(TAB, notes(TableCall::Insert(new_note(3, "Again").into())))
         .await;
     assert_eq!(written, Err(ClientError::OutcomeUnknown));
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -703,11 +740,14 @@ async fn a_write_is_one_call_of_the_facade_with_one_mutation_id_also_with_retrie
     let before = commits(&transport).len();
     let changes = Row::new().with("text", "Bye");
     let updated = page
-        .call(TAB, notes(TableCall::Update(key(2, "ana"), changes)))
+        .call(
+            TAB,
+            notes(TableCall::Update(key(2, "ana").into(), changes.into())),
+        )
         .await;
     assert_eq!(updated, Ok(Answer::Done));
     let deleted = page
-        .call(TAB, notes(TableCall::Delete(key(2, "ana"))))
+        .call(TAB, notes(TableCall::Delete(key(2, "ana").into())))
         .await;
     assert_eq!(deleted, Ok(Answer::Done));
     assert_eq!(commits(&transport).len(), before + 2);
@@ -723,7 +763,7 @@ async fn a_discard_ends_a_write_of_the_dispatcher_in_flight_as_the_facade_ends_i
     let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
     let write = page.send(
         TAB,
-        on_notes(&room_id, TableCall::Insert(new_note(2, "World"))),
+        on_notes(&room_id, TableCall::Insert(new_note(2, "World").into())),
     );
     held.replied().await;
     let discarded = page.call(TAB, on_room(&room_id, RoomCall::Discard)).await;
@@ -736,13 +776,19 @@ async fn a_discard_ends_a_write_of_the_dispatcher_in_flight_as_the_facade_ends_i
         Err(ClientError::OutcomeUnknown)
     );
     let read = page
-        .call(TAB, on_notes(&room_id, TableCall::Get(key(1, "bob"))))
+        .call(
+            TAB,
+            on_notes(&room_id, TableCall::Get(key(1, "bob").into())),
+        )
         .await;
     assert_eq!(read, Err(ClientError::RoomClosed(room_id.clone())));
     // Opened again, as new, the replica has it from the server.
     open_room(&mut page, TAB, &room_id).await;
     let read = page
-        .call(TAB, on_notes(&room_id, TableCall::Get(key(2, "ana"))))
+        .call(
+            TAB,
+            on_notes(&room_id, TableCall::Get(key(2, "ana").into())),
+        )
         .await;
     assert_eq!(read, Ok(Answer::Row(Some(note(2, "ana", "World")))));
     assert_eq!(commits(&transport).len(), 1);
@@ -763,14 +809,14 @@ fn on_room_commands(room_id: &RoomId) -> Vec<Request> {
         room(RoomCall::Discard),
         room(RoomCall::Status),
         room(RoomCall::Sync),
-        notes(TableCall::Get(key(1, "bob"))),
-        notes(TableCall::Scan(Scan::new())),
-        notes(TableCall::Insert(new_note(5, "Late"))),
+        notes(TableCall::Get(key(1, "bob").into())),
+        notes(TableCall::Scan(Scan::new().into())),
+        notes(TableCall::Insert(new_note(5, "Late").into())),
         notes(TableCall::Update(
-            key(1, "ana"),
-            Row::new().with("text", "Late"),
+            key(1, "ana").into(),
+            Row::new().with("text", "Late").into(),
         )),
-        notes(TableCall::Delete(key(1, "ana"))),
+        notes(TableCall::Delete(key(1, "ana").into())),
     ]
 }
 
@@ -785,7 +831,7 @@ async fn after_shutdown_every_command_on_a_room_is_room_closed() {
     let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
     let write = page.send(
         TAB,
-        on_notes(&room_id, TableCall::Insert(new_note(2, "World"))),
+        on_notes(&room_id, TableCall::Insert(new_note(2, "World").into())),
     );
     held.replied().await;
     let shutdown = page.send(TAB, Request::Shutdown);
@@ -986,7 +1032,7 @@ async fn each_reply_goes_to_its_tab_and_a_tab_that_left_closes_only_the_rooms_no
         open_room(&mut page, tab, room_id).await;
     }
     // A read of each tab, sent together: each reply goes to the tab of its command.
-    let read = |room_id| on_notes(room_id, TableCall::Get(key(1, "bob")));
+    let read = |room_id| on_notes(room_id, TableCall::Get(key(1, "bob").into()));
     let ids = [page.send(one, read(&b)), page.send(two, read(&b))];
     for _ in 0..2 {
         let reply = page.next().await;
@@ -1073,7 +1119,7 @@ async fn a_shutdown_before_the_open_is_done_and_no_open_follows_it() {
 /// took with a write, so that closing the room sends the last acknowledgement of its worker.
 async fn written(page: &mut Page, tab: u64, room_id: &RoomId) {
     open_room(page, tab, room_id).await;
-    let note = TableCall::Insert(new_note(2, "World"));
+    let note = TableCall::Insert(new_note(2, "World").into());
     let written = page.call(tab, on_notes(room_id, note)).await;
     assert_eq!(written, Ok(Answer::Key(key(2, "ana"))));
 }
@@ -1114,7 +1160,7 @@ async fn left_while_another_tab_opens(
     assert_eq!(page.reply(left).await.result, Ok(Answer::Done));
     assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
     let read = page
-        .call(2, on_notes(room_id, TableCall::Get(key(2, "ana"))))
+        .call(2, on_notes(room_id, TableCall::Get(key(2, "ana").into())))
         .await;
     assert_eq!(read, Ok(Answer::Row(Some(note(2, "ana", "World")))));
     assert!(is_open(page, room_id).await);
@@ -1414,7 +1460,7 @@ async fn two_tabs_that_leave_together_leave_their_rooms_to_the_tab_that_opens_th
     let mut ids = vec![page.send(1, Request::Left), page.send(2, Request::Left)];
     for room_id in &rooms {
         ids.push(page.send(3, on_room(room_id, RoomCall::Open)));
-        ids.push(page.send(5, on_notes(room_id, TableCall::Get(key(1, "bob")))));
+        ids.push(page.send(5, on_notes(room_id, TableCall::Get(key(1, "bob").into()))));
     }
     for id in ids {
         let reply = page.reply(id).await;
@@ -1485,9 +1531,9 @@ async fn the_reads_writes_and_other_calls_of_a_room_do_not_wait_for_its_close() 
     held.replied().await;
     let notes = |call| on_notes(&room_id, call);
     let calls = [
-        page.send(2, notes(TableCall::Get(key(1, "bob")))),
-        page.send(2, notes(TableCall::Scan(Scan::new()))),
-        page.send(2, notes(TableCall::Insert(new_note(3, "Again")))),
+        page.send(2, notes(TableCall::Get(key(1, "bob").into()))),
+        page.send(2, notes(TableCall::Scan(Scan::new().into()))),
+        page.send(2, notes(TableCall::Insert(new_note(3, "Again").into()))),
         page.send(2, on_room(&room_id, RoomCall::Status)),
         page.send(
             2,
@@ -1519,7 +1565,7 @@ async fn a_tab_that_left_closes_its_rooms_and_does_not_discard_them() {
     let opened = page.call(2, on_room(&room_id, RoomCall::Open)).await;
     assert_eq!(opened, Ok(Answer::Done));
     let rows = page
-        .call(2, on_notes(&room_id, TableCall::Scan(Scan::new())))
+        .call(2, on_notes(&room_id, TableCall::Scan(Scan::new().into())))
         .await;
     let notes = vec![note(1, "bob", "Hello"), note(2, "ana", "World")];
     assert_eq!(rows, Ok(Answer::Rows(notes)));
@@ -1667,7 +1713,7 @@ async fn unwatch(page: &mut Page, tab: u64, subscription: u64) {
 
 /// Inserts the note `number` of ana, with `text`, from `tab`, and gives it as a read gives it.
 async fn insert(page: &mut Page, tab: u64, room_id: &RoomId, number: i64, text: &str) -> Row {
-    let row = TableCall::Insert(new_note(number, text));
+    let row = TableCall::Insert(new_note(number, text).into());
     let written = page.call(tab, on_notes(room_id, row)).await;
     assert_eq!(written, Ok(Answer::Key(key(number, "ana"))));
     note(number, "ana", text)
@@ -1686,7 +1732,7 @@ async fn a_subscription_has_one_value_in_flight_until_its_tab_confirms_it_and_th
     open_room(&mut page, TAB, &room_id).await;
     let bob = note(1, "bob", "Hello");
     // Its reply comes first, and then its first value: the current one.
-    let id = page.send(TAB, watch(&room_id, Watch::Rows(Scan::new())));
+    let id = page.send(TAB, watch(&room_id, Watch::Rows(Scan::new().into())));
     let all = subscription(page.reply(id).await.result);
     let first = value_of(TAB, all, Answer::Rows(vec![bob.clone()]));
     assert_eq!(page.notice().await, first);
@@ -1721,12 +1767,18 @@ async fn a_subscription_has_one_value_in_flight_until_its_tab_confirms_it_and_th
 
     // The close of its room ends a subscription at once, and one with its value in flight once
     // it is confirmed; then it changes nothing.
-    let watch_bob = Watch::Row(key(1, "bob"));
+    let watch_bob = Watch::Row(key(1, "bob").into());
     let one = subscribe(&mut page, TAB, &room_id, watch_bob).await;
     let value = value_of(TAB, one, Answer::Row(Some(bob.clone())));
     assert_eq!(page.notice().await, value);
     confirm(&mut page, TAB, one).await;
-    let two = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new().limit(1))).await;
+    let two = subscribe(
+        &mut page,
+        TAB,
+        &room_id,
+        Watch::Rows(Scan::new().limit(1).into()),
+    )
+    .await;
     let value = value_of(TAB, two, Answer::Rows(vec![bob.clone()]));
     assert_eq!(page.notice().await, value);
     let closed = page.call(TAB, on_room(&room_id, RoomCall::Close)).await;
@@ -1749,7 +1801,7 @@ async fn a_confirmation_without_a_value_in_flight_is_not_kept_for_the_next_value
     let dir = tempdir().unwrap();
     let (mut page, _, _) = opened(&server, dir.path()).await;
     open_room(&mut page, TAB, &room_id).await;
-    let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
+    let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new().into())).await;
     let bob = note(1, "bob", "Hello");
     let first = value_of(TAB, all, Answer::Rows(vec![bob.clone()]));
     assert_eq!(page.notice().await, first);
@@ -1776,7 +1828,8 @@ async fn an_unwatch_or_a_left_ends_a_subscription_without_a_value_in_flight() {
     for tab in [1, 2] {
         let opened = page.call(tab, on_room(&room_id, RoomCall::Open)).await;
         assert_eq!(opened, Ok(Answer::Done));
-        let subscription = subscribe(&mut page, tab, &room_id, Watch::Rows(Scan::new())).await;
+        let subscription =
+            subscribe(&mut page, tab, &room_id, Watch::Rows(Scan::new().into())).await;
         let value = value_of(tab, subscription, bob.clone());
         assert_eq!(page.notice().await, value);
         confirm(&mut page, tab, subscription).await;
@@ -1796,7 +1849,7 @@ async fn a_tab_that_leaves_during_the_shutdown_does_not_wait_for_its_close() {
     let dir = tempdir().unwrap();
     let (mut page, platform, _) = opened(&server, dir.path()).await;
     open_room(&mut page, 1, &room_id).await;
-    let all = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new())).await;
+    let all = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new().into())).await;
     let bob = Answer::Rows(vec![note(1, "bob", "Hello")]);
     assert_eq!(page.notice().await, value_of(1, all, bob));
     // The shutdown closes the room, and its close in the storage engine is held.
@@ -1837,7 +1890,7 @@ async fn a_tab_that_left_during_the_shutdown_gets_no_request_of_a_token_of_it() 
     // Tab 2 writes, and the refusal of its commit for its token is held; the shutdown comes, with
     // its close of the room in the storage engine held; and tab 1 leaves.
     let mut refused = transport.hold_next_reply(ClientMessageKind::Commit);
-    let late = TableCall::Insert(new_note(3, "Late"));
+    let late = TableCall::Insert(new_note(3, "Late").into());
     let writing = page.send(2, on_notes(&room_id, late));
     refused.replied().await;
     let mut closing = platform.engine().hold_next("close_room");
@@ -1863,7 +1916,7 @@ async fn a_watch_gives_what_the_facade_gives_for_a_room_or_a_table_it_cannot_rea
     let dir = tempdir().unwrap();
     let platform = TestPlatform::new(&server.transport());
     let mut page = Page::new(&platform);
-    let all = || watch(&room_id, Watch::Rows(Scan::new()));
+    let all = || watch(&room_id, Watch::Rows(Scan::new().into()));
     let closed = Err(ClientError::RoomClosed(room_id.clone()));
     // Before the open, and in a room that is not open, `RoomClosed`.
     assert_eq!(page.call(TAB, all()).await, closed);
@@ -1879,14 +1932,14 @@ async fn a_watch_gives_what_the_facade_gives_for_a_room_or_a_table_it_cannot_rea
         room_id: room_id.clone(),
         name: "nope".to_string(),
     };
-    let watched = page.call(TAB, Request::Watch(nope, Watch::Rows(Scan::new())));
+    let watched = page.call(TAB, Request::Watch(nope, Watch::Rows(Scan::new().into())));
     let watched = watched.await;
     assert!(
         matches!(watched, Err(ClientError::InvalidOperation(_))),
         "{watched:?}"
     );
     let mood = Key::new().with("mood", "glad");
-    let wrong = subscribe(&mut page, TAB, &room_id, Watch::Row(mood)).await;
+    let wrong = subscribe(&mut page, TAB, &room_id, Watch::Row(mood.into())).await;
     let notice = page.notice().await;
     let Notice::Value {
         tab: TAB,
@@ -1919,18 +1972,18 @@ async fn the_close_of_a_tab_ends_its_subscriptions_of_the_room_which_stays_open_
     let bob = note(1, "bob", "Hello");
     // Tab 1 watches A twice, once with its value confirmed and once with it in flight, and B
     // once; tab 2 watches A.
-    let confirmed = subscribe(&mut page, 1, &a, Watch::Row(key(1, "bob"))).await;
+    let confirmed = subscribe(&mut page, 1, &a, Watch::Row(key(1, "bob").into())).await;
     let value = value_of(1, confirmed, Answer::Row(Some(bob.clone())));
     assert_eq!(page.notice().await, value);
     confirm(&mut page, 1, confirmed).await;
-    let in_flight = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new())).await;
+    let in_flight = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new().into())).await;
     let value = value_of(1, in_flight, Answer::Rows(vec![bob.clone()]));
     assert_eq!(page.notice().await, value);
-    let of_b = subscribe(&mut page, 1, &b, Watch::Rows(Scan::new())).await;
+    let of_b = subscribe(&mut page, 1, &b, Watch::Rows(Scan::new().into())).await;
     let value = value_of(1, of_b, Answer::Rows(vec![bob.clone()]));
     assert_eq!(page.notice().await, value);
     confirm(&mut page, 1, of_b).await;
-    let of_two = subscribe(&mut page, 2, &a, Watch::Rows(Scan::new())).await;
+    let of_two = subscribe(&mut page, 2, &a, Watch::Rows(Scan::new().into())).await;
     let value = value_of(2, of_two, Answer::Rows(vec![bob.clone()]));
     assert_eq!(page.notice().await, value);
     confirm(&mut page, 2, of_two).await;
@@ -1948,7 +2001,7 @@ async fn the_close_of_a_tab_ends_its_subscriptions_of_the_room_which_stays_open_
     assert_eq!(watches(&mut page, &a).await, 1);
     // Tab 2 reads A and writes in it, and its subscription takes the change; that of tab 1 in B
     // goes on.
-    let read = page.call(2, on_notes(&a, TableCall::Get(key(1, "bob"))));
+    let read = page.call(2, on_notes(&a, TableCall::Get(key(1, "bob").into())));
     assert_eq!(read.await, Ok(Answer::Row(Some(bob.clone()))));
     let world = insert(&mut page, 2, &a, 2, "World").await;
     let value = value_of(2, of_two, Answer::Rows(vec![bob.clone(), world]));
@@ -1986,7 +2039,10 @@ async fn a_watch_of_a_tab_that_does_not_hold_its_room_is_room_closed_without_a_s
     assert_eq!(page.call(2, Request::Left).await, Ok(Answer::Done));
     // Tab 3 never opened it, tab 1 closed it, and tab 2 left.
     for tab in [3, 1, 2] {
-        for what in [Watch::Rows(Scan::new()), Watch::Row(key(1, "bob"))] {
+        for what in [
+            Watch::Rows(Scan::new().into()),
+            Watch::Row(key(1, "bob").into()),
+        ] {
             let watched = page.call(tab, watch(&room_id, what)).await;
             let closed = Err(ClientError::RoomClosed(room_id.clone()));
             assert_eq!(watched, closed, "{tab}");
@@ -1995,7 +2051,7 @@ async fn a_watch_of_a_tab_that_does_not_hold_its_room_is_room_closed_without_a_s
     assert_eq!(watches(&mut page, &room_id).await, 0);
     assert!(page.no_notice().await);
     // The tab that holds it subscribes.
-    let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
+    let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new().into())).await;
     assert_eq!(subscription_of(&page.notice().await), all);
     assert_eq!(watches(&mut page, &room_id).await, 1);
 }
@@ -2022,7 +2078,9 @@ async fn a_tab_whose_left_is_in_flight_neither_subscribes_nor_opens_a_room() {
     assert_eq!(asked_tab, 2);
     let left = page.send(1, Request::Left);
     let closed = |room_id: &RoomId| Err(ClientError::RoomClosed(room_id.clone()));
-    let watched = page.call(1, watch(&a, Watch::Rows(Scan::new()))).await;
+    let watched = page
+        .call(1, watch(&a, Watch::Rows(Scan::new().into())))
+        .await;
     assert_eq!(watched, closed(&a));
     assert_eq!(page.call(1, on_room(&b, RoomCall::Open)).await, closed(&b));
     assert!(!page.has_replied(left));
@@ -2041,11 +2099,11 @@ async fn a_shutdown_ends_the_subscriptions_with_their_streams() {
     let (mut page, _, _) = opened(&server, dir.path()).await;
     open_room(&mut page, TAB, &room_id).await;
     let bob = note(1, "bob", "Hello");
-    let confirmed = subscribe(&mut page, TAB, &room_id, Watch::Row(key(1, "bob"))).await;
+    let confirmed = subscribe(&mut page, TAB, &room_id, Watch::Row(key(1, "bob").into())).await;
     let value = value_of(TAB, confirmed, Answer::Row(Some(bob.clone())));
     assert_eq!(page.notice().await, value);
     confirm(&mut page, TAB, confirmed).await;
-    let in_flight = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
+    let in_flight = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new().into())).await;
     let value = value_of(TAB, in_flight, Answer::Rows(vec![bob]));
     assert_eq!(page.notice().await, value);
     assert_eq!(page.call(TAB, Request::Shutdown).await, Ok(Answer::Done));
@@ -2055,7 +2113,7 @@ async fn a_shutdown_ends_the_subscriptions_with_their_streams() {
     assert_eq!(page.notice().await, ended(TAB, in_flight));
     // Afterwards, a watch is `RoomClosed`.
     let watched = page
-        .call(TAB, watch(&room_id, Watch::Rows(Scan::new())))
+        .call(TAB, watch(&room_id, Watch::Rows(Scan::new().into())))
         .await;
     assert_eq!(watched, Err(ClientError::RoomClosed(room_id.clone())));
 }
@@ -2068,13 +2126,13 @@ async fn a_discard_on_request_ends_the_subscriptions_of_its_room() {
     open_room(&mut page, TAB, &room_id).await;
     let bob = note(1, "bob", "Hello");
     let world = insert(&mut page, TAB, &room_id, 2, "World").await;
-    let one = subscribe(&mut page, TAB, &room_id, Watch::Row(key(2, "ana"))).await;
+    let one = subscribe(&mut page, TAB, &room_id, Watch::Row(key(2, "ana").into())).await;
     let value = value_of(TAB, one, Answer::Row(Some(world.clone())));
     assert_eq!(page.notice().await, value);
     confirm(&mut page, TAB, one).await;
     let opened = page.call(2, on_room(&room_id, RoomCall::Open)).await;
     assert_eq!(opened, Ok(Answer::Done));
-    let two = subscribe(&mut page, 2, &room_id, Watch::Rows(Scan::new())).await;
+    let two = subscribe(&mut page, 2, &room_id, Watch::Rows(Scan::new().into())).await;
     let value = value_of(2, two, Answer::Rows(vec![bob.clone(), world]));
     assert_eq!(page.notice().await, value);
     // Another tab discards the room: each subscription ends, the one with its value in flight
@@ -2098,7 +2156,7 @@ async fn a_discard_on_request_ends_the_subscriptions_of_its_room() {
     // Opened again, as new, the room has none, and a new one reads the replica of the server.
     open_room(&mut page, TAB, &room_id).await;
     assert_eq!(watches(&mut page, &room_id).await, 0);
-    let three = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
+    let three = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new().into())).await;
     let rows = vec![bob, note(2, "ana", "World")];
     assert_eq!(
         page.notice().await,
@@ -2124,7 +2182,7 @@ async fn each_value_goes_to_the_tab_of_its_subscription_and_a_tab_that_left_ends
         open_room(&mut page, tab, &room_id).await;
     }
     // Tabs 1 and 2 watch the same row, and tab 3 every row.
-    let ana = Watch::Row(key(2, "ana"));
+    let ana = Watch::Row(key(2, "ana").into());
     let first = subscribe(&mut page, one, &room_id, ana.clone()).await;
     assert_eq!(page.notice().await, value_of(one, first, Answer::Row(None)));
     let second = subscribe(&mut page, two, &room_id, ana).await;
@@ -2132,7 +2190,7 @@ async fn each_value_goes_to_the_tab_of_its_subscription_and_a_tab_that_left_ends
         page.notice().await,
         value_of(two, second, Answer::Row(None))
     );
-    let third = subscribe(&mut page, three, &room_id, Watch::Rows(Scan::new())).await;
+    let third = subscribe(&mut page, three, &room_id, Watch::Rows(Scan::new().into())).await;
     let bob = note(1, "bob", "Hello");
     let value = value_of(three, third, Answer::Rows(vec![bob.clone()]));
     assert_eq!(page.notice().await, value);
@@ -2162,7 +2220,10 @@ async fn each_value_goes_to_the_tab_of_its_subscription_and_a_tab_that_left_ends
     let updated = page
         .call(
             two,
-            on_notes(&room_id, TableCall::Update(key(2, "ana"), bye)),
+            on_notes(
+                &room_id,
+                TableCall::Update(key(2, "ana").into(), bye.into()),
+            ),
         )
         .await;
     assert_eq!(updated, Ok(Answer::Done));
@@ -2214,10 +2275,10 @@ async fn in_periodic_the_worker_is_live_while_the_room_has_a_subscription_of_the
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Periodic);
     // The first subscription asks the worker for `Live`; ending one of two leaves it in `Live`,
     // and ending the last, with the tab that left, asks for `Periodic`.
-    let first = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new())).await;
+    let first = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new().into())).await;
     assert_eq!(subscription_of(&page.notice().await), first);
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Live);
-    let second = subscribe(&mut page, 2, &room_id, Watch::Row(key(1, "bob"))).await;
+    let second = subscribe(&mut page, 2, &room_id, Watch::Row(key(1, "bob").into())).await;
     assert_eq!(subscription_of(&page.notice().await), second);
     unwatch(&mut page, 1, first).await;
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Live);
@@ -2225,7 +2286,7 @@ async fn in_periodic_the_worker_is_live_while_the_room_has_a_subscription_of_the
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Periodic);
     // One that ends once its tab closes the room, which stays open, of the tab that opened it
     // first, and which, closed by it, opens again in `Periodic`.
-    let third = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new())).await;
+    let third = subscribe(&mut page, 1, &room_id, Watch::Rows(Scan::new().into())).await;
     assert_eq!(subscription_of(&page.notice().await), third);
     assert_eq!(mode(&mut page, &room_id).await, Freshness::Live);
     confirm(&mut page, 1, third).await;
@@ -2319,7 +2380,7 @@ async fn a_room_runs_in_the_freshest_mode_of_its_tabs_each_the_one_it_asked_for_
     // the watch lasts, and then `periodic`.
     open_room(&mut page, 4, &b).await;
     assert_eq!(mode_of(&mut page, &b).await, Periodic);
-    let watching = subscribe(&mut page, 4, &b, Watch::Rows(Scan::new())).await;
+    let watching = subscribe(&mut page, 4, &b, Watch::Rows(Scan::new().into())).await;
     assert_eq!(subscription_of(&page.notice().await), watching);
     assert_eq!(mode_of(&mut page, &b).await, Live);
     unwatch(&mut page, 4, watching).await;
@@ -2403,10 +2464,10 @@ async fn dropping_the_dispatcher_ends_its_subscriptions() {
     let dir = tempdir().unwrap();
     let (mut page, platform, _) = opened(&server, dir.path()).await;
     open_room(&mut page, TAB, &room_id).await;
-    let confirmed = subscribe(&mut page, TAB, &room_id, Watch::Row(key(1, "bob"))).await;
+    let confirmed = subscribe(&mut page, TAB, &room_id, Watch::Row(key(1, "bob").into())).await;
     page.notice().await;
     confirm(&mut page, TAB, confirmed).await;
-    subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
+    subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new().into())).await;
     page.notice().await;
     assert_eq!(watches(&mut page, &room_id).await, 2);
     drop(page);
@@ -2451,7 +2512,7 @@ async fn a_page_that_answers_from_inside_what_publishes_gets_its_tokens_and_the_
     let opened = page.call(TAB, open(dir.path())).await;
     assert!(matches!(opened, Ok(Answer::ClientId(_))), "{opened:?}");
     open_room(&mut page, TAB, &room_id).await;
-    let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new())).await;
+    let all = subscribe(&mut page, TAB, &room_id, Watch::Rows(Scan::new().into())).await;
     // Writes one after another, while the values come and are confirmed.
     let mut rows = vec![note(1, "bob", "Hello")];
     for number in 2..=40 {
@@ -2517,7 +2578,7 @@ async fn a_slow_page_gets_the_reply_to_a_watch_first_and_nothing_after_its_unwat
         let opened = page.call(tab, on_room(&room_id, RoomCall::Open)).await;
         assert_eq!(opened, Ok(Answer::Done));
         // The first value comes once the page took the reply.
-        let id = page.send(tab, watch(&room_id, Watch::Rows(Scan::new())));
+        let id = page.send(tab, watch(&room_id, Watch::Rows(Scan::new().into())));
         let subscription = subscription(page.reply(id).await.result);
         // The tab ends it while the page takes its value: the value comes before each reply.
         let publishing = tokio::time::timeout(Duration::from_secs(30), published.recv());
@@ -2571,7 +2632,7 @@ async fn a_page_that_unwatches_from_inside_the_reply_to_its_watch_ends_the_subsc
     open_room(&mut page, TAB, &room_id).await;
     let opened = page.call(2, on_room(&room_id, RoomCall::Open)).await;
     assert_eq!(opened, Ok(Answer::Done));
-    subscribe(&mut page, 2, &room_id, Watch::Rows(Scan::new())).await;
+    subscribe(&mut page, 2, &room_id, Watch::Rows(Scan::new().into())).await;
     assert_eq!(page.reply(1000).await.result, Ok(Answer::Done));
     insert(&mut page, TAB, &room_id, 2, "World").await;
     assert!(page.no_notice().await);
@@ -2699,11 +2760,11 @@ async fn a_request_of_a_token_goes_to_the_tab_that_opens_its_room_or_else_to_one
     answer(&mut page, 2, request, &expired(&client_id, &a)).await;
     assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
     let mut refused = transport.hold_next_reply(ClientMessageKind::Commit);
-    let row = TableCall::Insert(new_note(2, "World"));
+    let row = TableCall::Insert(new_note(2, "World").into());
     let writing = page.send(1, on_notes(&a, row));
     refused.replied().await;
     let read = page
-        .call(2, on_notes(&a, TableCall::Get(key(2, "ana"))))
+        .call(2, on_notes(&a, TableCall::Get(key(2, "ana").into())))
         .await;
     assert_eq!(read, Ok(Answer::Row(None)));
     refused.release();
@@ -2719,7 +2780,7 @@ async fn a_request_of_a_token_goes_to_the_tab_that_opens_its_room_or_else_to_one
     assert_eq!(asked_tab, TAB);
     answer(&mut page, TAB, request, &expired(&client_id, &a)).await;
     assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
-    let row = TableCall::Insert(new_note(2, "World"));
+    let row = TableCall::Insert(new_note(2, "World").into());
     let writing = page.send(1, on_notes(&a, row));
     let (asked_tab, request, asked_for) = asked(&mut page, &client_id).await;
     assert_eq!((asked_tab, asked_for), (TAB, a.clone()));
@@ -2791,7 +2852,7 @@ async fn a_tab_that_left_passes_the_requests_of_a_token_to_it_to_another_tab_and
     assert_eq!(asked_tab, 2);
     answer(&mut page, 2, request, &expired(&client_id, &a)).await;
     assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
-    let row = TableCall::Insert(new_note(2, "World"));
+    let row = TableCall::Insert(new_note(2, "World").into());
     let writing = page.send(2, on_notes(&a, row));
     let (asked_tab, request, _) = asked(&mut page, &client_id).await;
     assert_eq!(asked_tab, 2);
@@ -2808,7 +2869,7 @@ async fn a_tab_that_left_passes_the_requests_of_a_token_to_it_to_another_tab_and
     // A request of A to tab 1, which leaves, goes at once to tab 2, which still holds A: the
     // renewal of a write of tab 1, refused for the token that expired.
     let start = Instant::now();
-    let row = TableCall::Insert(new_note(3, "Again"));
+    let row = TableCall::Insert(new_note(3, "Again").into());
     let writing = page.send(1, on_notes(&a, row));
     let (asked_tab, _, _) = asked(&mut page, &client_id).await;
     assert_eq!(asked_tab, 1);
@@ -2872,7 +2933,7 @@ async fn a_request_of_a_token_during_the_shutdown_goes_to_a_tab_of_its_room() {
     // A write, whose commit is refused for its token, with the refusal held; and the shutdown,
     // whose close of the room in the storage engine is held.
     let mut refused = transport.hold_next_reply(ClientMessageKind::Commit);
-    let late = TableCall::Insert(new_note(3, "Late"));
+    let late = TableCall::Insert(new_note(3, "Late").into());
     let writing = page.send(1, on_notes(&room_id, late));
     refused.replied().await;
     let mut closing = platform.engine().hold_next("close_room");
@@ -2944,14 +3005,17 @@ async fn a_cut_of_a_tab_ends_its_commands_without_replies_and_leaves_those_of_th
         open_asking(&mut page, &client_id, tab, &a).await;
     }
     // Of tab 1, a subscription with its value in flight; of tab 2, one whose value it confirmed.
-    let watching = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new())).await;
+    let watching = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new().into())).await;
     assert_eq!(subscription_of(&page.notice().await), watching);
-    let of_two = subscribe(&mut page, 2, &a, Watch::Row(key(9, "ana"))).await;
+    let of_two = subscribe(&mut page, 2, &a, Watch::Row(key(9, "ana").into())).await;
     assert_eq!(page.notice().await, value_of(2, of_two, Answer::Row(None)));
     confirm(&mut page, 2, of_two).await;
     // A write of tab 1, whose commit reached the server, without its reply.
     let mut held = transport.hold_next_reply(ClientMessageKind::Commit);
-    let writing = page.send(1, on_notes(&a, TableCall::Insert(new_note(2, "World"))));
+    let writing = page.send(
+        1,
+        on_notes(&a, TableCall::Insert(new_note(2, "World").into())),
+    );
     held.replied().await;
     let (cut_write, _) = *commits(&transport).last().unwrap();
     // Tab 2 opens A again with a token that expired, and writes: its commit is refused for it,
@@ -2962,7 +3026,10 @@ async fn a_cut_of_a_tab_ends_its_commands_without_replies_and_leaves_those_of_th
     answer(&mut page, 2, request, &expired(&client_id, &a)).await;
     assert_eq!(page.reply(opening).await.result, Ok(Answer::Done));
     let mut refused = transport.hold_next_reply(ClientMessageKind::Commit);
-    let renewed = page.send(2, on_notes(&a, TableCall::Insert(new_note(3, "Again"))));
+    let renewed = page.send(
+        2,
+        on_notes(&a, TableCall::Insert(new_note(3, "Again").into())),
+    );
     refused.replied().await;
     // Tab 2 opens B, and does not answer its request yet; tab 1 opens B after it, and waits for
     // its turn.
@@ -3011,7 +3078,7 @@ async fn a_cut_of_a_tab_ends_its_commands_without_replies_and_leaves_those_of_th
     // notices, its request of a token for A, the first value of its subscription and the request
     // of the renewal.
     let confirming = page.send(1, Request::Confirm(watching));
-    let reading = page.send(1, on_notes(&a, TableCall::Get(key(1, "bob"))));
+    let reading = page.send(1, on_notes(&a, TableCall::Get(key(1, "bob").into())));
     page.settle(Duration::from_millis(300)).await;
     let ids = [writing, waiting, confirming, reading];
     let to_one = to_tab(&page, 1);
@@ -3020,7 +3087,7 @@ async fn a_cut_of_a_tab_ends_its_commands_without_replies_and_leaves_those_of_th
     assert_eq!(page.call(1, Request::Left).await, Ok(Answer::Done));
     assert!(is_open(&mut page, &a).await);
     let read = page
-        .call(1, on_notes(&a, TableCall::Get(key(1, "bob"))))
+        .call(1, on_notes(&a, TableCall::Get(key(1, "bob").into())))
         .await;
     assert!(read.is_ok(), "{read:?}");
 }
@@ -3045,9 +3112,9 @@ async fn a_cut_of_the_other_tabs_ends_also_what_began_and_leaves_the_tab_of_the_
     }
     // Of tab 1, a subscription of A with its value in flight; of the tab of the `Open`, one of C
     // whose value it confirmed.
-    let watching = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new())).await;
+    let watching = subscribe(&mut page, 1, &a, Watch::Rows(Scan::new().into())).await;
     assert_eq!(subscription_of(&page.notice().await), watching);
-    let of_open = subscribe(&mut page, TAB, &c, Watch::Row(key(9, "ana"))).await;
+    let of_open = subscribe(&mut page, TAB, &c, Watch::Row(key(9, "ana").into())).await;
     assert_eq!(
         page.notice().await,
         value_of(TAB, of_open, Answer::Row(None))
@@ -3056,10 +3123,16 @@ async fn a_cut_of_the_other_tabs_ends_also_what_began_and_leaves_the_tab_of_the_
     // A write of the tab of the `Open` in C, and one of tab 2 in A, whose commits reached the
     // server, without their replies.
     let mut held_open = transport.hold_next_reply(ClientMessageKind::Commit);
-    let writing_open = page.send(TAB, on_notes(&c, TableCall::Insert(new_note(2, "World"))));
+    let writing_open = page.send(
+        TAB,
+        on_notes(&c, TableCall::Insert(new_note(2, "World").into())),
+    );
     held_open.replied().await;
     let mut held_two = transport.hold_next_reply(ClientMessageKind::Commit);
-    let writing_two = page.send(2, on_notes(&a, TableCall::Insert(new_note(2, "World"))));
+    let writing_two = page.send(
+        2,
+        on_notes(&a, TableCall::Insert(new_note(2, "World").into())),
+    );
     held_two.replied().await;
     let (cut_write, _) = *commits(&transport).last().unwrap();
     // Tab 2 opens A again with a token that expired.
@@ -3098,7 +3171,7 @@ async fn a_cut_of_the_other_tabs_ends_also_what_began_and_leaves_the_tab_of_the_
     assert_eq!(status, Err(ClientError::RoomClosed(d.clone())));
     // A request of a token for A, which only the other tabs hold, goes to no tab: a write of the
     // tab of the `Open` in A, refused for the token that expired, fails.
-    let row = TableCall::Insert(new_note(3, "Again"));
+    let row = TableCall::Insert(new_note(3, "Again").into());
     let written = page.call(TAB, on_notes(&a, row)).await;
     assert!(written.is_err(), "{written:?}");
     // Its subscription goes on.
@@ -3308,6 +3381,30 @@ fn value(rng: &mut Rng) -> Value {
     }
 }
 
+/// A value of a page of each kind, at random, with the edges of each: a `number` and a `Date`
+/// with any bits, a NaN with a payload too.
+fn page_value(rng: &mut Rng) -> PageValue {
+    match rng.below(8) {
+        0 => PageValue::Null,
+        1 => PageValue::Bool(rng.chance(50)),
+        2 => PageValue::Number(f64::from_bits(rng.next_u64())),
+        3 => PageValue::BigInt([i64::MIN, i64::MAX, rng.next_u64() as i64][rng.below(3) as usize]),
+        4 => PageValue::String(text(rng)),
+        5 => PageValue::Bytes((0..rng.below(40)).map(|_| rng.next_u64() as u8).collect()),
+        6 => PageValue::Date(
+            [f64::NAN, -8.64e15, f64::from_bits(rng.next_u64())][rng.below(3) as usize],
+        ),
+        _ => PageValue::Typed(value(rng)),
+    }
+}
+
+/// The values of the page of up to 4 columns, at random.
+fn page_columns<T: FromIterator<(String, PageValue)>>(rng: &mut Rng) -> T {
+    (0..rng.below(5))
+        .map(|column| (format!("{}{column}", text(rng)), page_value(rng)))
+        .collect()
+}
+
 /// A text of up to 12 characters, ASCII or not.
 fn text(rng: &mut Rng) -> String {
     let chars = [
@@ -3349,6 +3446,19 @@ fn scan(rng: &mut Rng) -> Scan {
         columns: rng
             .chance(50)
             .then(|| (0..rng.below(4)).map(|_| text(rng)).collect()),
+    }
+}
+
+fn page_scan(rng: &mut Rng) -> PageScan {
+    let bound = |rng: &mut Rng| match rng.below(3) {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(page_columns(rng)),
+        _ => Bound::Excluded(page_columns(rng)),
+    };
+    PageScan {
+        start: bound(rng),
+        end: bound(rng),
+        ..scan(rng).into()
     }
 }
 
@@ -3409,16 +3519,16 @@ fn requests(rng: &mut Rng) -> Vec<Request> {
     ];
     requests.extend(calls.map(|call| Request::Room(room_id(rng), call)));
     let calls = [
-        TableCall::Get(columns(rng)),
-        TableCall::Scan(scan(rng)),
-        TableCall::Insert(columns(rng)),
-        TableCall::Update(columns(rng), columns(rng)),
-        TableCall::Delete(columns(rng)),
+        TableCall::Get(page_columns(rng)),
+        TableCall::Scan(page_scan(rng)),
+        TableCall::Insert(page_columns(rng)),
+        TableCall::Update(page_columns(rng), page_columns(rng)),
+        TableCall::Delete(page_columns(rng)),
     ];
     requests.extend(calls.map(|call| Request::Table(table(rng), call)));
     requests.extend([
-        Request::Watch(table(rng), Watch::Row(columns(rng))),
-        Request::Watch(table(rng), Watch::Rows(scan(rng))),
+        Request::Watch(table(rng), Watch::Row(page_columns(rng))),
+        Request::Watch(table(rng), Watch::Rows(scan(rng).into())),
         Request::Unwatch(rng.next_u64()),
         Request::Confirm(rng.next_u64()),
         Request::Token(rng.next_u64(), rng.chance(50).then(|| text(rng))),
@@ -3707,15 +3817,21 @@ fn a_command_decodes_with_as_many_columns_as_a_table_has_and_not_with_one_more()
         [
             on_table(TableCall::Insert(null_columns(count))),
             on_table(TableCall::Get(null_columns(count))),
-            on_table(TableCall::Update(Key::new(), null_columns(count))),
-            on_table(TableCall::Scan(Scan {
-                start: Bound::Included(null_columns(count)),
-                ..Scan::new()
-            })),
-            on_table(TableCall::Scan(Scan {
-                columns: Some(names(count)),
-                ..Scan::new()
-            })),
+            on_table(TableCall::Update(Key::new().into(), null_columns(count))),
+            on_table(TableCall::Scan(
+                Scan {
+                    start: Bound::Included(null_columns(count)),
+                    ..Scan::new()
+                }
+                .into(),
+            )),
+            on_table(TableCall::Scan(
+                Scan {
+                    columns: Some(names(count)),
+                    ..Scan::new()
+                }
+                .into(),
+            )),
             Request::Watch(table.clone(), Watch::Row(null_columns(count))),
         ]
     };
@@ -3756,9 +3872,9 @@ fn a_command_that_declares_more_columns_than_a_table_has_does_not_decode_by_the_
         ..Scan::new()
     };
     for call in [
-        TableCall::Insert(row),
-        TableCall::Get(key),
-        TableCall::Scan(names),
+        TableCall::Insert(row.into()),
+        TableCall::Get(key.into()),
+        TableCall::Scan(names.into()),
     ] {
         let bytes = encode_command(&Command {
             tab: 4,
@@ -3840,7 +3956,20 @@ fn the_bytes_of_the_codec_are_these() {
     let insert = Command {
         tab: 3,
         id: 300,
-        request: Request::Table(table, TableCall::Insert(row)),
+        request: Request::Table(table.clone(), TableCall::Insert(row.into())),
+    };
+    let page_row = PageRow::new()
+        .with("a", PageValue::Null)
+        .with("b", PageValue::Bool(true))
+        .with("c", PageValue::Number(-0.0))
+        .with("d", PageValue::BigInt(i64::MIN))
+        .with("e", PageValue::String("ñ".to_string()))
+        .with("f", PageValue::Bytes(vec![0, 255]))
+        .with("g", PageValue::Date(f64::NAN));
+    let page_insert = Command {
+        tab: 3,
+        id: 301,
+        request: Request::Table(table, TableCall::Insert(page_row)),
     };
     let reply = Message::Reply(Reply {
         tab: 1,
@@ -3861,12 +3990,14 @@ fn the_bytes_of_the_codec_are_these() {
     };
     assert_eq!(hex(encode_command(&open)), OPEN_BYTES);
     assert_eq!(hex(encode_command(&insert)), INSERT_BYTES);
+    assert_eq!(hex(encode_command(&page_insert)), PAGE_INSERT_BYTES);
     assert_eq!(hex(encode_message(&reply)), REPLY_BYTES);
     assert_eq!(hex(encode_message(&notice)), NOTICE_BYTES);
 }
 
 const OPEN_BYTES: &str = "010000000000000002000000000000000003616e611e0000fc00e1f5050500fc0000002001011e0001001e00fb580200012f01643c000200";
-const INSERT_BYTES: &str = "03000000000000002c010000000000000406726f6f6d2d610174020801610101016202000000000000008001630402c3b10164060200ff01650501016600016703fdffffffffffffffff01680707070707070707070707070707070707";
+const INSERT_BYTES: &str = "03000000000000002c010000000000000406726f6f6d2d610174020801610701010162070200000000000000800163070402c3b1016407060200ff01650705010166070001670703fdffffffffffffffff0168070707070707070707070707070707070707";
+const PAGE_INSERT_BYTES: &str = "03000000000000002d010000000000000406726f6f6d2d6101740207016100016201010163020000000000000080016403fdffffffffffffffff01650402c3b10166050200ff016706000000000000f87f";
 const REPLY_BYTES: &str = "000102010206726f6f6d2d61";
 const NOTICE_BYTES: &str = "0102010905616e61233706726f6f6d2d61";
 
@@ -3900,21 +4031,25 @@ fn a_length_beyond_what_a_command_holds_does_not_decode_and_reserves_nothing_of_
     let crab = "\u{1f980}xyz".as_bytes();
     let cases: [(Request, u8, &[u8]); 4] = [
         (
-            Request::Table(table.clone(), TableCall::Insert(row.clone())),
+            Request::Table(table.clone(), TableCall::Insert(row.clone().into())),
             3,
             &[0xab; 3],
         ),
         (
-            Request::Table(table.clone(), TableCall::Insert(text)),
+            Request::Table(table.clone(), TableCall::Insert(text.into())),
             7,
             crab,
         ),
         (
-            Request::Table(table.clone(), TableCall::Scan(columns)),
+            Request::Table(table.clone(), TableCall::Scan(columns.into())),
             1,
             &[3, b'q'],
         ),
-        (Request::Table(table, TableCall::Insert(row)), 1, &[4, b'b']),
+        (
+            Request::Table(table, TableCall::Insert(row.into())),
+            1,
+            &[4, b'b'],
+        ),
     ];
     for (request, len, marked) in cases {
         let command = Command {
@@ -4055,6 +4190,40 @@ fn every_column() -> Row {
         .collect()
 }
 
+/// A value of the page of each case, with one of each typed value among the typed ones.
+fn every_page_value() -> Vec<PageValue> {
+    let examples = vec![
+        PageValue::Null,
+        PageValue::Bool(true),
+        PageValue::Number(-0.5),
+        PageValue::BigInt(i64::MIN),
+        PageValue::String("ñ".to_string()),
+        PageValue::Bytes(vec![0, 255]),
+        PageValue::Date(-8.64e15),
+        PageValue::Typed(Value::Null),
+    ];
+    let mut examples = each(examples, |value| match value {
+        PageValue::Null => 0,
+        PageValue::Bool(_) => 1,
+        PageValue::Number(_) => 2,
+        PageValue::BigInt(_) => 3,
+        PageValue::String(_) => 4,
+        PageValue::Bytes(_) => 5,
+        PageValue::Date(_) => 6,
+        PageValue::Typed(_) => 7,
+    });
+    examples.extend(every_value().into_iter().skip(1).map(PageValue::Typed));
+    examples
+}
+
+/// A row of the page with a column of each value of the page.
+fn every_page_column() -> PageRow {
+    let values = every_page_value().into_iter().enumerate();
+    values
+        .map(|(column, value)| (format!("c{column}"), value))
+        .collect()
+}
+
 fn every_freshness() -> Vec<Freshness> {
     let examples = vec![Freshness::Live, Freshness::Periodic, Freshness::Manual];
     each(examples, |freshness| match freshness {
@@ -4152,11 +4321,11 @@ fn every_request() -> Vec<Request> {
     });
     room_calls.extend(every_freshness().into_iter().map(RoomCall::SetFreshness));
     let table_calls = vec![
-        TableCall::Get(key(1, "ana")),
-        TableCall::Scan(scans[0].clone()),
-        TableCall::Insert(every_column()),
-        TableCall::Update(key(1, "ana"), every_column()),
-        TableCall::Delete(key(1, "ana")),
+        TableCall::Get(key(1, "ana").into()),
+        TableCall::Scan(scans[0].clone().into()),
+        TableCall::Insert(every_page_column()),
+        TableCall::Update(key(1, "ana").into(), every_page_column()),
+        TableCall::Delete(key(1, "ana").into()),
     ];
     let table_calls = each(table_calls, |call| match call {
         TableCall::Get(_) => 0,
@@ -4165,7 +4334,10 @@ fn every_request() -> Vec<Request> {
         TableCall::Update(..) => 3,
         TableCall::Delete(_) => 4,
     });
-    let watches = vec![Watch::Row(key(1, "ana")), Watch::Rows(scans[1].clone())];
+    let watches = vec![
+        Watch::Row(key(1, "ana").into()),
+        Watch::Rows(scans[1].clone().into()),
+    ];
     let watches = each(watches, |watch| match watch {
         Watch::Row(_) => 0,
         Watch::Rows(_) => 1,
@@ -4175,8 +4347,8 @@ fn every_request() -> Vec<Request> {
         Request::ClientId,
         Request::Shutdown,
         Request::Room(room_id.clone(), RoomCall::Open),
-        Request::Table(table.clone(), TableCall::Get(key(1, "ana"))),
-        Request::Watch(table.clone(), Watch::Row(key(1, "ana"))),
+        Request::Table(table.clone(), TableCall::Get(key(1, "ana").into())),
+        Request::Watch(table.clone(), Watch::Row(key(1, "ana").into())),
         Request::Unwatch(11),
         Request::Confirm(12),
         Request::Token(13, Some("v1.token".to_string())),
@@ -4375,10 +4547,16 @@ fn every_message() -> Vec<Message> {
 
 /// The hash (BLAKE3) of the bytes of the examples of the codec, for each version of the protocol
 /// between the tabs, from the first: a change of the bytes is a version of its own.
-const VERSIONS: &[(u32, &str)] = &[(
-    1,
-    "20e7db188e97382ef927a23fba37142341232b07158b5c7e6310934b1ecac093",
-)];
+const VERSIONS: &[(u32, &str)] = &[
+    (
+        1,
+        "20e7db188e97382ef927a23fba37142341232b07158b5c7e6310934b1ecac093",
+    ),
+    (
+        2,
+        "edf69b84c2a0eb6d5be1ebcce9724537b79c116d6980222fc8418a5ac4fb72b3",
+    ),
+];
 
 #[test]
 fn the_version_of_the_protocol_between_the_tabs_names_the_bytes_of_the_codec() {
@@ -4399,4 +4577,258 @@ fn the_version_of_the_protocol_between_the_tabs_names_the_bytes_of_the_codec() {
     let (_, named) = VERSIONS[VERSIONS.len() - 1];
     let changed = "the bytes of the codec changed: a new version, with its hash";
     assert_eq!(hash, named, "{changed}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The values of a page
+
+/// Table `measures`, keyed by an int `id`, with a float `x` and a nullable timestamp `at`.
+fn measures_schema() -> Schema {
+    let measures = TableSchema::builder("measures")
+        .primary_key("id", DataType::Int)
+        .column("x", DataType::Float)
+        .nullable_column("at", DataType::Timestamp);
+    Schema::builder().table(measures).build()
+}
+
+/// A page with the room `room-m` of [`measures_schema`] open in [`TAB`].
+async fn measured(server: &TestServer, dir: &Path) -> (Page, RoomId) {
+    let room_id = server
+        .create_room_with("room-m", "measures", measures_schema())
+        .await;
+    let (mut page, _, _) = opened(server, dir).await;
+    open_room(&mut page, TAB, &room_id).await;
+    (page, room_id)
+}
+
+fn on_measures(room_id: &RoomId, call: TableCall) -> Request {
+    let table = Table {
+        room_id: room_id.clone(),
+        name: "measures".to_string(),
+    };
+    Request::Table(table, call)
+}
+
+/// The key of the page of the measure `id`, as a `number`.
+fn measure_key(id: f64) -> PageKey {
+    PageKey::new().with("id", PageValue::Number(id))
+}
+
+#[tokio::test]
+async fn the_values_of_a_page_are_resolved_against_the_schema_and_a_minus_zero_is_written_as_zero()
+{
+    let server = TestServer::new();
+    let dir = tempdir().unwrap();
+    let (mut page, room_id) = measured(&server, dir.path()).await;
+    let row = PageRow::new()
+        .with("id", PageValue::Number(1.0))
+        .with("x", PageValue::Number(-0.0))
+        .with("at", PageValue::Date(-8.64e15));
+    let written = page.call(TAB, on_measures(&room_id, TableCall::Insert(row)));
+    assert_eq!(written.await, Ok(Answer::Key(Key::new().with("id", 1))));
+    let read = page.call(TAB, on_measures(&room_id, TableCall::Get(measure_key(1.0))));
+    let Ok(Answer::Row(Some(read))) = read.await else {
+        panic!("no row");
+    };
+    let Some(Value::Float(x)) = read.get("x") else {
+        panic!("{read:?}");
+    };
+    assert_eq!(x.to_bits(), 0.0_f64.to_bits(), "-0 is written as 0");
+    assert_eq!(
+        read.get("at"),
+        Some(&Value::Timestamp(-8_640_000_000_000_000))
+    );
+    // The rows of a scan whose bounds are of the page, and an update and a delete of its keys.
+    let scan = PageScan {
+        start: Bound::Included(measure_key(1.0)),
+        end: Bound::Included(PageKey::new().with("id", PageValue::BigInt(1))),
+        ..Scan::new().into()
+    };
+    let scanned = page
+        .call(TAB, on_measures(&room_id, TableCall::Scan(scan)))
+        .await;
+    assert_eq!(scanned, Ok(Answer::Rows(vec![read])));
+    let changes = PageRow::new().with("x", PageValue::Number(2.5));
+    let update = TableCall::Update(measure_key(1.0), changes);
+    assert_eq!(
+        page.call(TAB, on_measures(&room_id, update)).await,
+        Ok(Answer::Done)
+    );
+    let delete = TableCall::Delete(PageKey::new().with("id", PageValue::BigInt(1)));
+    assert_eq!(
+        page.call(TAB, on_measures(&room_id, delete)).await,
+        Ok(Answer::Done)
+    );
+    // A value that its column does not take is `InvalidOperation`, which names the table and the
+    // column, and sends nothing.
+    for (column, value) in [
+        ("id", PageValue::Number(1.5)),
+        ("x", PageValue::BigInt(2)),
+        ("at", PageValue::Date(f64::NAN)),
+        ("x", PageValue::String("2".to_string())),
+    ] {
+        let row = PageRow::new()
+            .with("id", PageValue::Number(2.0))
+            .with("x", PageValue::Number(1.0))
+            .with(column, value);
+        let written = page
+            .call(TAB, on_measures(&room_id, TableCall::Insert(row)))
+            .await;
+        let Err(ClientError::InvalidOperation(message)) = written else {
+            panic!("{written:?}");
+        };
+        assert!(message.contains("'measures'"), "{message}");
+        assert!(message.contains(&format!("'{column}'")), "{message}");
+    }
+    let read = page.call(TAB, on_measures(&room_id, TableCall::Get(measure_key(2.0))));
+    assert_eq!(read.await, Ok(Answer::Row(None)));
+}
+
+/// The server adds the nullable string column `note` to `measures`, and writes the measure 9
+/// with it, which the replica takes with its next sync.
+async fn noted(server: &TestServer, room_id: &RoomId) {
+    let note = zemdb_core::ColumnDef::new("note", DataType::String).nullable(true);
+    let schema_id = zemdb_core::SchemaId::new("measures").unwrap();
+    let registry = &server.state.schema_registry;
+    registry
+        .add_column(&schema_id, "measures", note.clone())
+        .unwrap();
+    server
+        .state
+        .room_manager
+        .reload_schema_for_rooms(&schema_id)
+        .await;
+    let mut schema = measures_schema();
+    schema.add_column("measures", note).unwrap();
+    let row = RowBuilder::new()
+        .set("id", 9)
+        .set("x", 9.5)
+        .set("note", "n");
+    let insert = schema.to_operation_insert("measures", &row.build(), 1000);
+    server.commit_ops(room_id, [insert.unwrap()]).await;
+}
+
+#[tokio::test]
+async fn a_column_added_between_two_writes_resolves_the_second_with_the_schema_then() {
+    let server = TestServer::new();
+    let dir = tempdir().unwrap();
+    let (mut page, room_id) = measured(&server, dir.path()).await;
+    let row = || {
+        PageRow::new()
+            .with("id", PageValue::Number(3.0))
+            .with("x", PageValue::Number(3.5))
+            .with("note", PageValue::String("three".to_string()))
+    };
+    let written = page
+        .call(TAB, on_measures(&room_id, TableCall::Insert(row())))
+        .await;
+    let Err(ClientError::InvalidOperation(message)) = written else {
+        panic!("{written:?}");
+    };
+    assert!(
+        message.contains("'note'") && !message.contains("three"),
+        "{message}"
+    );
+    noted(&server, &room_id).await;
+    let synced = page.call(TAB, on_room(&room_id, RoomCall::Sync)).await;
+    assert_eq!(synced, Ok(Answer::Done));
+    let written = page
+        .call(TAB, on_measures(&room_id, TableCall::Insert(row())))
+        .await;
+    assert_eq!(written, Ok(Answer::Key(Key::new().with("id", 3))));
+    let read = page.call(TAB, on_measures(&room_id, TableCall::Get(measure_key(3.0))));
+    let Ok(Answer::Row(Some(read))) = read.await else {
+        panic!("no row");
+    };
+    assert_eq!(read.get("note"), Some(&Value::from("three")));
+}
+
+#[tokio::test]
+async fn a_watch_resolves_its_values_of_the_page_as_it_subscribes_and_goes_on_with_them() {
+    let server = TestServer::new();
+    let dir = tempdir().unwrap();
+    let (mut page, room_id) = measured(&server, dir.path()).await;
+    let table = Table {
+        room_id: room_id.clone(),
+        name: "measures".to_string(),
+    };
+    let watch = |what| Request::Watch(table.clone(), what);
+    // A value that its column does not take, or a column that the table lacks, is
+    // `InvalidOperation`, with no subscription.
+    let wrong = [
+        measure_key(0.5),
+        PageKey::new().with("nope", PageValue::Number(1.0)),
+    ];
+    for key in wrong {
+        let watched = page.call(TAB, watch(Watch::Row(key))).await;
+        assert!(
+            matches!(watched, Err(ClientError::InvalidOperation(_))),
+            "{watched:?}"
+        );
+    }
+    assert_eq!(status_of(&mut page, &room_id).await.watches, 0);
+    let scan = PageScan {
+        start: Bound::Excluded(PageKey::new().with("id", PageValue::BigInt(4))),
+        ..Scan::new().into()
+    };
+    let one = subscription(page.call(TAB, watch(Watch::Row(measure_key(5.0)))).await);
+    assert_eq!(page.notice().await, value_of(TAB, one, Answer::Row(None)));
+    let many = subscription(page.call(TAB, watch(Watch::Rows(scan))).await);
+    assert_eq!(
+        page.notice().await,
+        value_of(TAB, many, Answer::Rows(vec![]))
+    );
+    for subscription in [one, many] {
+        confirm(&mut page, TAB, subscription).await;
+    }
+    let row = PageRow::new()
+        .with("id", PageValue::Number(5.0))
+        .with("x", PageValue::Number(0.25));
+    let written = page
+        .call(TAB, on_measures(&room_id, TableCall::Insert(row)))
+        .await;
+    assert!(written.is_ok(), "{written:?}");
+    let five = Row::new()
+        .with("id", 5)
+        .with("x", 0.25)
+        .with("at", Value::Null);
+    let mut values = vec![page.notice().await, page.notice().await];
+    values.sort_by_key(|notice| format!("{notice:?}"));
+    let mut expected = vec![
+        value_of(TAB, one, Answer::Row(Some(five.clone()))),
+        value_of(TAB, many, Answer::Rows(vec![five.clone()])),
+    ];
+    expected.sort_by_key(|notice| format!("{notice:?}"));
+    assert_eq!(values, expected);
+    for subscription in [one, many] {
+        confirm(&mut page, TAB, subscription).await;
+    }
+    // A column added: the subscriptions read again with the values they resolved to.
+    noted(&server, &room_id).await;
+    let synced = page.call(TAB, on_room(&room_id, RoomCall::Sync)).await;
+    assert_eq!(synced, Ok(Answer::Done));
+    let five = five.with("note", Value::Null);
+    let nine = Row::new()
+        .with("id", 9)
+        .with("x", 9.5)
+        .with("at", Value::Null)
+        .with("note", "n");
+    // Each value, confirmed, until the last ones: the column, and then the measure 9.
+    let (mut last_one, mut last_many) = (None, None);
+    while last_one.is_none() || last_many != Some(Answer::Rows(vec![five.clone(), nine.clone()])) {
+        let Notice::Value {
+            tab: TAB,
+            subscription,
+            value: Ok(value),
+        } = page.notice().await
+        else {
+            panic!("not a value");
+        };
+        match subscription == one {
+            true => last_one = Some(value),
+            false => last_many = Some(value),
+        }
+        confirm(&mut page, TAB, subscription).await;
+    }
+    assert_eq!(last_one, Some(Answer::Row(Some(five))));
 }

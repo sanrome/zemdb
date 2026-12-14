@@ -104,7 +104,7 @@ pub(crate) async fn queued_within(lock: &str, waiting: usize, wait_ms: f64) -> R
 
 /// The row `row`, read by `tab` in `room_id`.
 async fn read(tab: &Sdk, room_id: &RoomId, row: i64) -> Result<Answer, JsError> {
-    tab.ok(on_users(room_id, TableCall::Get(user_key(row))))
+    tab.ok(on_users(room_id, TableCall::Get(user_key(row).into())))
         .await
 }
 
@@ -143,7 +143,7 @@ async fn handover(run: &str) -> Result<(), JsError> {
     opened(&leader, config(run, name, "/", false)).await?;
     leader.ok(on_room(&room_id, RoomCall::Open)).await?;
     leader
-        .ok(on_users(&room_id, TableCall::Insert(user(1))))
+        .ok(on_users(&room_id, TableCall::Insert(user(1).into())))
         .await?;
     let (_, first, _) = directory.announced().await?;
     // The first follower panics once it leads: its page does not terminate it.
@@ -158,7 +158,7 @@ async fn handover(run: &str) -> Result<(), JsError> {
     let (second, third) = (&tabs[1], &tabs[2]);
     let mut watching = Vec::new();
     for (tab, row) in [(second, 10), (third, 11)] {
-        let subscription = watched(tab, users(&room_id), Watch::Row(user_key(row))).await?;
+        let subscription = watched(tab, users(&room_id), Watch::Row(user_key(row).into())).await?;
         value_is(tab, subscription, None).await?;
         watching.push(subscription);
     }
@@ -169,7 +169,7 @@ async fn handover(run: &str) -> Result<(), JsError> {
     let led = now()? - gone;
     for ((tab, row), subscription) in [(second, 10), (third, 11)].into_iter().zip(&watching) {
         reads(tab, &room_id, 1, true).await?;
-        tab.ok(on_users(&room_id, TableCall::Insert(user(row))))
+        tab.ok(on_users(&room_id, TableCall::Insert(user(row).into())))
             .await?;
         value_is(tab, *subscription, Some(row)).await?;
     }
@@ -183,7 +183,7 @@ async fn handover(run: &str) -> Result<(), JsError> {
     // Each deletes the row of the other, whose `watch` gives it.
     for (tab, row) in [(third, 10), (second, 11)] {
         reads(tab, &room_id, row, true).await?;
-        tab.ok(on_users(&room_id, TableCall::Delete(user_key(row))))
+        tab.ok(on_users(&room_id, TableCall::Delete(user_key(row).into())))
             .await?;
     }
     value_is(second, watching[0], None).await?;
@@ -192,10 +192,10 @@ async fn handover(run: &str) -> Result<(), JsError> {
     second.ok(Request::Shutdown).await?;
     directory.led(&[first, next, after]).await?;
     third
-        .ok(on_users(&room_id, TableCall::Insert(user(11))))
+        .ok(on_users(&room_id, TableCall::Insert(user(11).into())))
         .await?;
     value_is(third, watching[1], Some(11)).await?;
-    let rows = third.ok(on_users(&room_id, TableCall::Scan(Scan::new())));
+    let rows = third.ok(on_users(&room_id, TableCall::Scan(Scan::new().into())));
     let rows = ids(&rows.await?)?;
     check(rows == [1, 11], || {
         format!("the last leader scans {rows:?}")
@@ -254,7 +254,7 @@ async fn handover_write(run: &str) -> Result<(), JsError> {
         tab.ok(on_room(&room_id, RoomCall::Open)).await?;
     }
 
-    let write = writer.send(on_users(&room_id, TableCall::Insert(user(5))))?;
+    let write = writer.send(on_users(&room_id, TableCall::Insert(user(5).into())))?;
     until("the via takes the write", || async {
         Ok(mutations(&id).await?.len() == 1)
     })
@@ -279,7 +279,7 @@ async fn handover_write(run: &str) -> Result<(), JsError> {
     let to_next = Listener::new(&tab_name(&second))?;
     next.busy(BUSY_MS).await?;
     let sent = to_next.count();
-    let write = writer.send(on_users(&room_id, TableCall::Insert(user(6))))?;
+    let write = writer.send(on_users(&room_id, TableCall::Insert(user(6).into())))?;
     until("the follower sends the busy leader its write", || async {
         Ok(to_next.count() > sent)
     })
@@ -296,7 +296,7 @@ async fn handover_write(run: &str) -> Result<(), JsError> {
     // Busy again, the next leader goes away with a write of the follower that it never ran.
     next.busy(BUSY_MS).await?;
     let sent = to_next.count();
-    let write = writer.send(on_users(&room_id, TableCall::Insert(user(7))))?;
+    let write = writer.send(on_users(&room_id, TableCall::Insert(user(7).into())))?;
     until("the follower sends the busy leader its write", || async {
         Ok(to_next.count() > sent)
     })
@@ -354,7 +354,7 @@ async fn handover_key(run: &str) -> Result<(), JsError> {
     queued(&lock, 2).await?;
     follower.ok(on_room(&room_id, RoomCall::Open)).await?;
     let table = secrets(&room_id);
-    let subscription = watched(&follower, table.clone(), Watch::Row(key(2))).await?;
+    let subscription = watched(&follower, table.clone(), Watch::Row(key(2).into())).await?;
     let none = next_value(&follower, subscription).await?;
     check(none == Ok(Answer::Row(None)), || {
         format!("the first value of the encrypted row is {none:?}")
@@ -369,7 +369,7 @@ async fn handover_key(run: &str) -> Result<(), JsError> {
     .await?;
     let secret = |id: i64, text: &str| row(id, "a secret", &[("text", Value::from(text))]);
     let one = secret(1, &sealed("one"));
-    let insert = |written: &Row| Request::Table(table.clone(), TableCall::Insert(written.clone()));
+    let insert = |written: &Row| Request::Table(table.clone(), TableCall::Insert(written.clone().into()));
     let writing = follower.send(insert(&one))?;
     let keying = follower.send_with(Request::Key(room_id.clone()), &after)?;
     let (_, _, written) = follower.reply(writing).await?;
@@ -381,7 +381,7 @@ async fn handover_key(run: &str) -> Result<(), JsError> {
         format!("the new key gave {keyed:?}")
     })?;
     directory.led(&[first]).await?;
-    let get = || Request::Table(table.clone(), TableCall::Get(key(1)));
+    let get = || Request::Table(table.clone(), TableCall::Get(key(1).into()));
     let with_new = follower.call(get()).await?;
     check(matches!(with_new, Err(ClientError::Decryption(_))), || {
         format!("with the new key, the row reads {with_new:?}")
@@ -433,7 +433,7 @@ async fn open_fails(run: &str) -> Result<(), JsError> {
     opened(&leader, config(run, name, "/", false)).await?;
     leader.ok(on_room(&room_id, RoomCall::Open)).await?;
     leader
-        .ok(on_users(&room_id, TableCall::Insert(user(1))))
+        .ok(on_users(&room_id, TableCall::Insert(user(1).into())))
         .await?;
     let (_, first, _) = announcements.announced().await?;
     let waiting = queue_lock(&lock)?;
@@ -447,7 +447,7 @@ async fn open_fails(run: &str) -> Result<(), JsError> {
         tabs.push(tab);
     }
     let (failing, next) = (&tabs[0], &tabs[1]);
-    let subscription = watched(failing, users(&room_id), Watch::Row(user_key(1))).await?;
+    let subscription = watched(failing, users(&room_id), Watch::Row(user_key(1).into())).await?;
     value_is(failing, subscription, Some(1)).await?;
 
     drop(leader);
@@ -460,7 +460,7 @@ async fn open_fails(run: &str) -> Result<(), JsError> {
         })?;
         sleep(5).await?;
     }
-    let command = failing.send(on_users(&room_id, TableCall::Get(user_key(1))))?;
+    let command = failing.send(on_users(&room_id, TableCall::Get(user_key(1).into())))?;
     held.release().await?;
     let (_, _, refused) = failing.reply(command).await?;
     let_go("client.lock")?;
@@ -480,7 +480,7 @@ async fn open_fails(run: &str) -> Result<(), JsError> {
     )?;
     announcements.led(&[first]).await?;
     reads(next, &room_id, 1, true).await?;
-    next.ok(on_users(&room_id, TableCall::Insert(user(2))))
+    next.ok(on_users(&room_id, TableCall::Insert(user(2).into())))
         .await?;
     queued(&lock, 0).await?;
     // Its client did not open; a new `Open` of its page follows the tab that leads.
@@ -514,7 +514,7 @@ async fn page_lead(run: &str) -> Result<(), JsError> {
     opened(&leader, config(run, PAGE, "/", false)).await?;
     leader.ok(on_room(&room_id, RoomCall::Open)).await?;
     leader
-        .ok(on_users(&room_id, TableCall::Insert(user(1))))
+        .ok(on_users(&room_id, TableCall::Insert(user(1).into())))
         .await?;
     keep("leader", leader, 0);
     Ok(())
@@ -534,7 +534,7 @@ async fn page_follow(run: &str) -> Result<(), JsError> {
     queued(&lock_name(run, PAGE), 1).await?;
     follower.ok(on_room(&room_id, RoomCall::Open)).await?;
     reads(&follower, &room_id, 1, true).await?;
-    let subscription = watched(&follower, users(&room_id), Watch::Row(user_key(2))).await?;
+    let subscription = watched(&follower, users(&room_id), Watch::Row(user_key(2).into())).await?;
     value_is(&follower, subscription, None).await?;
     keep("follower", follower, subscription);
     Ok(())
@@ -554,7 +554,7 @@ async fn page_reloaded(run: &str) -> Result<(), JsError> {
     queued(&lock_name(run, PAGE), 1).await?;
     tab.ok(on_room(&room_id, RoomCall::Open)).await?;
     reads(&tab, &room_id, 1, true).await?;
-    tab.ok(on_users(&room_id, TableCall::Insert(user(2))))
+    tab.ok(on_users(&room_id, TableCall::Insert(user(2).into())))
         .await?;
     keep("reloaded", tab, 0);
     Ok(())
@@ -603,9 +603,9 @@ async fn page_closed(run: &str) -> Result<(), JsError> {
     // after it goes to no other.
     queued(&lock, 0).await?;
     reads(&tab, &room_id, 2, true).await?;
-    tab.ok(on_users(&room_id, TableCall::Insert(user(3))))
+    tab.ok(on_users(&room_id, TableCall::Insert(user(3).into())))
         .await?;
-    let rows = tab.ok(on_users(&room_id, TableCall::Scan(Scan::new())));
+    let rows = tab.ok(on_users(&room_id, TableCall::Scan(Scan::new().into())));
     let rows = ids(&rows.await?)?;
     check(rows == [1, 2, 3], || format!("the last tab scans {rows:?}"))?;
     tab.ok(Request::Shutdown).await?;
@@ -712,7 +712,7 @@ async fn waits_frozen(run: &str) -> Result<(), JsError> {
         follower.ok(on_room(room_id, RoomCall::Open)).await?;
     }
     lifecycle("frozen").await?;
-    let write = follower.send(on_users(&first, TableCall::Insert(user(1))))?;
+    let write = follower.send(on_users(&first, TableCall::Insert(user(1).into())))?;
     sleep(1000).await?;
     let waited = !follower.replied(write) && mutations(&id).await?.is_empty();
     lifecycle("active").await?;
@@ -757,7 +757,7 @@ async fn handover_frozen(run: &str) -> Result<(), JsError> {
     let lock = lock_name(run, FROZEN);
     let directory = Listener::new(&lock)?;
     let (follower, _) = kept("follower")?;
-    let write = follower.send(on_users(&second, TableCall::Insert(user(2))))?;
+    let write = follower.send(on_users(&second, TableCall::Insert(user(2).into())))?;
     until("the via takes the write", || async {
         Ok(mutations(&id).await?.len() == 2)
     })
@@ -781,7 +781,7 @@ async fn handover_frozen(run: &str) -> Result<(), JsError> {
     })?;
     reads(&follower, &first, 1, true).await?;
     follower
-        .ok(on_users(&first, TableCall::Insert(user(3))))
+        .ok(on_users(&first, TableCall::Insert(user(3).into())))
         .await?;
     queued(&lock, 0).await?;
     follower.ok(Request::Shutdown).await?;
