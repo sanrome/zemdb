@@ -179,21 +179,24 @@ impl Reader {
 
     /// The bytes of `array`, taken.
     fn bytes(&mut self, array: &Uint8Array) -> Result<Vec<u8>, ClientError> {
+        let length = array.byte_length();
+        self.take(length as usize)?;
         if !self.copies {
-            self.take(array.byte_length() as usize)?;
             return Ok(Vec::new());
         }
-        Ok(array.to_vec())
+        // No more than what was measured, also of a view whose length follows its buffer.
+        Ok(array.subarray(0, length).to_vec())
     }
 
     /// `value`, a string that names something (`what`): `Config` if it is not one, or if it has
     /// a lone surrogate, as it would name something else.
-    fn name(&mut self, value: &JsValue, what: &str) -> Result<String, ClientError> {
-        let string = value.dyn_ref::<JsString>().filter(|_| value.is_string());
-        let not = || config(format!("The {what} is not a string"));
-        match self.text(string.ok_or_else(not)?)? {
+    fn name(&mut self, value: &JsValue, what: &dyn Fn() -> String) -> Result<String, ClientError> {
+        let Some(string) = value.dyn_ref::<JsString>().filter(|_| value.is_string()) else {
+            return Err(config(format!("The {} is not a string", what())));
+        };
+        match self.text(string)? {
             Text::Valid(name) => Ok(name),
-            Text::Lone => Err(config(format!("The {what} has a lone surrogate"))),
+            Text::Lone => Err(config(format!("The {} has a lone surrogate", what()))),
         }
     }
 
@@ -232,7 +235,9 @@ impl Reader {
             "token" => {
                 let request = number(&needed(message, "request")?, "request")?;
                 let token = field(message, "token").filter(|token| !token.is_null());
-                let token = token.map(|token| self.name(&token, "token")).transpose()?;
+                let token = token
+                    .map(|token| self.name(&token, &|| "token".into()))
+                    .transpose()?;
                 Request::Token(request, token)
             }
             call => self.table_call(message, call)?,
@@ -265,12 +270,12 @@ impl Reader {
         }
         let room_id = self.room_id(message)?;
         let named = needed(message, "table")?;
-        let name = self.name(&named, "table")?;
+        let name = self.name(&named, &|| "table".into())?;
         let table = Table { room_id, name };
         let key = |reader: &mut Self| reader.key(&needed(message, "key")?, &named);
         let row = |reader: &mut Self, name| reader.row(&needed(message, name)?, &named);
         let scan = match field(message, "scan") {
-            Some(scan) if call.contains("can") => self.scan(&scan, &named)?,
+            Some(scan) if matches!(call, "scan" | "watchScan") => self.scan(&scan, &named)?,
             _ => PageScan::from(crate::Scan::new()),
         };
         let call = match call {
@@ -287,7 +292,7 @@ impl Reader {
 
     /// The `roomId` of `message`: `Config` if it is not the id of a room.
     fn room_id(&mut self, message: &JsValue) -> Result<RoomId, ClientError> {
-        let id = self.name(&needed(message, "roomId")?, "id of the room")?;
+        let id = self.name(&needed(message, "roomId")?, &|| "id of the room".into())?;
         // Nothing is copied while the reader measures: any valid id stands for it.
         let id = if self.copies { id } else { "_".to_string() };
         RoomId::new(id).map_err(|err| config(err.to_string()))
@@ -300,15 +305,15 @@ impl Reader {
         object: &JsValue,
         table: &JsValue,
     ) -> Result<Vec<(String, PageValue)>, ClientError> {
-        let named = named(table);
-        if !object.is_object() || Array::is_array(object) {
-            return Err(config(format!(
-                "A row of the table '{named}' is not an object"
-            )));
+        if !plain(object) {
+            let why = format!("A row of the table '{}' is not an object", named(table));
+            return Err(config(why));
         }
+        // Every property counts, also one whose value is `undefined`.
         let names = Object::keys(object.unchecked_ref::<Object>());
         if names.length() as usize > MAX_COLUMNS {
-            let why = format!("A row of the table '{named}' has more than {MAX_COLUMNS} columns");
+            let table = named(table);
+            let why = format!("A row of the table '{table}' has more than {MAX_COLUMNS} columns");
             return Err(config(why));
         }
         let mut columns = Vec::new();
@@ -317,7 +322,7 @@ impl Reader {
             if value.is_undefined() {
                 continue;
             }
-            let column = self.name(&name, &format!("name of a column of the table '{named}'"))?;
+            let column = self.name(&name, &|| column_of(table))?;
             let value = self.value(&value, table, &name)?;
             columns.push((column, value));
         }
@@ -376,7 +381,7 @@ impl Reader {
 
     /// The scan of `object`, of the table `table`.
     fn scan(&mut self, object: &JsValue, table: &JsValue) -> Result<PageScan, ClientError> {
-        if !object.is_object() {
+        if !plain(object) {
             let table = named(table);
             return Err(config(format!(
                 "A scan of the table '{table}' is not an object"
@@ -416,7 +421,7 @@ impl Reader {
         let Some(bound) = field(object, name) else {
             return Ok(Bound::Unbounded);
         };
-        if !bound.is_object() {
+        if !plain(&bound) {
             return Err(config(format!("The '{name}' of a scan is not an object")));
         }
         let key = self.key(&needed(&bound, "key")?, table)?;
@@ -428,27 +433,31 @@ impl Reader {
 
     /// The names of the columns of a scan, `array`.
     fn names(&mut self, array: &JsValue, table: &JsValue) -> Result<Vec<String>, ClientError> {
-        let table = named(table);
-        let not = || {
-            config(format!(
-                "The columns of a scan of '{table}' are not an array"
-            ))
+        let Some(array) = array.dyn_ref::<Array>() else {
+            let why = format!(
+                "The columns of a scan of '{}' are not an array",
+                named(table)
+            );
+            return Err(config(why));
         };
-        let array = array.dyn_ref::<Array>().ok_or_else(not)?;
         if array.length() as usize > MAX_COLUMNS {
+            let table = named(table);
             let why = format!("A scan of '{table}' names more than {MAX_COLUMNS} columns");
             return Err(config(why));
         }
-        let what = format!("name of a column of the table '{table}'");
-        array.iter().map(|name| self.name(&name, &what)).collect()
+        array
+            .iter()
+            .map(|name| self.name(&name, &|| column_of(table)))
+            .collect()
     }
 
     /// The configuration of the `options` of an `open`, and the mode of its page.
     fn options(&mut self, options: &JsValue) -> Result<(DispatchConfig, Int64), ClientError> {
-        if !options.is_object() {
+        if !plain(options) {
             return Err(config("The options are not an object".to_string()));
         }
-        let text = |reader: &mut Self, name| reader.name(&needed(options, name)?, name);
+        let text =
+            |reader: &mut Self, name: &str| reader.name(&needed(options, name)?, &|| name.into());
         let (server, person) = (text(self, "server")?, text(self, "person")?);
         let directory = text(self, "directory")?;
         let mut dispatch = DispatchConfig::new(&person, &server, &directory);
@@ -489,6 +498,21 @@ impl Reader {
         };
         Ok((dispatch, int64))
     }
+}
+
+/// Whether `value` is a plain object, as a row, a key, a scan or the options are: of the
+/// prototype of the objects, or of none. An array, a `Date` or a `Map` is not.
+fn plain(value: &JsValue) -> bool {
+    if !value.is_object() {
+        return false;
+    }
+    let prototype = Object::get_prototype_of(value);
+    prototype.is_null() || prototype == Object::get_prototype_of(&Object::new())
+}
+
+/// What names a column of the table `table` (the string of its name), for an error.
+fn column_of(table: &JsValue) -> String {
+    format!("name of a column of the table '{}'", named(table))
 }
 
 /// The text of `name`, the string of a name that the reader measured and checked: for an error.

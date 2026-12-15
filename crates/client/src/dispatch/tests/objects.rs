@@ -470,10 +470,30 @@ fn a_message_with_an_id_that_does_not_convert_is_config_for_its_id() {
         "{ id: 7, type: 'confirm', subscription: '1' }",
         "{ id: 7, type: 'token', request: 1, token: 4 }",
         "{ id: 7, type: 'setKey', roomId: 'r' }",
+        // A row, a key, a scan, a bound or the options that are not a plain object.
+        "{ id: 7, type: 'insert', roomId: 'r', table: 't', row: new Date() }",
+        "{ id: 7, type: 'insert', roomId: 'r', table: 't', row: new Map([['k', 1]]) }",
+        "{ id: 7, type: 'insert', roomId: 'r', table: 't', row: new Uint8Array(2) }",
+        "{ id: 7, type: 'get', roomId: 'r', table: 't', key: [] }",
+        "{ id: 7, type: 'scan', roomId: 'r', table: 't', scan: [] }",
+        "{ id: 7, type: 'scan', roomId: 'r', table: 't', scan: { from: new Date() } }",
+        "{ id: 7, type: 'open', options: [] }",
     ] {
         let err = refused(source);
         assert!(is_config(&err), "{source}: {err:?}");
     }
+}
+
+#[wasm_bindgen_test]
+fn a_row_without_a_prototype_is_a_plain_object() {
+    let read = command(
+        "{ id: 1, type: 'insert', roomId: 'r', table: 't', row: Object.assign(Object.create(null), { k: 1 }) }",
+    );
+    let row = PageRow::new().with("k", PageValue::Number(1.0));
+    assert_eq!(
+        read.command.request,
+        Request::Table(table(), TableCall::Insert(row))
+    );
 }
 
 #[wasm_bindgen_test]
@@ -615,7 +635,13 @@ fn the_limit_is_in_bytes_of_utf_8() {
     let (read, grown) = read_growth(&insert_of(&past));
     assert!(matches!(read, Err(ClientError::Config(_))), "not Config");
     assert!(grown <= 1 << 20, "the memory grew {grown} bytes");
-    // A pair of surrogates is 4 bytes, and the name of a column is measured too.
+    // A pair of surrogates is 4 bytes, and the name of a column is measured too: as long as the
+    // limit, and a byte more.
+    let message = js(&format!(
+        "{{ id: 7, type: 'insert', roomId: 'r', table: 't', row: {{ ['😀']: 'a'.repeat({}) }} }}",
+        MAX_COMMAND_BYTES - 6
+    ));
+    assert!(read_growth(&message).0.is_ok());
     let message = js(&format!(
         "{{ id: 7, type: 'insert', roomId: 'r', table: 't', row: {{ ['😀']: 'a'.repeat({}) }} }}",
         MAX_COMMAND_BYTES - 5
@@ -643,6 +669,10 @@ fn a_row_a_key_or_the_columns_of_a_scan_past_the_columns_of_a_table_are_config()
         js(&format!("{{ id: 7, type: 'insert', roomId: 'r', table: 't', row: {} }}", fill(max + 1))),
         js(&format!("{{ id: 7, type: 'get', roomId: 'r', table: 't', key: {} }}", fill(max + 1))),
         js(&format!(
+            "{{ id: 7, type: 'scan', roomId: 'r', table: 't', scan: {{ to: {{ key: {} }} }} }}",
+            fill(max + 1)
+        )),
+        js(&format!(
             "{{ id: 7, type: 'scan', roomId: 'r', table: 't', scan: {{ columns: Array.from({{ length: {} }}, (_, i) => 'c' + i) }} }}",
             max + 1
         )),
@@ -663,4 +693,25 @@ fn a_message_reads_into_a_command_of_the_tab_of_the_page() {
         panic!("an insert");
     };
     assert_eq!(row.get("k"), Some(&PageValue::BigInt(1)));
+}
+
+#[wasm_bindgen_test]
+fn the_name_of_a_table_is_copied_once_whatever_its_columns() {
+    // A name of 1 MiB, with as many columns as a table has: copied once, by the second reading.
+    let mib = 1 << 20;
+    let full = format!(
+        "{{ id: 1, type: 'insert', roomId: 'r', table: 'x'.repeat({mib}),
+           row: Object.fromEntries(Array.from({{ length: {MAX_COLUMNS} }}, (_, i) => ['c' + i, i])) }}"
+    );
+    let (read, grown) = read_growth(&js(&full));
+    assert!(read.is_ok());
+    assert!(grown <= 24 << 20, "the memory grew {grown} bytes");
+    // A name as long as almost the limit, with a value past it: nothing copied.
+    let past = format!(
+        "{{ id: 7, type: 'insert', roomId: 'r', table: 'x'.repeat({}), row: {{ c: 'ab' }} }}",
+        MAX_COMMAND_BYTES - 3
+    );
+    let (read, grown) = read_growth(&js(&past));
+    assert!(matches!(read, Err(ClientError::Config(_))), "not Config");
+    assert!(grown <= 1 << 20, "the memory grew {grown} bytes");
 }

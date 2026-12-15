@@ -109,8 +109,9 @@ jobs:
       # harness, and from the root those of the storage (its layer over the OPFS) and of the client
       # (its runtime in the browser), with the wasm-bindgen-test-runner installed above, which
       # .cargo/config.toml names. The runner cuts a whole suite at 20 s unless
-      # WASM_BINDGEN_TEST_TIMEOUT says otherwise, and that of the client takes some 16 s, most of
-      # it the fixed waits of its tests.
+      # WASM_BINDGEN_TEST_TIMEOUT says otherwise. That of the client takes some 46 s: the fixed
+      # waits of its tests, and those of the codec of objects, which scan strings of up to 32 MiB
+      # one UTF-16 unit at a time, as the codec measures them; hence its 180 s.
       - run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test -p zemdb-browser-steps --target wasm32-unknown-unknown
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 60
@@ -121,7 +122,7 @@ jobs:
       - run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test --target wasm32-unknown-unknown -p zemdb-client --no-default-features --features wasm --lib
         working-directory: .
         env:
-          WASM_BINDGEN_TEST_TIMEOUT: 60
+          WASM_BINDGEN_TEST_TIMEOUT: 180
 
   package:
     name: Package (Chromium and Firefox)
