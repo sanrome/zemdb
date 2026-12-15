@@ -10,6 +10,8 @@
 
 mod codec;
 mod command;
+#[cfg(target_arch = "wasm32")]
+mod objects;
 mod page;
 mod subscription;
 mod tabs;
@@ -34,6 +36,8 @@ pub use command::{
     Answer, Command, DispatchConfig, Message, Notice, Reply, Request, RoomCall, Table, TableCall,
     Watch,
 };
+#[cfg(target_arch = "wasm32")]
+pub use objects::{read_object, Int64, Read, PAGE_TAB};
 pub use page::{PageKey, PageRow, PageScan, PageValue};
 pub use tabs::{
     decode_tab_message, encode_tab_message, tab_message_reads, tab_name, Body, Channel, Channels,
