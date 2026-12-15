@@ -586,6 +586,10 @@ fn a_command_as_long_as_the_limit_reads_and_a_byte_more_is_config_without_a_copy
         )),
         insert_of(&format!("new Uint8Array({})", left + 1)),
         insert_of("'a'.repeat(2 ** 28)"),
+        // The name of a command or of a mode is a word: a long one is not copied.
+        js("{ id: 7, type: 'a'.repeat(2 ** 25) }"),
+        js("{ id: 7, type: 'setFreshness', roomId: 'r', freshness: 'a'.repeat(2 ** 25) }"),
+        js("{ id: 7, type: 'open', options: { server: 's', person: 'p', directory: 'd', int64: 'a'.repeat(2 ** 25) } }"),
     ] {
         let (read, grown) = read_growth(&message);
         assert!(matches!(read, Err(ClientError::Config(_))), "not Config");
