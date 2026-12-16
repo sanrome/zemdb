@@ -27,7 +27,6 @@ export class Watch<V> {
   readonly #channel: Channel;
   /** The subscription, once the Worker gave it; `undefined` if it gave an error. */
   readonly #subscribed: Promise<number | undefined>;
-  #subscription: number | undefined;
   #closed: Promise<void> | undefined;
 
   /** @internal By `Table.watch` and `Table.watchScan`. */
@@ -39,10 +38,7 @@ export class Watch<V> {
       ended: () => this.#end(),
     };
     this.#subscribed = channel.subscribe(type, fields, sink).then(
-      (subscription) => {
-        this.#subscription = subscription;
-        return subscription;
-      },
+      (subscription) => subscription,
       (error: ZemdbError) => {
         this.#error(error);
         return undefined;
@@ -52,6 +48,10 @@ export class Watch<V> {
 
   /** Tells `callback` each time the state changes: what stops telling it. */
   readonly subscribe = (callback: () => void): (() => void) => {
+    if (this.#snapshot.status === 'ended') {
+      // It changes no more.
+      return () => undefined;
+    }
     const own = (): void => callback();
     this.#callbacks.add(own);
     return () => {
@@ -72,8 +72,7 @@ export class Watch<V> {
         return;
       }
       this.#end();
-      // Without waiting, once the Worker gave it: what is in the queue of the page is not taken.
-      const subscription = this.#subscription ?? (await this.#subscribed);
+      const subscription = await this.#subscribed;
       if (subscription !== undefined) {
         await this.#channel.unsubscribe(subscription).catch(() => undefined);
       }
@@ -95,13 +94,19 @@ export class Watch<V> {
     this.#callbacks.clear();
   }
 
-  /** Changes the state, unless it ended, and tells each subscriber, also after one that throws. */
+  /**
+   * Changes the state, unless it ended, and tells each subscriber, also after one that throws, but
+   * one that subscribed or left meanwhile (a close from a notice lets every one go).
+   */
   #set(snapshot: WatchSnapshot<V>): void {
     if (this.#snapshot.status === 'ended') {
       return;
     }
     this.#snapshot = Object.freeze(snapshot);
     for (const callback of [...this.#callbacks]) {
+      if (!this.#callbacks.has(callback)) {
+        continue;
+      }
       try {
         callback();
       } catch (error) {

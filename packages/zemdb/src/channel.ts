@@ -106,7 +106,7 @@ export class Channel {
   /**
    * Terminates the Worker, whose messages no longer reach the page, also those already in its
    * queue: each call in flight fails, a write or a discard with `OutcomeUnknown`, the rest with
-   * `Terminated`, and each subscription ends.
+   * `Terminated`, and each subscription ends, also one whose reply did not come.
    */
   end(): void {
     const worker = this.#worker;
@@ -118,7 +118,8 @@ export class Channel {
     worker.terminate();
     const pending = [...this.#pending.values()];
     this.#pending.clear();
-    for (const { reject, writes } of pending) {
+    for (const { reject, writes, sink } of pending) {
+      sink?.ended();
       reject(writes ? outcomeUnknown() : terminated());
     }
     const sinks = [...this.#subscriptions.values()];
@@ -152,15 +153,13 @@ export class Channel {
     } else if (message.type === 'value') {
       const notice = data as { subscription: number; value?: unknown; error?: PostedError };
       const sink = this.#subscriptions.get(notice.subscription);
-      if (sink === undefined) {
-        return;
-      }
       if (notice.error !== undefined) {
-        sink.error(posted(notice.error));
+        sink?.error(posted(notice.error));
       } else {
-        sink.value(notice.value);
+        sink?.value(notice.value);
       }
-      // Kept: the Worker may post the next one. Its reply says nothing.
+      // Kept, or of a subscription that the page let go: the Worker may post the next one, or its
+      // end, which may wait for it. Its reply says nothing.
       this.call('confirm', { subscription: notice.subscription }).catch(() => undefined);
     } else if (message.type === 'ended') {
       const { subscription } = data as { subscription: number };

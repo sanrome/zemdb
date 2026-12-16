@@ -152,9 +152,9 @@ function until(watch, wanted, what) {
   }), what);
 }
 
-// A Worker of the package that counts, as it sees them, the values that it posts and the confirms
-// that the page posts: `twice` counts a value of a subscription that came before the confirm of
-// the one before.
+// A Worker of the package that counts the values that it posts and the confirms that the page
+// posts, each of which it holds back a moment: `twice` counts a value of a subscription that came
+// before the confirm of the one before reached the Worker.
 function counted(flight) {
   const worker = new Worker('/dist/worker.js', { type: 'module' });
   const unconfirmed = new Set();
@@ -167,11 +167,15 @@ function counted(flight) {
   });
   const post = worker.postMessage.bind(worker);
   worker.postMessage = (message, ...rest) => {
-    if (message?.type === 'confirm') {
-      flight.confirms += 1;
-      unconfirmed.delete(message.subscription);
+    if (message?.type !== 'confirm') {
+      post(message, ...rest);
+      return;
     }
-    post(message, ...rest);
+    flight.confirms += 1;
+    setTimeout(() => {
+      unconfirmed.delete(message.subscription);
+      post(message, ...rest);
+    }, 30);
   };
   return worker;
 }
@@ -368,9 +372,11 @@ const cases = {
     await notes.update({ id: 1 }, { big: 2 });
     await until(one, (s) => ready(s) && s.value.big === 2, 'the value after the error');
 
-    // Writes that do not wait for each other: one value in flight at a time.
+    // Writes that do not wait for each other (in no order between them), and one after them: one
+    // value in flight at a time.
     await Promise.all(Array.from({ length: 30 }, (_, n) => notes.update({ id: 1 }, { big: n + 10 })));
-    await until(one, (s) => ready(s) && s.value.big === 39, 'the last of the writes');
+    await notes.update({ id: 1 }, { big: 39 });
+    await until(one, (s) => ready(s) && s.value.big === 39, 'the write after them');
 
     // A close ends it at once, and nothing comes after it.
     let told = 0;

@@ -163,7 +163,7 @@ test('the end of a subscription is ended with the last value, and nothing after 
   worker.send({ type: 'ended', subscription: 7 });
   assert.equal(watch.getSnapshot(), ended);
   assert.equal(told.length, 2);
-  assert.equal(confirms(worker).length, 1, 'a value after the end is not confirmed');
+  assert.equal(confirms(worker).length, 2, 'a value after the end is confirmed, and not told');
   await watch.close();
   assert.equal(worker.last('unwatch'), undefined, 'an ended subscription is not unwatched');
 });
@@ -183,7 +183,7 @@ test('close unwatches once, ends at once, and tells nothing afterwards', async (
   worker.send({ type: 'ended', subscription: 7 });
   assert.equal(watch.getSnapshot(), ended);
   assert.equal(told.length, 2);
-  assert.equal(confirms(worker).length, 1);
+  assert.equal(confirms(worker).length, 3, 'what the page let go is still confirmed');
   await settle();
   const unwatches = worker.posted.filter((message) => message.type === 'unwatch');
   assert.deepEqual(unwatches.map(({ id, ...rest }) => rest), [{ type: 'unwatch', subscription: 7 }]);
@@ -214,6 +214,32 @@ test('a close before the subscription unwatches it once it comes', async () => {
   await closing;
   assert.equal(told.length, 1);
   assert.deepEqual(watch.getSnapshot(), { status: 'ended' });
+});
+
+test('a close from a notice ends the telling of that change, and one subscribed after the end is kept no more', async () => {
+  const { notes, worker } = await table();
+  const { watch } = await subscribed({ watch: notes.watch({ id: 1 }), type: 'watch' }, worker);
+  const heard = [];
+  watch.subscribe(() => {
+    heard.push(`a:${watch.getSnapshot().status}`);
+    if (watch.getSnapshot().status === 'ready') watch.close();
+  });
+  let left;
+  const leaving = watch.subscribe(() => { left(); });
+  watch.subscribe(() => { heard.push(`b:${watch.getSnapshot().status}`); });
+  left = watch.subscribe(() => { heard.push('c'); });
+  value(worker, { id: 1 });
+  assert.deepEqual(heard, ['a:ready', 'a:ended', 'b:ended']);
+  let callback;
+  (() => {
+    const own = () => undefined;
+    callback = new WeakRef(own);
+    watch.subscribe(own);
+  })();
+  await settle();
+  gc();
+  assert.equal(callback.deref(), undefined);
+  leaving();
 });
 
 test('an unsubscribed callback is not told, and one that throws does not stop the others', async () => {
@@ -250,6 +276,7 @@ test('the shutdown ends each watch, and keeps none, and a watch after it is Term
   const { client, notes, worker } = await table();
   const { watch } = await subscribed({ watch: notes.watch({ id: 1 }), type: 'watch' }, worker);
   value(worker, { id: 1 });
+  const unanswered = notes.watchScan();
   let kept;
   await (async () => {
     const { watch: another } = await subscribed({ watch: notes.watch({ id: 2 }), type: 'watch' }, worker, 8);
@@ -260,6 +287,7 @@ test('the shutdown ends each watch, and keeps none, and a watch after it is Term
   worker.reply(worker.last('shutdown').id);
   await shutdown;
   assert.deepEqual(watch.getSnapshot(), { status: 'ended', value: { id: 1 } });
+  assert.deepEqual(unanswered.getSnapshot(), { status: 'ended' }, 'also one whose reply did not come');
   await watch.close();
   const after = notes.watch({ id: 1 });
   await settle();
