@@ -16,7 +16,7 @@ import playwright from 'playwright';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..');
-const CASES = ['open', 'refused', 'broken'];
+const CASES = ['open', 'refused', 'broken', 'api'];
 const CASE_TIMEOUT_MS = 30000;
 const SERVER_TIMEOUT_MS = 10000;
 
@@ -114,7 +114,7 @@ async function runCase(browser, url, name) {
     await page.goto(`${url}index.html?case=${name}&run=${randomUUID()}`);
     await page.waitForFunction(() => window.result !== undefined, null, { timeout: CASE_TIMEOUT_MS });
     const result = await page.evaluate(() => window.result);
-    if (result.ok && name === 'open' && errors.length > 0) {
+    if (result.ok && ['open', 'api'].includes(name) && errors.length > 0) {
       return { ok: false, why: `errors on the console: ${errors.join(' | ')}` };
     }
     return result;

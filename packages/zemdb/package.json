@@ -16,5 +16,12 @@
   "devDependencies": {
     "playwright": "1.63.0",
     "typescript": "6.0.2"
-  }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts"
 }
