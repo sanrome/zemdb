@@ -153,7 +153,10 @@ function activated(): Promise<void> {
   });
 }
 
-/** Whether the storage of the origin is persistent: `false` if the browser refuses or fails. */
+/**
+ * Asks the browser to persist the storage of the origin: whether it did, `false` if it refuses or
+ * fails. Firefox may ask the person first, and answer only then.
+ */
 async function persist(): Promise<boolean> {
   try {
     return (await globalThis.navigator?.storage?.persist?.()) === true;
@@ -164,13 +167,17 @@ async function persist(): Promise<boolean> {
 
 /**
  * Opens a client in a Worker of its own. A prerendered page waits until it is shown; then it asks
- * the browser to persist the storage (`persisted`, which does not make the open fail), and creates
- * the Worker.
+ * the browser to persist the storage, and creates the Worker without waiting for its answer, which
+ * may wait for the person: `persisted` is that answer if it came before the open, and `false`
+ * otherwise. It does not make the open fail.
  */
 export async function open(options: OpenOptions): Promise<ZemdbClient> {
   const sent = checked(options);
   await activated();
-  const persisted = await persist();
+  let persisted = false;
+  void persist().then((answer) => {
+    persisted = answer;
+  });
   const worker = options.worker !== undefined
     ? options.worker()
     : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
@@ -187,7 +194,7 @@ export async function open(options: OpenOptions): Promise<ZemdbClient> {
 /** A client of ZemDB, in the Worker of the page. */
 export class ZemdbClient {
   readonly clientId: string;
-  /** Whether the browser said that the storage of the origin is persistent. */
+  /** Whether the browser said, before the open, that it persists the storage of the origin. */
   readonly persisted: boolean;
   readonly #channel: Channel;
   #shutdown: Promise<void> | undefined;

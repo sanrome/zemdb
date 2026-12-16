@@ -103,6 +103,16 @@ test('persisted is false when persist() gives false, throws, or does not exist',
   assert.equal((await opened()).client.persisted, false);
 });
 
+test('an answer of persist() that does not come does not hold the open', async () => {
+  let answer;
+  persisted = () => { calls.push('persist'); return new Promise((resolve) => { answer = resolve; }); };
+  const { client } = await opened();
+  assert.equal(client.persisted, false);
+  answer(true);
+  await settle();
+  assert.equal(client.persisted, false, 'what it was when the open resolved');
+});
+
 test('a prerendered page waits for its activation before persist() and the Worker', async () => {
   const page = new EventTarget();
   page.prerendering = true;
