@@ -271,6 +271,7 @@ test('a value that does not clone is InvalidOperation, and nothing is posted', a
   const error = await insert.then(() => null, (error) => error);
   assert.ok(error instanceof ZemdbError);
   assert.equal(error.code, 'InvalidOperation');
+  assert.doesNotMatch(error.message, /=>/, 'without the value');
   assert.equal(worker.last('insert'), undefined);
 });
 
@@ -324,6 +325,8 @@ test('shutdown terminates the Worker; a write in flight is OutcomeUnknown, the r
   worker.reply(worker.last('room').id);
   const notes = (await room).table('notes');
   const write = notes.insert({ id: 1 }).then(() => null, (error) => error);
+  const update = notes.update({ id: 1 }, { text: 'b' }).then(() => null, (error) => error);
+  const remove = notes.delete({ id: 1 }).then(() => null, (error) => error);
   const discard = (await room).discard().then(() => null, (error) => error);
   const read = notes.get({ id: 1 }).then(() => null, (error) => error);
   const shutdown = client.shutdown();
@@ -336,8 +339,9 @@ test('shutdown terminates the Worker; a write in flight is OutcomeUnknown, the r
   await again;
   assert.equal(worker.terminated, true);
   assert.equal(worker.listeners, 0, 'the page listens to it no more');
-  assert.deepEqual([(await write).code, (await discard).code, (await read).code],
-    ['OutcomeUnknown', 'OutcomeUnknown', 'Terminated']);
+  const codes = await Promise.all([write, update, remove, discard, read]);
+  assert.deepEqual(codes.map((error) => error.code),
+    ['OutcomeUnknown', 'OutcomeUnknown', 'OutcomeUnknown', 'OutcomeUnknown', 'Terminated']);
   const after = await client.room('room-2').then(() => null, (error) => error);
   assert.equal(after.code, 'Terminated');
   await client.shutdown();

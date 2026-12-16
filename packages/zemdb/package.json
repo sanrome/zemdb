@@ -21,7 +21,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./worker.js": "./dist/worker.js",
+    "./zemdb.js": "./dist/zemdb.js",
+    "./zemdb_bg.wasm": "./dist/zemdb_bg.wasm"
   },
   "types": "./dist/index.d.ts"
 }

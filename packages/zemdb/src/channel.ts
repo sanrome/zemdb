@@ -61,10 +61,10 @@ export class Channel {
     return new Promise((resolve, reject) => {
       try {
         worker.postMessage({ ...fields, id, type });
-      } catch (error) {
-        // A value that does not clone, such as a function: nothing was posted.
-        const why = error instanceof Error ? error.message : String(error);
-        reject(new ZemdbError('InvalidOperation', `Invalid operation: ${why}`));
+      } catch {
+        // A value that does not clone, such as a function: nothing was posted. The error of the
+        // browser may hold the value, which an error never says.
+        reject(new ZemdbError('InvalidOperation', 'Invalid operation: a value of the call does not clone'));
         return;
       }
       this.#pending.set(id, { resolve, reject, writes });

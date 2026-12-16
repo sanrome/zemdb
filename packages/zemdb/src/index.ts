@@ -171,8 +171,9 @@ export async function open(options: OpenOptions): Promise<ZemdbClient> {
   const sent = checked(options);
   await activated();
   const persisted = await persist();
-  const worker = options.worker?.()
-    ?? new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  const worker = options.worker !== undefined
+    ? options.worker()
+    : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   const channel = new Channel(worker, options.token);
   try {
     const clientId = (await channel.call('open', { options: sent })) as string;
@@ -238,8 +239,11 @@ export class Room {
     return this.#channel.call(type, { roomId: this.roomId, ...fields }, writes);
   }
 
-  /** The table `name`, which the first call checks. Its rows may be typed, unchecked, as `T`. */
-  table<T extends Row = Row>(name: string): Table<T> {
+  /**
+   * The table `name`, which the first call checks. Its rows may be typed, unchecked, as `T` (an
+   * interface or a type).
+   */
+  table<T extends object = Row>(name: string): Table<T> {
     return new Table<T>((type, fields, writes) => this.#call(type, { table: name, ...fields }, writes));
   }
 
@@ -282,7 +286,7 @@ export class Room {
 type Call = (type: string, fields: object, writes?: boolean) => Promise<unknown>;
 
 /** A table of a room. Each write is sent once: if its reply does not come, `OutcomeUnknown`. */
-export class Table<T extends Row = Row> {
+export class Table<T extends object = Row> {
   readonly #call: Call;
 
   /** @internal By `Room.table`. */

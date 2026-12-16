@@ -36,8 +36,7 @@ export type ErrorCode = (typeof ERROR_CODES)[number];
  *   `PrecheckFailed` (whose `violation` may be `rowMissing`);
  * - `table` and `column`, in `OutOfRange`.
  *
- * `InUse` has none: also the one that the package gives itself, to a call past the 1024 that wait
- * for the restoration of the Worker.
+ * `InUse` has none.
  */
 export interface ErrorDetails {
   roomId?: string;

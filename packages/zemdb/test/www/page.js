@@ -233,15 +233,17 @@ const cases = {
 
     const unique = await failure(notes.insert({ id: 4, text: 'big' }), 'a text that is not unique');
     const violation = show({ violation: 'unique', constraint: 'notes_text' });
-    expect(['ConstraintViolation', 'PrecheckFailed'].includes(unique.code) && show(unique.details) === violation,
+    expect(unique.code === 'PrecheckFailed' && show(unique.details) === violation,
       `a text that is not unique gave ${unique.code} ${show(unique.details)}`);
     await notes.update({ id: 1 }, { text: 'changed', ratio: undefined });
     expect((await notes.get({ id: 1 })).text === 'changed', 'the update did not change the row');
     const missing = await failure(notes.update({ id: 99 }, { text: 'x' }), 'an update of no row');
-    expect(['RowMissing', 'PrecheckFailed'].includes(missing.code), `an update of no row gave ${missing.code}`);
+    expect(missing.code === 'PrecheckFailed' && missing.details.violation === 'rowMissing',
+      `an update of no row gave ${missing.code} ${show(missing.details)}`);
     const wrong = await failure(notes.insert({ id: 3, text: 7 }), 'a number in a string column');
     expect(wrong.code === 'InvalidOperation', `a number in a string column gave ${wrong.code}`);
     const nothing = await failure(room.table('nothing').get({ id: 1 }), 'a table that does not exist');
+    expect(nothing.code === 'InvalidOperation', `a table that does not exist gave ${nothing.code}`);
     await notes.delete({ id: 2 });
     expect((await notes.get({ id: 2 })) === null, 'the delete did not delete');
     await notes.insert({ id: 3, text: 'bigint', big: 2n ** 60n });
