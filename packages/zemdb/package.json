@@ -10,7 +10,6 @@
   ],
   "scripts": {
     "build": "sh build.sh",
-    "build:test": "sh test/build.sh",
     "check": "tsc --noEmit",
     "test": "node --test 'test/*.test.mjs' && node test/run.mjs"
   },

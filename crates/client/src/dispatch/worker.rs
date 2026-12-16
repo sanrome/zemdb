@@ -1,18 +1,21 @@
-//! The entry point of a browser Worker, in WebAssembly: it takes each message of its page,
-//! decodes its command with the binary codec and gives it to the tab of the Worker ([`Tab`]),
-//! with the key next to a command of a key, and posts to the page what the front of the tab
-//! publishes, each message in an `ArrayBuffer` of its own, which it transfers. The tab follows the
-//! tab that holds its directory, or holds it and serves the other tabs, through the
-//! `BroadcastChannel`s and the Web Locks of the Worker ([`BrowserTabs`]); its platform opens the
-//! client over the engine and the metadata of the Origin Private File System, with the transport
-//! over `fetch` and the engine over WebCrypto, whose keys its front gives.
+//! The entry points of a browser Worker, in WebAssembly: each takes the messages of its page,
+//! reads each command with its codec and gives it to the tab of the Worker ([`Tab`]), with the key
+//! next to a command of a key, and posts to the page what the front of the tab publishes, with the
+//! same codec: [`start_worker`] with the binary codec, each message in an `ArrayBuffer` of its own,
+//! which it transfers, and [`start_js_worker`] with the codec of objects of JavaScript, each
+//! message an object, by structured clone. The tab follows the tab that holds its directory, or
+//! holds it and serves the other tabs, through the `BroadcastChannel`s and the Web Locks of the
+//! Worker ([`BrowserTabs`]); its platform opens the client over the engine and the metadata of the
+//! Origin Private File System, with the transport over `fetch` and the engine over WebCrypto, whose
+//! keys its front gives.
 //!
-//! Only [`read`] and [`post`] know the codec, which another one may replace.
+//! Only the codecs ([`Codec`]) know how a message reads and posts.
 
 use async_trait::async_trait;
 use js_sys::{Array, ArrayBuffer, Reflect, Uint8Array};
 use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -22,9 +25,10 @@ use zemdb_core::CryptoEngine;
 use zemdb_storage::files::OpfsFiles;
 use zemdb_storage::{DiskStorageEngine, DiskStorageOptions};
 
+use super::posted::Objects;
 use super::tabs::BrowserTabs;
 use super::{
-    codec, Cut, DispatchConfig, Granted, Keys, Message, PageTokens, Platform, Reply, Tab,
+    codec, Command, Cut, DispatchConfig, Granted, Keys, Message, PageTokens, Platform, Reply, Tab,
     Undecodable,
 };
 use crate::directory_lock;
@@ -74,6 +78,22 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 /// its own goes before `start_worker`; one set afterwards replaces this one, so it has to run it
 /// (`std::panic::take_hook`), or a panic leaves the Worker alive.
 pub fn start_worker(early: &Array) -> Result<(), ClientError> {
+    start(early, Binary)
+}
+
+/// Starts the entry point of the dedicated Worker that it is called in, once, as
+/// [`start_worker`] does, with the codec of objects of JavaScript in place of the binary one: a
+/// message of the page is an object with its `id`, its `type` and the fields of its command
+/// (`read_object`), with the key of a `setKey` in its `key`, and a message for the page is an
+/// object, which it posts by structured clone (`posted`). Anything that is not an object with an
+/// `id` is not a message, and gets no reply; a message whose command does not read gets its error.
+/// The mode of the page, of its `open`, holds once its open opened.
+pub fn start_js_worker(early: &Array) -> Result<(), ClientError> {
+    start(early, Objects::default())
+}
+
+/// Starts the entry point with `codec`.
+fn start<C: Codec>(early: &Array, codec: C) -> Result<(), ClientError> {
     let scope = dedicated(js_sys::global().into())?;
     started()?;
     let panicked = std::panic::take_hook();
@@ -83,16 +103,7 @@ pub fn start_worker(early: &Array) -> Result<(), ClientError> {
         close_worker();
         panicked(info);
     }));
-    let crypto = Arc::new(WebCryptoEngine::new());
-    let platform = Browser {
-        crypto: Arc::clone(&crypto),
-    };
-    let (posting, keys) = (scope.clone(), crypto as Arc<dyn Keys<JsValue>>);
-    let publish = move |message| post(&posting, &message);
-    let entry = Entry {
-        tab: Tab::new(BrowserTabs, keys, platform, names, publish),
-        scope: scope.clone(),
-    };
+    let entry = Entry::new(scope.clone(), codec, &Arc::new(WebCryptoEngine::new()));
     for data in early.iter() {
         entry.take(&data);
     }
@@ -119,34 +130,102 @@ fn started() -> Result<(), ClientError> {
     }
 }
 
-/// What the entry point keeps: the tab of the Worker, and the scope it posts to.
-struct Entry {
-    tab: Tab<JsValue>,
-    scope: DedicatedWorkerGlobalScope,
+/// How an entry point reads a message of its page and posts one to it.
+trait Codec: 'static {
+    /// Reads `data`, a message of the page: `None` if it is not one; else its command and what
+    /// goes next to it, or the reply that its error gets.
+    fn read(&self, data: &JsValue) -> Option<Result<(Command, JsValue), Reply>>;
+
+    /// Posts `message` to the page, through `scope`.
+    fn post(&self, scope: &DedicatedWorkerGlobalScope, message: Message);
 }
 
-impl Entry {
-    /// Takes a message of the page, unless the module panicked.
-    fn take(&self, data: &JsValue) {
-        if PANICKED.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some((bytes, length, beside)) = read(data) else {
-            return;
-        };
+/// The binary codec: each message in an `ArrayBuffer`.
+struct Binary;
+
+impl Codec for Binary {
+    fn read(&self, data: &JsValue) -> Option<Result<(Command, JsValue), Reply>> {
+        let (bytes, length, beside) = read(data)?;
         match codec::decode_command(&bytes, length) {
-            Ok(command) => self.tab.take(command, beside),
+            Ok(command) => Some(Ok((command, beside))),
             Err(Undecodable {
                 to: Some((tab, id)),
                 why,
             }) => {
                 let undecodable = format!("The command does not decode: {why}");
                 let result = Err(ClientError::Config(undecodable));
-                post(&self.scope, &Message::Reply(Reply { tab, id, result }));
+                Some(Err(Reply { tab, id, result }))
             }
-            Err(_) => {}
+            Err(_) => None,
         }
     }
+
+    /// Posts `message` in an `ArrayBuffer` that it transfers: a copy, out of the memory of the
+    /// module, so nothing of it points there once it is posted.
+    fn post(&self, scope: &DedicatedWorkerGlobalScope, message: Message) {
+        let buffer = transferable(&codec::encode_message(&message));
+        // An `ArrayBuffer` of its own, neither detached nor shared, always posts.
+        drop(scope.post_message_with_transfer(&buffer, &Array::of1(&buffer)));
+    }
+}
+
+impl Codec for Objects {
+    fn read(&self, data: &JsValue) -> Option<Result<(Command, JsValue), Reply>> {
+        Objects::read(self, data)
+    }
+
+    /// Posts `message` as an object, by structured clone: its strings and its `Uint8Array`s are
+    /// already copies, out of the memory of the module.
+    fn post(&self, scope: &DedicatedWorkerGlobalScope, message: Message) {
+        // An object of strings, numbers, `bigint`s, `Date`s and `Uint8Array`s always clones.
+        drop(scope.post_message(&self.message(message)));
+    }
+}
+
+/// What the entry point keeps: the tab of the Worker, the scope it posts to, and its codec.
+struct Entry<C> {
+    tab: Tab<JsValue>,
+    scope: DedicatedWorkerGlobalScope,
+    codec: Rc<C>,
+}
+
+impl<C: Codec> Entry<C> {
+    /// The entry point over `scope` with `codec`, whose tab gives the keys of the pages to
+    /// `crypto`, the engine of its client.
+    fn new(scope: DedicatedWorkerGlobalScope, codec: C, crypto: &Arc<WebCryptoEngine>) -> Self {
+        let codec = Rc::new(codec);
+        let platform = Browser {
+            crypto: Arc::clone(crypto),
+        };
+        let keys = Arc::clone(crypto) as Arc<dyn Keys<JsValue>>;
+        let (posting, poster) = (scope.clone(), Rc::clone(&codec));
+        let publish = move |message| post(&posting, &*poster, message);
+        Self {
+            tab: Tab::new(BrowserTabs, keys, platform, names, publish),
+            scope,
+            codec,
+        }
+    }
+
+    /// Takes a message of the page, unless the module panicked.
+    fn take(&self, data: &JsValue) {
+        if PANICKED.load(Ordering::SeqCst) {
+            return;
+        }
+        match self.codec.read(data) {
+            Some(Ok((command, beside))) => self.tab.take(command, beside),
+            Some(Err(reply)) => post(&self.scope, &*self.codec, Message::Reply(reply)),
+            None => {}
+        }
+    }
+}
+
+/// Posts `message` to the page with `codec`: nothing, once the module panicked.
+fn post<C: Codec>(scope: &DedicatedWorkerGlobalScope, codec: &C, message: Message) {
+    if PANICKED.load(Ordering::SeqCst) {
+        return;
+    }
+    codec.post(scope, message);
 }
 
 /// The server of `config` as its transport normalizes it, against the location of the Worker, and
@@ -206,18 +285,6 @@ pub(super) fn copy(buffer: &ArrayBuffer, bytes: u64) -> Vec<u8> {
 fn byte_length(buffer: &ArrayBuffer) -> u64 {
     let length = Reflect::get(buffer, &"byteLength".into()).ok();
     length.and_then(|length| length.as_f64()).unwrap_or(0.0) as u64
-}
-
-/// Posts `message` to the page in an `ArrayBuffer` that it transfers: a copy, out of the memory
-/// of the module, so nothing of it points there once it is posted. Nothing, once the module
-/// panicked.
-fn post(scope: &DedicatedWorkerGlobalScope, message: &Message) {
-    if PANICKED.load(Ordering::SeqCst) {
-        return;
-    }
-    let buffer = transferable(&codec::encode_message(message));
-    // An `ArrayBuffer` of its own, neither detached nor shared, always posts.
-    drop(scope.post_message_with_transfer(&buffer, &Array::of1(&buffer)));
 }
 
 /// A copy of `bytes` in an `ArrayBuffer` of its own.

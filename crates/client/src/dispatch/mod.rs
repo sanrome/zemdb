@@ -4,15 +4,18 @@
 //! time, their ends, the requests of a token, and the rooms that another tab discarded.
 //!
 //! It does not depend on the browser: the [`Platform`] opens the client over the storage, the
-//! metadata and the transport of the platform, and the entry point of the Worker (in WebAssembly,
-//! `start_worker`) decodes the messages of the pages with the binary codec ([`decode_command`])
-//! and posts what the dispatcher publishes ([`encode_message`]).
+//! metadata and the transport of the platform, and the entry point of the Worker (in WebAssembly)
+//! reads the messages of the pages and posts what the dispatcher publishes with its codec: the
+//! binary one (`start_worker`, [`decode_command`] and [`encode_message`]), or that of objects of
+//! JavaScript (`start_js_worker`).
 
 mod codec;
 mod command;
 #[cfg(target_arch = "wasm32")]
 mod objects;
 mod page;
+#[cfg(target_arch = "wasm32")]
+mod posted;
 mod subscription;
 mod tabs;
 mod token;
@@ -39,6 +42,8 @@ pub use command::{
 #[cfg(target_arch = "wasm32")]
 pub use objects::{read_object, Int64, Read, PAGE_TAB};
 pub use page::{PageKey, PageRow, PageScan, PageValue};
+#[cfg(target_arch = "wasm32")]
+pub use posted::ERROR_CODES;
 pub use tabs::{
     decode_tab_message, encode_tab_message, tab_message_reads, tab_name, Body, Channel, Channels,
     Discovery, Entered, Found, Front, Hub, Keys, Locks, NotRead, Received, Search, Tab, TabMessage,
@@ -46,7 +51,7 @@ pub use tabs::{
 };
 pub use token::PageTokens;
 #[cfg(target_arch = "wasm32")]
-pub use worker::start_worker;
+pub use worker::{start_js_worker, start_worker};
 
 use crate::rt::{self, MaybeSend};
 use crate::{ClientConcurrencyBounds, ClientError, Freshness, ZemdbClient};

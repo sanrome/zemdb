@@ -1,8 +1,8 @@
 // The tests of the package in a browser, with Playwright: it builds the directory that the test
-// server of the browser harness serves (the page of `test/www`, with the codec of the tests in
-// `codec/`; the package as `npm run build` leaves it in `dist/`, as `/dist/`; and the package
-// without its wasm, as `/broken/`), starts that server on it, and runs each case of the page
-// (`test/www/page.js`) in a context of its own, with its own Origin Private File System.
+// server of the browser harness serves (the page of `test/www`; the package as `npm run build`
+// leaves it in `dist/`, as `/dist/`; and the package without its wasm, as `/broken/`), starts that
+// server on it, and runs each case of the page (`test/www/page.js`) in a context of its own, with
+// its own Origin Private File System.
 //
 // usage: node test/run.mjs [--browser chromium|firefox] [--server <binary>]
 import { spawn } from 'node:child_process';
@@ -16,7 +16,7 @@ import playwright from 'playwright';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..');
-const CASES = ['open', 'broken'];
+const CASES = ['open', 'refused', 'broken'];
 const CASE_TIMEOUT_MS = 30000;
 const SERVER_TIMEOUT_MS = 10000;
 
@@ -48,13 +48,8 @@ function usage(problem) {
 
 // The directory that the server serves, in a temporary directory.
 function assemble() {
-  for (const [path, how] of [
-    ['dist/zemdb_bg.wasm', 'npm run build'],
-    ['test/www/codec/zemdb_test_codec_bg.wasm', 'npm run build:test'],
-  ]) {
-    if (!existsSync(join(root, path))) {
-      throw new Error(`${path} is missing: build first (${how})`);
-    }
+  if (!existsSync(join(root, 'dist/zemdb_bg.wasm'))) {
+    throw new Error('dist/zemdb_bg.wasm is missing: build first (npm run build)');
   }
   const www = mkdtempSync(join(tmpdir(), 'zemdb-package-www-'));
   try {

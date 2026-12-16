@@ -1,29 +1,26 @@
 // The page of the tests of the package in a browser (run.mjs), which talks to the Worker of the
-// package as a page does until the package has its own API: each message a command in the binary
-// codec of the client, in an `ArrayBuffer` that it transfers, with the codec of the tests
-// (`codec/`). It runs the case of its URL (`?case=…&run=…`) and leaves its outcome in
+// package as a page does until the package has its own API: each message an object with its `id`,
+// its `type` and the fields of its command, and each message of the Worker an object with its
+// `type`. It runs the case of its URL (`?case=…&run=…`) and leaves its outcome in
 // `window.result`, `{ ok: true, … }` or `{ ok: false, why }`.
 //
-// - `open`: an `Open`, sent at once after the Worker is created, before its module loads, gets
-//   the client id, and then a `Shutdown`, sent once the module loaded, gets `Done`.
+// - `open`: an `open`, sent at once after the Worker is created, before its module loads, gets
+//   the client id, and then a `shutdown`, sent once the module loaded, gets a reply without a
+//   value.
+// - `refused`: what is not a message gets nothing, and a message whose command does not read, or
+//   that the client does not take before it opens, gets the error `Config`, with its message and
+//   its details.
 // - `broken`: a Worker whose module does not load (the package without its wasm) has its `error`
 //   event, and replies nothing.
-import initCodec, { open_command, shutdown_command, read_message } from './codec/zemdb_test_codec.js';
 
 const params = new URLSearchParams(location.search);
 const run = params.get('run');
-const TAB = 1n;
 const LIMIT_MS = 20000;
 
-// Posts the bytes of a command, in an `ArrayBuffer` of its own, which it transfers.
-function send(worker, bytes) {
-  const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-  worker.postMessage(buffer, [buffer]);
-}
-
-// What the Worker gives: each reply by its id, and its `error` event, as promises.
+// What the Worker gives: each reply by its id, every message, and its `error` event.
 function listen(worker) {
   const replies = new Map();
+  const messages = [];
   const reply = (id) => {
     if (!replies.has(id)) {
       let resolve;
@@ -38,12 +35,12 @@ function listen(worker) {
     });
   });
   worker.addEventListener('message', ({ data }) => {
-    const message = JSON.parse(read_message(new Uint8Array(data)));
-    if (message.Reply !== undefined) {
-      reply(BigInt(message.Reply.id)).resolve(message.Reply);
+    messages.push(data);
+    if (data?.type === 'reply') {
+      reply(data.id).resolve(data);
     }
   });
-  return { reply: (id) => reply(id).promise, failed };
+  return { reply: (id) => reply(id).promise, messages, failed };
 }
 
 // `promise`, or a failure past the limit that names what was awaited.
@@ -55,39 +52,80 @@ function within(promise, what) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
+// The `open` of a client in the directory of this run.
+const open = (id) => ({
+  id,
+  type: 'open',
+  options: { server: location.origin, person: 'package-tests', directory: `zemdb-package-tests/${run}` },
+});
+
+// The reply to `id`, unless the Worker fails first.
+function replied(listening, id, what) {
+  const error = listening.failed.then((message) => { throw new Error(`the Worker failed: ${message}`); });
+  return within(Promise.race([listening.reply(id), error]), what);
+}
+
 const cases = {
   async open() {
     const worker = new Worker('/dist/worker.js', { type: 'module' });
-    const { reply, failed } = listen(worker);
+    const listening = listen(worker);
     // Posted in the same task as the Worker is created: it comes before the script of the Worker
     // fetched and compiled its module, while the script keeps its messages.
-    send(worker, open_command(TAB, 1n, location.origin, `zemdb-package-tests/${run}`, false));
-    const error = failed.then((message) => { throw new Error(`the Worker failed: ${message}`); });
-    const opened = await within(Promise.race([reply(1n), error]), 'reply to the Open');
-    const clientId = opened.result?.Ok?.ClientId;
-    if (typeof clientId !== 'string' || clientId === '') {
-      throw new Error(`the Open gave ${JSON.stringify(opened)}`);
+    worker.postMessage(open(1));
+    const opened = await replied(listening, 1, 'reply to the open');
+    const clientId = opened.value;
+    if (typeof clientId !== 'string' || clientId === '' || 'error' in opened) {
+      throw new Error(`the open gave ${JSON.stringify(opened)}`);
     }
-    send(worker, shutdown_command(TAB, 2n));
-    const shut = await within(Promise.race([reply(2n), error]), 'reply to the Shutdown');
-    if (shut.result?.Ok !== 'Done') {
-      throw new Error(`the Shutdown gave ${JSON.stringify(shut)}`);
+    worker.postMessage({ id: 2, type: 'shutdown' });
+    const shut = await replied(listening, 2, 'reply to the shutdown');
+    if ('value' in shut || 'error' in shut) {
+      throw new Error(`the shutdown gave ${JSON.stringify(shut)}`);
     }
     worker.terminate();
     return { clientId };
   },
 
-  async broken() {
-    const worker = new Worker('/broken/worker.js', { type: 'module' });
-    const { reply, failed } = listen(worker);
-    send(worker, open_command(TAB, 1n, location.origin, `zemdb-package-tests/${run}`, false));
-    let replied = false;
-    reply(1n).then(() => { replied = true; });
-    const error = await within(failed, 'error event of the Worker');
+  async refused() {
+    const worker = new Worker('/dist/worker.js', { type: 'module' });
+    const listening = listen(worker);
+    for (const other of ['a string', 7, null, [1, 2], { type: 'clientId' }, { id: -1, type: 'clientId' }]) {
+      worker.postMessage(other);
+    }
+    // A `get` without its key, a message of no command, and the client id before the open.
+    worker.postMessage({ id: 1, type: 'get', roomId: 'room', table: 'notes' });
+    worker.postMessage({ id: 2, type: 'nothing' });
+    worker.postMessage({ id: 3, type: 'clientId' });
+    const codes = [];
+    for (const id of [1, 2, 3]) {
+      const { error } = await replied(listening, id, `reply to ${id}`);
+      const shaped = typeof error?.message === 'string' && error.message !== ''
+        && typeof error.details === 'object' && Object.keys(error.details).length === 0;
+      if (error?.code !== 'Config' || !shaped) {
+        throw new Error(`${id} gave ${JSON.stringify(error)}`);
+      }
+      codes.push(error.code);
+    }
     // A moment for a reply that should not come.
     await new Promise((resolve) => setTimeout(resolve, 200));
     worker.terminate();
-    if (replied) {
+    if (listening.messages.length !== 3) {
+      throw new Error(`the Worker posted ${JSON.stringify(listening.messages)}`);
+    }
+    return { codes };
+  },
+
+  async broken() {
+    const worker = new Worker('/broken/worker.js', { type: 'module' });
+    const listening = listen(worker);
+    worker.postMessage(open(1));
+    let answered = false;
+    listening.reply(1).then(() => { answered = true; });
+    const error = await within(listening.failed, 'error event of the Worker');
+    // A moment for a reply that should not come.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    worker.terminate();
+    if (answered) {
       throw new Error('a Worker without its module replied');
     }
     return { error };
@@ -99,8 +137,6 @@ async function main() {
   if (cases[name] === undefined) {
     throw new Error(`no case ${name}`);
   }
-  // The codec loads before the Worker is created, so that the first command goes at once.
-  await initCodec();
   return cases[name]();
 }
 

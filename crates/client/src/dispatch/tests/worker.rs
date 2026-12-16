@@ -6,8 +6,10 @@
 //! grows that memory by little, one with more columns than a table has, which does not decode,
 //! and those with their collections full, or with values just past a power of two or as long as
 //! the limit, which grow it at most by the bound of a command, measured with its free memory
-//! taken; the length of a buffer past 4 GiB; where the entry point runs, and that it starts once; and, once the
-//! module panicked, an entry point that takes no message and posts nothing.
+//! taken; the length of a buffer past 4 GiB; where the entry point runs, and that it starts once;
+//! once the module panicked, an entry point that takes no message and posts nothing, with either
+//! codec; and, with the codec of objects of JavaScript, what is not a message, which gets nothing,
+//! and what does not read, which gets its error.
 
 use super::*;
 use crate::dispatch::{Answer, Command, PageRow, PageValue, Request, Table, TableCall};
@@ -487,15 +489,7 @@ async fn once_the_module_panicked_the_entry_point_takes_nothing_and_posts_nothin
     let posted = Posted::record();
     let scope = dedicated(js_sys::global().into()).unwrap();
     let crypto = Arc::new(WebCryptoEngine::new());
-    let platform = Browser {
-        crypto: Arc::clone(&crypto),
-    };
-    let (posting, keys) = (scope.clone(), Arc::clone(&crypto) as Arc<dyn Keys<JsValue>>);
-    let publish = move |message| post(&posting, &message);
-    let entry = Entry {
-        tab: Tab::new(BrowserTabs, keys, platform, names, publish),
-        scope: scope.clone(),
-    };
+    let entry = Entry::new(scope.clone(), Binary, &crypto);
     // A command of a key, which the front of the tab gives the engine in a later turn, and
     // answers: what it took shows in the rooms of the engine.
     let key_of = |room: &str| {
@@ -508,7 +502,7 @@ async fn once_the_module_panicked_the_entry_point_takes_nothing_and_posts_nothin
         result: Ok(Answer::Done),
     });
     entry.take(&key_of("room-before"));
-    post(&scope, &reply);
+    post(&scope, &Binary, reply.clone());
     let deadline = rt::now() + std::time::Duration::from_secs(2);
     while posted.count() < 2 && rt::now() < deadline {
         rt::sleep(std::time::Duration::from_millis(5)).await;
@@ -516,7 +510,7 @@ async fn once_the_module_panicked_the_entry_point_takes_nothing_and_posts_nothin
     assert_eq!(posted.count(), 2);
     PANICKED.store(true, Ordering::SeqCst);
     entry.take(&key_of("room-after"));
-    post(&scope, &reply);
+    post(&scope, &Binary, reply);
     // What the tab would do with it, in a later turn.
     rt::sleep(std::time::Duration::from_millis(50)).await;
     PANICKED.store(false, Ordering::SeqCst);
@@ -526,4 +520,105 @@ async fn once_the_module_panicked_the_entry_point_takes_nothing_and_posts_nothin
         rooms.contains("room-before") && !rooms.contains("room-after"),
         "{rooms}"
     );
+}
+
+/// The messages of the codec of objects that the global scope posts while it lives (objects with a
+/// `type`), in place of its `postMessage`, which it gives back once dropped: anything else, as
+/// what the console of the tests posts, goes on.
+struct PostedObjects {
+    messages: Rc<RefCell<Vec<JsValue>>>,
+    original: JsValue,
+    _listener: Closure<dyn FnMut(JsValue, JsValue)>,
+}
+
+impl PostedObjects {
+    fn record() -> Self {
+        let original = Reflect::get(&js_sys::global(), &"postMessage".into()).unwrap();
+        let forward: Function = original.clone().unchecked_into();
+        let messages = Rc::new(RefCell::new(Vec::new()));
+        let recording = Rc::clone(&messages);
+        let listener = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |data: JsValue, more| {
+            let typed = !data.is_instance_of::<Array>()
+                && data.is_object()
+                && Reflect::get(&data, &"type".into()).is_ok_and(|kind| kind.is_string());
+            match typed {
+                true => recording.borrow_mut().push(data),
+                false => drop(forward.call2(&js_sys::global(), &data, &more)),
+            }
+        });
+        let function: &Function = listener.as_ref().unchecked_ref();
+        Reflect::set(&js_sys::global(), &"postMessage".into(), function).unwrap();
+        Self {
+            messages,
+            original,
+            _listener: listener,
+        }
+    }
+
+    /// The messages posted, once there are `count` or after 5 s, and then 50 ms more, for one
+    /// that should not come.
+    async fn messages(&self, count: usize) -> Vec<JsValue> {
+        let deadline = rt::now() + std::time::Duration::from_secs(5);
+        while self.messages.borrow().len() < count && rt::now() < deadline {
+            rt::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        rt::sleep(std::time::Duration::from_millis(50)).await;
+        self.messages.borrow().clone()
+    }
+}
+
+impl Drop for PostedObjects {
+    fn drop(&mut self) {
+        Reflect::set(&js_sys::global(), &"postMessage".into(), &self.original).unwrap();
+    }
+}
+
+/// The value of the expression of JavaScript `source`.
+fn js(source: &str) -> JsValue {
+    let function = Function::new_no_args(&format!("return ({source});"));
+    function.call0(&JsValue::UNDEFINED).unwrap()
+}
+
+#[wasm_bindgen_test]
+async fn with_objects_what_is_not_a_message_gets_nothing_and_what_does_not_read_gets_its_error() {
+    let posted = PostedObjects::record();
+    let scope = dedicated(js_sys::global().into()).unwrap();
+    let entry = Entry::new(scope, Objects::default(), &Arc::new(WebCryptoEngine::new()));
+    for other in [
+        "'a string'",
+        "7",
+        "null",
+        "[1, 2]",
+        "{ type: 'clientId' }",
+        "{ id: -1, type: 'clientId' }",
+        "{ id: 1.5, type: 'clientId' }",
+        "new ArrayBuffer(8)",
+    ] {
+        entry.take(&js(other));
+    }
+    // One that does not read, one of no command, and one that the dispatcher refuses before the
+    // client opens: each gets its error.
+    entry.take(&js("{ id: 4, type: 'get', roomId: 'r', table: 't' }"));
+    entry.take(&js("{ id: 5, type: 'nothing' }"));
+    entry.take(&js("{ id: 6, type: 'clientId' }"));
+    let messages = posted.messages(3).await;
+    let mut ids: Vec<_> = messages
+        .iter()
+        .map(|message| {
+            let get = |of: &JsValue, name: &str| Reflect::get(of, &name.into()).unwrap();
+            assert_eq!(get(message, "type").as_string().unwrap(), "reply");
+            let code = get(&get(message, "error"), "code");
+            assert_eq!(code.as_string().unwrap(), "Config", "{message:?}");
+            get(message, "id").as_f64().unwrap()
+        })
+        .collect();
+    ids.sort_by(f64::total_cmp);
+    assert_eq!(ids, [4.0, 5.0, 6.0]);
+    // Once the module panicked, it takes and posts nothing.
+    PANICKED.store(true, Ordering::SeqCst);
+    entry.take(&js("{ id: 7, type: 'nothing' }"));
+    entry.take(&js("{ id: 8, type: 'clientId' }"));
+    let messages = posted.messages(5).await;
+    PANICKED.store(false, Ordering::SeqCst);
+    assert_eq!(messages.len(), 3);
 }

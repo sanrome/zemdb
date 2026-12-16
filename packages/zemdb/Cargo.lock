@@ -837,15 +837,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zemdb-js-test-codec"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "wasm-bindgen",
- "zemdb-client",
-]
-
-[[package]]
 name = "zemdb-storage"
 version = "0.1.0"
 dependencies = [

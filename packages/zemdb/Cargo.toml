@@ -1,10 +1,10 @@
-# The Rust of the package (README.md): the crate of the module of its Worker, and the codec of its
-# tests. A workspace of its own, outside the root workspace (its `exclude`), as the browser harness,
-# with its own Cargo.lock: the version of wasm-bindgen in it is the one of the root's lock and of
-# the CLI, which build.sh checks.
+# The Rust of the package (README.md): the crate of the module of its Worker. A workspace of its
+# own, outside the root workspace (its `exclude`), as the browser harness, with its own Cargo.lock:
+# the version of wasm-bindgen in it is the one of the root's lock and of the CLI, which build.sh
+# checks.
 [workspace]
 resolver = "3"
-members = ["crate", "test/codec"]
+members = ["crate"]
 
 [workspace.package]
 version = "0.1.0"
