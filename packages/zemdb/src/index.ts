@@ -2,10 +2,13 @@
 // call of the client, of a room and of a table is a message to it (README.md).
 import { Channel, type TokenProvider, type TokenRequest } from './channel.js';
 import { config, posted, type PostedError, ZemdbError } from './errors.js';
+import { Watch } from './watch.js';
 
 export { ERROR_CODES, ZemdbError } from './errors.js';
 export type { ErrorCode, ErrorDetails } from './errors.js';
 export type { TokenProvider, TokenRequest } from './channel.js';
+export { Watch } from './watch.js';
+export type { WatchSnapshot } from './watch.js';
 
 /** How a room keeps up with the server. */
 export type Freshness = 'live' | 'periodic' | 'manual';
@@ -251,7 +254,7 @@ export class Room {
    * interface or a type).
    */
   table<T extends object = Row>(name: string): Table<T> {
-    return new Table<T>((type, fields, writes) => this.#call(type, { table: name, ...fields }, writes));
+    return new Table<T>(this.#channel, { roomId: this.roomId, table: name });
   }
 
   /** Sets the key of the encrypted columns: an AES-GCM key of 256 bits that encrypts and decrypts. */
@@ -290,15 +293,20 @@ export class Room {
   }
 }
 
-type Call = (type: string, fields: object, writes?: boolean) => Promise<unknown>;
-
 /** A table of a room. Each write is sent once: if its reply does not come, `OutcomeUnknown`. */
 export class Table<T extends object = Row> {
-  readonly #call: Call;
+  readonly #channel: Channel;
+  /** Its room and its name. */
+  readonly #names: { roomId: string; table: string };
 
   /** @internal By `Room.table`. */
-  constructor(call: Call) {
-    this.#call = call;
+  constructor(channel: Channel, names: { roomId: string; table: string }) {
+    this.#channel = channel;
+    this.#names = names;
+  }
+
+  #call(type: string, fields: object, writes = false): Promise<unknown> {
+    return this.#channel.call(type, { ...this.#names, ...fields }, writes);
   }
 
   /** The row of `key`, or `null` if the replica does not have it. */
@@ -321,5 +329,15 @@ export class Table<T extends object = Row> {
 
   async delete(key: Row): Promise<void> {
     await this.#call('delete', { key }, true);
+  }
+
+  /** Watches the row of `key`: `null` while the replica does not have it. */
+  watch(key: Row): Watch<Readonly<T> | null> {
+    return new Watch(this.#channel, 'watch', { ...this.#names, key });
+  }
+
+  /** Watches the rows of `scan`: all of the table, by default. */
+  watchScan(scan?: Scan): Watch<readonly Readonly<T>[]> {
+    return new Watch(this.#channel, 'watchScan', { ...this.#names, ...(scan === undefined ? {} : { scan }) });
   }
 }

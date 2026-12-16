@@ -14,7 +14,10 @@
     "test": "node --test 'test/*.test.mjs' && node test/run.mjs"
   },
   "devDependencies": {
+    "esbuild": "0.28.2",
     "playwright": "1.63.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "6.0.2"
   },
   "exports": {

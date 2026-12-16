@@ -1,6 +1,7 @@
 // What the page says to its Worker: each call is a message with an id of its own, which the reply
-// to that id resolves or rejects, in any order; and each token that the Worker asks for is
-// answered with what the option `token` gives.
+// to that id resolves or rejects, in any order; each value of a subscription goes to its watch,
+// and is confirmed at once; and each token that the Worker asks for is answered with what the
+// option `token` gives.
 import {
   outcomeUnknown,
   posted,
@@ -18,21 +19,34 @@ export interface TokenRequest {
 /** The option `token`: the token of a room, or `null` for none. */
 export type TokenProvider = (request: TokenRequest) => Promise<string | null> | string | null;
 
-/** A call in flight: what settles its promise, and whether it writes (or discards). */
+/** What takes the values of a subscription, its errors and its end. */
+export interface Sink {
+  value(value: unknown): void;
+  error(error: ZemdbError): void;
+  ended(): void;
+}
+
+/**
+ * A call in flight: what settles its promise, whether it writes (or discards), and, for a
+ * subscription, what takes its values.
+ */
 interface Pending {
   resolve: (value: unknown) => void;
   reject: (error: ZemdbError) => void;
   writes: boolean;
+  sink?: Sink;
 }
 
 /**
- * The messages between the page and its Worker. It keeps each call in flight until its reply,
- * and nothing else. It sends each message once: a write or a discard is never sent again.
+ * The messages between the page and its Worker. It keeps each call in flight until its reply, and
+ * each subscription until its end or its `unwatch`, and nothing else. It sends each message once:
+ * a write or a discard is never sent again.
  */
 export class Channel {
   #worker: Worker | null;
   #next = 1;
   readonly #pending = new Map<number, Pending>();
+  readonly #subscriptions = new Map<number, Sink>();
   readonly #token: TokenProvider | undefined;
   readonly #listener = (event: MessageEvent): void => this.#received(event.data);
 
@@ -52,6 +66,24 @@ export class Channel {
    * if its reply does not come, it is `OutcomeUnknown`, and else `Terminated`.
    */
   call(type: string, fields: object = {}, writes = false): Promise<unknown> {
+    return this.#post(type, fields, { writes });
+  }
+
+  /**
+   * Posts the command `type` of a subscription with `fields`: the id of the subscription, whose
+   * values go to `sink` from its reply on, each confirmed as it comes, until its end.
+   */
+  subscribe(type: string, fields: object, sink: Sink): Promise<number> {
+    return this.#post(type, fields, { writes: false, sink }) as Promise<number>;
+  }
+
+  /** Ends `subscription`: nothing of it goes to its sink anymore. */
+  async unsubscribe(subscription: number): Promise<void> {
+    this.#subscriptions.delete(subscription);
+    await this.call('unwatch', { subscription });
+  }
+
+  #post(type: string, fields: object, { writes, sink }: { writes: boolean; sink?: Sink }): Promise<unknown> {
     const worker = this.#worker;
     if (worker === null) {
       return Promise.reject(terminated());
@@ -67,14 +99,14 @@ export class Channel {
         reject(new ZemdbError('InvalidOperation', 'Invalid operation: a value of the call does not clone'));
         return;
       }
-      this.#pending.set(id, { resolve, reject, writes });
+      this.#pending.set(id, { resolve, reject, writes, sink });
     });
   }
 
   /**
    * Terminates the Worker, whose messages no longer reach the page, also those already in its
    * queue: each call in flight fails, a write or a discard with `OutcomeUnknown`, the rest with
-   * `Terminated`.
+   * `Terminated`, and each subscription ends.
    */
   end(): void {
     const worker = this.#worker;
@@ -88,6 +120,11 @@ export class Channel {
     this.#pending.clear();
     for (const { reject, writes } of pending) {
       reject(writes ? outcomeUnknown() : terminated());
+    }
+    const sinks = [...this.#subscriptions.values()];
+    this.#subscriptions.clear();
+    for (const sink of sinks) {
+      sink.ended();
     }
   }
 
@@ -105,9 +142,31 @@ export class Channel {
       this.#pending.delete(reply.id);
       if (reply.error !== undefined) {
         pending.reject(posted(reply.error));
-      } else {
-        pending.resolve(reply.value);
+        return;
       }
+      if (pending.sink !== undefined) {
+        // Before the next message: the first value comes after the reply.
+        this.#subscriptions.set(reply.value as number, pending.sink);
+      }
+      pending.resolve(reply.value);
+    } else if (message.type === 'value') {
+      const notice = data as { subscription: number; value?: unknown; error?: PostedError };
+      const sink = this.#subscriptions.get(notice.subscription);
+      if (sink === undefined) {
+        return;
+      }
+      if (notice.error !== undefined) {
+        sink.error(posted(notice.error));
+      } else {
+        sink.value(notice.value);
+      }
+      // Kept: the Worker may post the next one. Its reply says nothing.
+      this.call('confirm', { subscription: notice.subscription }).catch(() => undefined);
+    } else if (message.type === 'ended') {
+      const { subscription } = data as { subscription: number };
+      const sink = this.#subscriptions.get(subscription);
+      this.#subscriptions.delete(subscription);
+      sink?.ended();
     } else if (message.type === 'token') {
       void this.#answer(data as { request: number } & TokenRequest);
     }

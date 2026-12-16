@@ -15,6 +15,12 @@
 //   event, and replies nothing.
 // - `api`: each call of the API against the test server, with the tokens of the test server, in
 //   the two modes of `int64`, and the errors that the calls give.
+// - `watch`: the `watch` and `watchScan` of the API against the test server: their values, the
+//   reference that stays without a new one, the error with the last value, one value in flight
+//   at a time (as the Worker sees it), the close, and the end with the close and the discard of
+//   the room.
+// - `react`: a `watch` in a component of React with `useSyncExternalStore` (`test/react.mjs`,
+//   bundled as `react.js`).
 
 import { open as openClient, ZemdbError } from '/dist/index.js';
 
@@ -119,6 +125,59 @@ function expect(condition, what) {
     throw new Error(what);
   }
 }
+
+// A room of the test server with the table `notes`, and the options of a client of this run with
+// the tokens of the test server.
+async function prepared(prefix) {
+  const roomId = `${prefix}-${run}`;
+  await harness('/harness/admin/schemas', { schema_id: roomId, schema: SCHEMA }, 201);
+  await harness('/harness/admin/rooms', { room_id: roomId, schema_id: roomId, lifecycle: {} }, 201);
+  const token = (request) => harness('/harness/token', { client_id: request.clientId, room_id: request.roomId }, 200);
+  const options = { server: location.origin, person: 'package-tests', directory: `zemdb-package-tests/${run}`, token };
+  return { roomId, options };
+}
+
+// The first state of `watch` for which `wanted` holds, now or once it comes.
+function until(watch, wanted, what) {
+  return within(new Promise((resolve) => {
+    const check = () => {
+      const snapshot = watch.getSnapshot();
+      if (wanted(snapshot)) {
+        unsubscribe();
+        resolve(snapshot);
+      }
+    };
+    const unsubscribe = watch.subscribe(check);
+    check();
+  }), what);
+}
+
+// A Worker of the package that counts, as it sees them, the values that it posts and the confirms
+// that the page posts: `twice` counts a value of a subscription that came before the confirm of
+// the one before.
+function counted(flight) {
+  const worker = new Worker('/dist/worker.js', { type: 'module' });
+  const unconfirmed = new Set();
+  worker.addEventListener('message', ({ data }) => {
+    if (data?.type === 'value') {
+      flight.values += 1;
+      flight.twice += unconfirmed.has(data.subscription) ? 1 : 0;
+      unconfirmed.add(data.subscription);
+    }
+  });
+  const post = worker.postMessage.bind(worker);
+  worker.postMessage = (message, ...rest) => {
+    if (message?.type === 'confirm') {
+      flight.confirms += 1;
+      unconfirmed.delete(message.subscription);
+    }
+    post(message, ...rest);
+  };
+  return worker;
+}
+
+const ready = (snapshot) => snapshot.status === 'ready';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const show = (value) => JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? `${v}n` : v));
 
@@ -275,6 +334,113 @@ const cases = {
     await again.discard();
     await big.shutdown();
     return { persisted: client.persisted, codes: [range, unique, missing, wrong, nothing, notAes, closed, inUse, terminated].map((e) => e.code) };
+  },
+
+  async watch() {
+    const { roomId, options } = await prepared('watch');
+    const flight = { values: 0, confirms: 0, twice: 0 };
+    const client = await within(openClient({ ...options, worker: () => counted(flight) }), 'open');
+    const room = await within(client.room(roomId), 'room');
+    const notes = room.table('notes');
+    const one = notes.watch({ id: 1 });
+    expect(one.getSnapshot().status === 'pending', `a new watch is ${show(one.getSnapshot())}`);
+    const missing = await until(one, ready, 'the first value');
+    expect(missing.value === null && Object.isFrozen(missing), `a missing row gave ${show(missing)}`);
+    await notes.insert({ id: 1, text: 'one', big: 1 });
+    const first = await until(one, (s) => ready(s) && s.value !== null, 'the row inserted');
+    expect(first.value.text === 'one' && Object.isFrozen(first.value), `the row gave ${show(first)}`);
+
+    // A row of another key, which another watch sees, does not change its reference.
+    const all = notes.watchScan({ columns: ['id', 'text'] });
+    await notes.insert({ id: 2, text: 'two' });
+    const both = await until(all, (s) => ready(s) && s.value.length === 2, 'the two rows');
+    expect(Object.isFrozen(both.value) && both.value.every(Object.isFrozen), 'the rows are not frozen');
+    await sleep(200);
+    expect(one.getSnapshot() === first, `a row of another key gave ${show(one.getSnapshot())}`);
+    const watching = (await room.status()).watches;
+    expect(watching === 2, `the room counts ${watching} watches`);
+
+    // An error keeps the last value, and a value after it is ready.
+    await notes.update({ id: 1 }, { big: 2n ** 60n });
+    const error = await until(one, (s) => s.status === 'error', 'the error past 2^53');
+    expect(error.error instanceof ZemdbError && error.error.code === 'OutOfRange' && error.value === first.value,
+      `the error gave ${show(error)}`);
+    await notes.update({ id: 1 }, { big: 2 });
+    await until(one, (s) => ready(s) && s.value.big === 2, 'the value after the error');
+
+    // Writes that do not wait for each other: one value in flight at a time.
+    await Promise.all(Array.from({ length: 30 }, (_, n) => notes.update({ id: 1 }, { big: n + 10 })));
+    await until(one, (s) => ready(s) && s.value.big === 39, 'the last of the writes');
+
+    // A close ends it at once, and nothing comes after it.
+    let told = 0;
+    one.subscribe(() => { told += 1; });
+    await one.close();
+    const closed = one.getSnapshot();
+    expect(closed.status === 'ended' && closed.value.big === 39 && told === 1, `the close gave ${show(closed)}, ${told}`);
+    const left = (await room.status()).watches;
+    expect(left === 1, `after the close the room counts ${left} watches`);
+    await notes.update({ id: 1 }, { text: 'after' });
+    await until(all, (s) => ready(s) && s.value[0].text === 'after', 'the write after the close');
+    await sleep(200);
+    expect(one.getSnapshot() === closed && told === 1, `after the close: ${show(one.getSnapshot())}, ${told}`);
+
+    // The close and the discard of the room end its watches, with their last value.
+    const two = notes.watch({ id: 2 });
+    await until(two, ready, 'the row 2');
+    await room.close();
+    const ended = await until(two, (s) => s.status === 'ended', 'the end with the close of the room');
+    expect(ended.value.text === 'two', `the end gave ${show(ended)}`);
+    const scanEnded = await until(all, (s) => s.status === 'ended', 'the end of the scan');
+    expect(scanEnded.value.length === 2, `the end of the scan gave ${show(scanEnded)}`);
+    const again = await within(client.room(roomId), 'the room again');
+    const three = again.table('notes').watch({ id: 2 });
+    await until(three, (s) => ready(s) && s.value?.text === 'two', 'the row 2 again');
+    await again.discard();
+    await until(three, (s) => s.status === 'ended', 'the end with the discard');
+
+    await client.shutdown();
+    expect(flight.twice === 0, `${flight.twice} values came before the confirm of the one before`);
+    expect(flight.values >= 6 && flight.confirms === flight.values,
+      `${flight.values} values and ${flight.confirms} confirms`);
+    return { values: flight.values };
+  },
+
+  async react() {
+    const { mount } = await import('./react.js');
+    const { roomId, options } = await prepared('react');
+    const client = await within(openClient(options), 'open');
+    const room = await within(client.room(roomId), 'room');
+    const notes = room.table('notes');
+    const watch = notes.watch({ id: 1 });
+    const element = document.createElement('p');
+    document.body.append(element);
+    const mounted = mount(watch, element);
+    const shown = (text) => within(new Promise((resolve) => {
+      const check = () => {
+        if (element.textContent === text) {
+          observer.disconnect();
+          resolve();
+        }
+      };
+      const observer = new MutationObserver(check);
+      observer.observe(element, { subtree: true, childList: true, characterData: true });
+      check();
+    }), `'${text}' on the page, which shows '${element.textContent}'`);
+    await shown('none');
+    await notes.insert({ id: 1, text: 'one' });
+    await shown('one');
+    const renders = mounted.renders();
+    await notes.insert({ id: 2, text: 'two' });
+    await notes.get({ id: 2 });
+    await sleep(200);
+    expect(mounted.renders() === renders, `${mounted.renders() - renders} renders without a value`);
+    await notes.update({ id: 1 }, { text: 'changed' });
+    await shown('changed');
+    mounted.unmount();
+    await watch.close();
+    await client.shutdown();
+    return { renders: mounted.renders() };
   },
 };
 

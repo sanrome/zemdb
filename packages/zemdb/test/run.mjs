@@ -1,6 +1,7 @@
 // The tests of the package in a browser, with Playwright: it builds the directory that the test
 // server of the browser harness serves (the page of `test/www`; the package as `npm run build`
-// leaves it in `dist/`, as `/dist/`; and the package without its wasm, as `/broken/`), starts that
+// leaves it in `dist/`, as `/dist/`; the package without its wasm, as `/broken/`; and the component
+// of React of `test/react.mjs`, bundled with React as `react.js`), starts that
 // server on it, and runs each case of the page (`test/www/page.js`) in a context of its own, with
 // its own Origin Private File System.
 //
@@ -12,11 +13,14 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { buildSync } from 'esbuild';
 import playwright from 'playwright';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..');
-const CASES = ['open', 'refused', 'broken', 'api'];
+const CASES = ['open', 'refused', 'broken', 'api', 'watch', 'react'];
+// The cases with no error on the console.
+const QUIET = ['open', 'api', 'watch', 'react'];
 const CASE_TIMEOUT_MS = 30000;
 const SERVER_TIMEOUT_MS = 10000;
 
@@ -57,6 +61,15 @@ function assemble() {
     cpSync(join(root, 'dist'), join(www, 'dist'), { recursive: true });
     cpSync(join(root, 'dist'), join(www, 'broken'), { recursive: true });
     rmSync(join(www, 'broken', 'zemdb_bg.wasm'));
+    // In development, React says on the console what it warns of.
+    buildSync({
+      entryPoints: [join(here, 'react.mjs')],
+      bundle: true,
+      format: 'esm',
+      outfile: join(www, 'react.js'),
+      define: { 'process.env.NODE_ENV': '"development"' },
+      logLevel: 'warning',
+    });
   } catch (error) {
     rmSync(www, { recursive: true, force: true });
     throw error;
@@ -114,7 +127,7 @@ async function runCase(browser, url, name) {
     await page.goto(`${url}index.html?case=${name}&run=${randomUUID()}`);
     await page.waitForFunction(() => window.result !== undefined, null, { timeout: CASE_TIMEOUT_MS });
     const result = await page.evaluate(() => window.result);
-    if (result.ok && ['open', 'api'].includes(name) && errors.length > 0) {
+    if (result.ok && QUIET.includes(name) && errors.length > 0) {
       return { ok: false, why: `errors on the console: ${errors.join(' | ')}` };
     }
     return result;
