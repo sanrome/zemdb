@@ -3,9 +3,12 @@
 // leaves it in `dist/`, as `/dist/`; the package without its wasm, as `/broken/`; and the component
 // of React of `test/react.mjs`, bundled with React as `react.js`), starts that
 // server on it, and runs each case of the page (`test/www/page.js`) in a context of its own, with
-// its own Origin Private File System.
+// its own Origin Private File System. A case that asks on its console (`package away`) is taken to
+// another page and back; `away` runs in a Chromium of its own with its bfcache (Playwright turns
+// it off), as the harness of the browser does, and not in Firefox, which keeps no page with Web
+// Locks in its bfcache.
 //
-// usage: node test/run.mjs [--browser chromium|firefox] [--server <binary>]
+// usage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>]
 import { spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,9 +21,10 @@ import playwright from 'playwright';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..');
-const CASES = ['open', 'refused', 'broken', 'api', 'watch', 'react'];
+const CASES = ['open', 'refused', 'broken', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'crash'];
+const CHROMIUM_ONLY = ['away'];
 // The cases with no error on the console.
-const QUIET = ['open', 'api', 'watch', 'react'];
+const QUIET = ['open', 'api', 'watch', 'react', 'away', 'freeze', 'hidden'];
 const CASE_TIMEOUT_MS = 30000;
 const SERVER_TIMEOUT_MS = 10000;
 
@@ -38,15 +42,17 @@ function parse(argv) {
     switch (argv[i]) {
       case '--browser': options.browser = value(); break;
       case '--server': options.server = value(); break;
+      case '--case': options.only = value(); break;
       default: usage(`unknown argument ${argv[i]}`);
     }
   }
   if (!['chromium', 'firefox'].includes(options.browser)) usage(`no browser ${options.browser}`);
+  if (options.only !== undefined && !CASES.includes(options.only)) usage(`no case ${options.only}`);
   return options;
 }
 
 function usage(problem) {
-  console.error(`${problem}\nusage: node test/run.mjs [--browser chromium|firefox] [--server <binary>]`);
+  console.error(`${problem}\nusage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>]`);
   process.exit(2);
 }
 
@@ -114,15 +120,37 @@ function startServer(binary, www) {
   });
 }
 
+// Does what the page asks on its console, once: takes it to another page and back from the bfcache
+// (`away`).
+function serve(page, url, errors) {
+  const done = new Set();
+  return async (text) => {
+    if (!text.startsWith('package ') || done.has(text)) {
+      return;
+    }
+    done.add(text);
+    try {
+      if (text === 'package away') {
+        await page.goto(new URL('away.html', url).href);
+        await page.goBack({ waitUntil: 'commit' });
+      }
+    } catch (error) {
+      errors.push(`the runner: ${text}: ${error.message}`);
+    }
+  };
+}
+
 // Runs `name` in a context of its own: its outcome, which `ok` says.
 async function runCase(browser, url, name) {
   const context = await browser.newContext();
+  const errors = [];
   try {
     const page = await context.newPage();
-    const errors = [];
+    const asked = serve(page, url, errors);
     page.on('pageerror', (error) => errors.push(String(error)));
     page.on('console', (message) => {
       if (message.type() === 'error') errors.push(message.text());
+      void asked(message.text());
     });
     await page.goto(`${url}index.html?case=${name}&run=${randomUUID()}`);
     await page.waitForFunction(() => window.result !== undefined, null, { timeout: CASE_TIMEOUT_MS });
@@ -132,7 +160,8 @@ async function runCase(browser, url, name) {
     }
     return result;
   } catch (error) {
-    return { ok: false, why: String(error?.message ?? error) };
+    const said = errors.length > 0 ? ` (on the console: ${errors.join(' | ')})` : '';
+    return { ok: false, why: `${String(error?.message ?? error)}${said}` };
   } finally {
     await context.close();
   }
@@ -144,12 +173,21 @@ async function main() {
   let server = null;
   let browser = null;
   let failed = 0;
+  const cases = CASES.filter((name) => (options.browser === 'chromium' || !CHROMIUM_ONLY.includes(name))
+    && (options.only === undefined || name === options.only));
   try {
     server = await startServer(options.server, www);
     browser = await playwright[options.browser].launch();
-    for (const name of CASES) {
+    for (const name of cases) {
       const started = Date.now();
-      const result = await runCase(browser, server.url, name);
+      // The Chromium of Playwright with its bfcache, not its shell without a window, which has none.
+      const own = name === 'away'
+        ? await playwright.chromium.launch({
+          executablePath: playwright.chromium.executablePath(),
+          ignoreDefaultArgs: ['--disable-back-forward-cache'],
+        })
+        : null;
+      const result = await runCase(own ?? browser, server.url, name).finally(() => own?.close());
       const took = `${Date.now() - started} ms`;
       if (result.ok) {
         const { ok, ...said } = result;
@@ -167,7 +205,7 @@ async function main() {
     }
     rmSync(www, { recursive: true, force: true });
   }
-  console.log(`${options.browser}: ${CASES.length - failed} of ${CASES.length} cases passed`);
+  console.log(`${options.browser}: ${cases.length - failed} of ${cases.length} cases passed`);
   return failed === 0 ? 0 : 1;
 }
 

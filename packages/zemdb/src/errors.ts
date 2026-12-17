@@ -77,3 +77,22 @@ export const terminated = (): ZemdbError =>
 
 export const outcomeUnknown = (): ZemdbError =>
   new ZemdbError('OutcomeUnknown', 'The outcome of the write or the discard is unknown');
+
+/** The `InUse` of a call that does not fit among those that wait for a restoration of the client. */
+export const restoring = (waiting: number): ZemdbError =>
+  new ZemdbError(
+    'InUse',
+    `The directory of the client is in use, or no tab serves it: ${waiting} calls wait for the restoration of the client`,
+  );
+
+/** Reports the error of a callback of the application, as an error that nobody caught. */
+export function report(error: unknown): void {
+  const reportError = (globalThis as { reportError?: (error: unknown) => void }).reportError;
+  if (reportError !== undefined) {
+    reportError(error);
+  } else {
+    queueMicrotask(() => {
+      throw error;
+    });
+  }
+}

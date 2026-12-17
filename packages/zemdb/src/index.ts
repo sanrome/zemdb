@@ -1,7 +1,8 @@
 // The API of the package for a page: `open` starts the client in a dedicated Worker, and each
 // call of the client, of a room and of a table is a message to it (README.md).
-import { Channel, type TokenProvider, type TokenRequest } from './channel.js';
+import type { TokenProvider } from './channel.js';
 import { config, posted, type PostedError, ZemdbError } from './errors.js';
+import { Session } from './session.js';
 import { Watch } from './watch.js';
 
 export { ERROR_CODES, ZemdbError } from './errors.js';
@@ -172,7 +173,8 @@ async function persist(): Promise<boolean> {
  * Opens a client in a Worker of its own. A prerendered page waits until it is shown; then it asks
  * the browser to persist the storage, and creates the Worker without waiting for its answer, which
  * may wait for the person: `persisted` is that answer if it came before the open, and `false`
- * otherwise. It does not make the open fail.
+ * otherwise. It does not make the open fail. From then on the client follows the page (DC50): it
+ * terminates its Worker as the page goes away, and opens another one as it comes back.
  */
 export async function open(options: OpenOptions): Promise<ZemdbClient> {
   const sent = checked(options);
@@ -181,17 +183,10 @@ export async function open(options: OpenOptions): Promise<ZemdbClient> {
   void persist().then((answer) => {
     persisted = answer;
   });
-  const worker = options.worker !== undefined
-    ? options.worker()
-    : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  const channel = new Channel(worker, options.token);
-  try {
-    const clientId = (await channel.call('open', { options: sent })) as string;
-    return new ZemdbClient(channel, clientId, persisted);
-  } catch (error) {
-    channel.end();
-    throw error;
-  }
+  const create = options.worker ?? ((): Worker => new Worker(new URL('./worker.js', import.meta.url), { type: 'module' }));
+  const session = new Session(sent, create, options.token);
+  const clientId = await session.open();
+  return new ZemdbClient(session, clientId, persisted);
 }
 
 /** A client of ZemDB, in the Worker of the page. */
@@ -199,20 +194,19 @@ export class ZemdbClient {
   readonly clientId: string;
   /** Whether the browser said, before the open, that it persists the storage of the origin. */
   readonly persisted: boolean;
-  readonly #channel: Channel;
-  #shutdown: Promise<void> | undefined;
+  readonly #session: Session;
 
   /** @internal By `open`. */
-  constructor(channel: Channel, clientId: string, persisted: boolean) {
-    this.#channel = channel;
+  constructor(session: Session, clientId: string, persisted: boolean) {
+    this.#session = session;
     this.clientId = clientId;
     this.persisted = persisted;
   }
 
   /** Opens the room `roomId`. */
   async room(roomId: string): Promise<Room> {
-    await this.#channel.call('room', { roomId });
-    return new Room(this.#channel, roomId);
+    await this.#session.call('room', { roomId });
+    return new Room(this.#session, roomId);
   }
 
   /**
@@ -220,33 +214,31 @@ export class ZemdbClient {
    * `Terminated`, and one in flight too, or `OutcomeUnknown` for a write or a discard.
    */
   shutdown(): Promise<void> {
-    this.#shutdown ??= (async () => {
-      if (this.#channel.ended) {
-        return;
-      }
-      try {
-        await this.#channel.call('shutdown');
-      } finally {
-        this.#channel.end();
-      }
-    })();
-    return this.#shutdown;
+    return this.#session.shutdown();
+  }
+
+  /**
+   * Calls `callback` once the client is `Terminated` by an error of its Worker (a panic) or a
+   * restoration that fails (DC50), not by `shutdown`: at once if it is. What stops calling it.
+   */
+  onTerminated(callback: () => void): () => void {
+    return this.#session.onTerminated(callback);
   }
 }
 
 /** A room open in the client. */
 export class Room {
   readonly roomId: string;
-  readonly #channel: Channel;
+  readonly #session: Session;
 
   /** @internal By `ZemdbClient.room`. */
-  constructor(channel: Channel, roomId: string) {
-    this.#channel = channel;
+  constructor(session: Session, roomId: string) {
+    this.#session = session;
     this.roomId = roomId;
   }
 
   #call(type: string, fields: object = {}, writes = false): Promise<unknown> {
-    return this.#channel.call(type, { roomId: this.roomId, ...fields }, writes);
+    return this.#session.call(type, { roomId: this.roomId, ...fields }, writes);
   }
 
   /**
@@ -254,7 +246,7 @@ export class Room {
    * interface or a type).
    */
   table<T extends object = Row>(name: string): Table<T> {
-    return new Table<T>(this.#channel, { roomId: this.roomId, table: name });
+    return new Table<T>(this.#session, { roomId: this.roomId, table: name });
   }
 
   /** Sets the key of the encrypted columns: an AES-GCM key of 256 bits that encrypts and decrypts. */
@@ -295,18 +287,18 @@ export class Room {
 
 /** A table of a room. Each write is sent once: if its reply does not come, `OutcomeUnknown`. */
 export class Table<T extends object = Row> {
-  readonly #channel: Channel;
+  readonly #session: Session;
   /** Its room and its name. */
   readonly #names: { roomId: string; table: string };
 
   /** @internal By `Room.table`. */
-  constructor(channel: Channel, names: { roomId: string; table: string }) {
-    this.#channel = channel;
+  constructor(session: Session, names: { roomId: string; table: string }) {
+    this.#session = session;
     this.#names = names;
   }
 
   #call(type: string, fields: object, writes = false): Promise<unknown> {
-    return this.#channel.call(type, { ...this.#names, ...fields }, writes);
+    return this.#session.call(type, { ...this.#names, ...fields }, writes);
   }
 
   /** The row of `key`, or `null` if the replica does not have it. */
@@ -333,11 +325,11 @@ export class Table<T extends object = Row> {
 
   /** Watches the row of `key`: `null` while the replica does not have it. */
   watch(key: Row): Watch<Readonly<T> | null> {
-    return new Watch(this.#channel, 'watch', { ...this.#names, key });
+    return new Watch(this.#session, 'watch', { ...this.#names, key });
   }
 
   /** Watches the rows of `scan`: all of the table, by default. */
   watchScan(scan?: Scan): Watch<readonly Readonly<T>[]> {
-    return new Watch(this.#channel, 'watchScan', { ...this.#names, ...(scan === undefined ? {} : { scan }) });
+    return new Watch(this.#session, 'watchScan', { ...this.#names, ...(scan === undefined ? {} : { scan }) });
   }
 }

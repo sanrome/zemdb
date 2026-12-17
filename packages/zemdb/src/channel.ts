@@ -1,7 +1,7 @@
-// What the page says to its Worker: each call is a message with an id of its own, which the reply
-// to that id resolves or rejects, in any order; each value of a subscription goes to its watch,
-// and is confirmed at once; and each token that the Worker asks for is answered with what the
-// option `token` gives.
+// What the page says to one Worker: each call is a message with an id of its own, which the reply
+// to that id resolves or rejects, in any order; each value of a subscription goes to its sink,
+// and is confirmed at once; each token that the Worker asks for is answered with what the option
+// `token` gives; and its `error` event is told.
 import {
   outcomeUnknown,
   posted,
@@ -38,9 +38,9 @@ interface Pending {
 }
 
 /**
- * The messages between the page and its Worker. It keeps each call in flight until its reply, and
- * each subscription until its end or its `unwatch`, and nothing else. It sends each message once:
- * a write or a discard is never sent again.
+ * The messages between the page and one Worker. It keeps each call in flight until its reply, and
+ * each subscription until its end, its `unwatch` or the end of the Worker, and nothing else. It
+ * sends each message once: a write or a discard is never sent again.
  */
 export class Channel {
   #worker: Worker | null;
@@ -49,11 +49,15 @@ export class Channel {
   readonly #subscriptions = new Map<number, Sink>();
   readonly #token: TokenProvider | undefined;
   readonly #listener = (event: MessageEvent): void => this.#received(event.data);
+  readonly #failed: () => void;
 
-  constructor(worker: Worker, token: TokenProvider | undefined) {
+  /** On `worker`, whose `error` event (a panic, or a load that fails) calls `failed`. */
+  constructor(worker: Worker, token: TokenProvider | undefined, failed: () => void) {
     this.#worker = worker;
     this.#token = token;
+    this.#failed = failed;
     worker.addEventListener('message', this.#listener);
+    worker.addEventListener('error', failed);
   }
 
   /** Whether the Worker was terminated. */
@@ -104,9 +108,10 @@ export class Channel {
   }
 
   /**
-   * Terminates the Worker, whose messages no longer reach the page, also those already in its
-   * queue: each call in flight fails, a write or a discard with `OutcomeUnknown`, the rest with
-   * `Terminated`, and each subscription ends, also one whose reply did not come.
+   * Terminates the Worker, whose messages and errors no longer reach the page, also those already
+   * in its queue: each call in flight fails, a write or a discard with `OutcomeUnknown`, the rest
+   * (a subscription whose reply did not come, too) with `Terminated`, and the subscriptions are
+   * let go without a word to their sinks: what becomes of a watch is of the session.
    */
   end(): void {
     const worker = this.#worker;
@@ -115,17 +120,13 @@ export class Channel {
     }
     this.#worker = null;
     worker.removeEventListener('message', this.#listener);
+    worker.removeEventListener('error', this.#failed);
     worker.terminate();
+    this.#subscriptions.clear();
     const pending = [...this.#pending.values()];
     this.#pending.clear();
-    for (const { reject, writes, sink } of pending) {
-      sink?.ended();
+    for (const { reject, writes } of pending) {
       reject(writes ? outcomeUnknown() : terminated());
-    }
-    const sinks = [...this.#subscriptions.values()];
-    this.#subscriptions.clear();
-    for (const sink of sinks) {
-      sink.ended();
     }
   }
 

@@ -1,6 +1,7 @@
 // A `watch` of the page: the state of a subscription of the Worker, for `useSyncExternalStore`.
-import type { Channel, Sink } from './channel.js';
-import type { ZemdbError } from './errors.js';
+import type { Sink } from './channel.js';
+import { report, type ZemdbError } from './errors.js';
+import type { Entry, Fields, Session } from './session.js';
 
 /**
  * The state of a watch: `pending` until its first value; `ready` with its value; `error` with
@@ -16,34 +17,29 @@ export type WatchSnapshot<V> =
 
 /**
  * A row, or the rows of a scan, as they keep changing. Its state changes its reference only when
- * a value, an error or the end comes; it keeps only the last value. It holds a subscription in the
- * Worker until it ends or `close` ends it.
+ * a value, an error or the end comes, and not for a value or an error the same as those it has
+ * (a Worker opened again publishes its first value, DC50); it keeps only the last value. It holds
+ * a subscription in the Worker until it ends or `close` ends it, also across the Workers of the
+ * page.
  */
 export class Watch<V> {
   #snapshot: WatchSnapshot<V> = Object.freeze({ status: 'pending' });
   /** The last value, if one came. */
   #last: { value: V } | undefined;
   readonly #callbacks = new Set<() => void>();
-  readonly #channel: Channel;
-  /** The subscription, once the Worker gave it; `undefined` if it gave an error. */
-  readonly #subscribed: Promise<number | undefined>;
+  readonly #session: Session;
+  readonly #entry: Entry;
   #closed: Promise<void> | undefined;
 
   /** @internal By `Table.watch` and `Table.watchScan`. */
-  constructor(channel: Channel, type: string, fields: object) {
-    this.#channel = channel;
+  constructor(session: Session, type: string, fields: Fields) {
+    this.#session = session;
     const sink: Sink = {
       value: (value) => this.#value(value as V),
       error: (error) => this.#error(error),
       ended: () => this.#end(),
     };
-    this.#subscribed = channel.subscribe(type, fields, sink).then(
-      (subscription) => subscription,
-      (error: ZemdbError) => {
-        this.#error(error);
-        return undefined;
-      },
-    );
+    this.#entry = session.watch(type, fields, sink);
   }
 
   /** Tells `callback` each time the state changes: what stops telling it. */
@@ -72,20 +68,25 @@ export class Watch<V> {
         return;
       }
       this.#end();
-      const subscription = await this.#subscribed;
-      if (subscription !== undefined) {
-        await this.#channel.unsubscribe(subscription).catch(() => undefined);
-      }
+      await this.#session.unwatch(this.#entry);
     })();
     return this.#closed;
   }
 
   #value(value: V): void {
+    const now = this.#snapshot;
+    if (now.status === 'ready' && same(now.value, value)) {
+      return;
+    }
     this.#last = { value: frozen(value) };
     this.#set({ status: 'ready', value: this.#last.value });
   }
 
   #error(error: ZemdbError): void {
+    const now = this.#snapshot;
+    if (now.status === 'error' && now.error.code === error.code && same(now.error.details, error.details)) {
+      return;
+    }
     this.#set({ status: 'error', error, ...this.#last });
   }
 
@@ -124,14 +125,30 @@ function frozen<V>(value: V): V {
   return typeof value === 'object' && value !== null ? Object.freeze(value) : value;
 }
 
-/** Reports the error of a subscriber, as an error that nobody caught. */
-function report(error: unknown): void {
-  const reportError = (globalThis as { reportError?: (error: unknown) => void }).reportError;
-  if (reportError !== undefined) {
-    reportError(error);
-  } else {
-    queueMicrotask(() => {
-      throw error;
-    });
+/**
+ * Whether two values are the same, as values of columns: each `number` by `Object.is` (`-0` is
+ * not `0`, and `NaN` is `NaN`), a `bigint` by its value, a `Date` by its time (an invalid one is
+ * the same as another), a `Uint8Array` byte by byte, an array element by element, and a row (or
+ * the details of an error) column by column.
+ */
+function same(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
   }
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && Object.is(a.getTime(), b.getTime());
+  }
+  if (a instanceof Uint8Array || b instanceof Uint8Array) {
+    return a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length
+      && a.every((byte, i) => byte === b[i]);
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => same(item, b[i]));
+  }
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+    return false;
+  }
+  const names = Object.keys(a);
+  return names.length === Object.keys(b).length
+    && names.every((name) => Object.hasOwn(b, name) && same((a as Record<string, unknown>)[name], (b as Record<string, unknown>)[name]));
 }

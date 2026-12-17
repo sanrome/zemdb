@@ -21,6 +21,20 @@
 //   the room.
 // - `react`: a `watch` in a component of React with `useSyncExternalStore` (`test/react.mjs`,
 //   bundled as `react.js`).
+// - `away` (Chromium, in a browser with its bfcache): the page goes to another page and comes
+//   back from the bfcache (the runner takes it, once it says `package away`): a write in flight
+//   on `pagehide` is `OutcomeUnknown`, and the server has it at most once; another Worker restores
+//   the key, the room and the watches, and a value that did not change (`NaN`, bytes, a date) is
+//   not told again.
+// - `freeze`: the events `freeze` and `resume` of the page, which the case dispatches (Chromium
+//   freezes no page of a context of Playwright): a write in flight is `OutcomeUnknown`; the calls
+//   during the restoration wait, and one past 1024 is `InUse`.
+// - `hidden`: a page with no `freeze` (Chromium's taken away), whose visibility the case sets, and
+//   with a deadline of 300 ms in place of 180 s: shown before the deadline, it keeps its Worker;
+//   hidden past it, it lets go of the directory, which another client then opens without
+//   `share`, and once shown it restores its watch.
+// - `crash`: a Worker of the package that throws (as a panic does, with its trap) leaves the
+//   client `Terminated`, with `onTerminated`; and an open whose module does not load fails.
 
 import { open as openClient, ZemdbError } from '/dist/index.js';
 
@@ -184,6 +198,37 @@ const ready = (snapshot) => snapshot.status === 'ready';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const show = (value) => JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? `${v}n` : v));
+
+// Workers of the package, which `made` keeps: for the option `worker`.
+function workers(script = '/dist/worker.js') {
+  const made = [];
+  const create = () => {
+    const worker = new Worker(script, { type: 'module' });
+    made.push(worker);
+    return worker;
+  };
+  return { made, create };
+}
+
+// The head of the room, once the replica caught up with the server.
+async function head(room) {
+  await room.sync();
+  return (await room.status()).headSeq;
+}
+
+// What `watch` tells from now on.
+function telling(watch) {
+  const told = [];
+  watch.subscribe(() => told.push(watch.getSnapshot()));
+  return told;
+}
+
+// The row that the watches of `away` and `freeze` see, with values that a structural comparison
+// takes as the same only if it compares them as columns (the engine keeps `-0` as `0`).
+const STILL = { id: 1, text: 'still', ratio: -0, big: 5, data: new Uint8Array([1, 2]), at: new Date(5) };
+
+// Asks the runner for `what` on the console.
+const ask = (what) => console.log(`package ${what}`);
 
 const cases = {
   async open() {
@@ -449,6 +494,167 @@ const cases = {
     return { renders: mounted.renders() };
   },
 };
+
+Object.assign(cases, {
+  async away() {
+    if (sessionStorage.getItem('away') !== null) {
+      throw new Error('the page came back loaded, not from the bfcache');
+    }
+    const { roomId, options } = await prepared('away');
+    // Before the listener of the package: the write is in flight as the page terminates its Worker.
+    let inFlight = null;
+    addEventListener('pagehide', () => {
+      inFlight ??= notes.update({ id: 3 }, { big: 3 }).then(() => 'done', (error) => error.code);
+    });
+    const client = await openClient(options);
+    const room = await client.room(roomId);
+    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    await room.setKey(key);
+    const notes = room.table('notes');
+    await notes.insert(STILL);
+    await notes.insert({ id: 2, text: 'two', ratio: NaN });
+    // The write in flight is of a row out of the scan.
+    await notes.insert({ id: 3, text: 'three' });
+    const still = notes.watch({ id: 1 });
+    const scan = notes.watchScan({ to: { key: { id: 2 } } });
+    await until(still, ready, 'the row');
+    await until(scan, (snapshot) => ready(snapshot) && snapshot.value.length === 2, 'the rows');
+    const told = telling(still);
+    const toldScan = telling(scan);
+    const before = await head(room);
+    sessionStorage.setItem('away', 'went');
+    const back = new Promise((resolve) => {
+      addEventListener('pageshow', (event) => event.persisted && resolve());
+    });
+    ask('away');
+    await within(back, 'the page back from the bfcache');
+    const outcome = await inFlight;
+    expect(outcome === 'OutcomeUnknown', `the write in flight gave ${outcome}`);
+    // It waits for the restoration.
+    const row = await notes.get({ id: 1 });
+    expect(row.big === 5, `the row is ${show(row)}`);
+    const after = await head(room);
+    expect(after - before <= 1n, `the server has ${after - before} writes of one`);
+    await sleep(300);
+    expect(told.length === 0, `the watch of a row that did not change was told ${told.length} times`);
+    expect(toldScan.length === 0, `the scan of rows that did not change was told ${toldScan.length} times`);
+    await notes.update({ id: 1 }, { text: 'moved' });
+    await until(still, (snapshot) => snapshot.value?.text === 'moved', 'the watch restored');
+    await still.close();
+    await scan.close();
+    await client.shutdown();
+    return { writes: Number(after - before) };
+  },
+
+  async freeze() {
+    const { roomId, options } = await prepared('freeze');
+    const { made, create } = workers();
+    let inFlight = null;
+    document.addEventListener('freeze', () => {
+      inFlight ??= notes.insert({ id: 3, text: 'three' }).then(() => 'done', (error) => error.code);
+    });
+    const client = await openClient({ ...options, worker: create });
+    const room = await client.room(roomId);
+    const notes = room.table('notes');
+    await notes.insert(STILL);
+    const still = notes.watch({ id: 1 });
+    await until(still, ready, 'the row');
+    const told = telling(still);
+    // After the listener of the package: the calls go during the restoration.
+    const waiting = new Promise((resolve) => {
+      document.addEventListener('resume', () => {
+        const calls = Array.from({ length: 1024 }, (_, n) => notes.get({ id: n % 4 }));
+        resolve({ calls, late: notes.get({ id: 1 }).then(() => 'done', (error) => error.code) });
+      }, { once: true });
+    });
+    document.dispatchEvent(new Event('freeze'));
+    document.dispatchEvent(new Event('resume'));
+    const { calls, late } = await waiting;
+    expect((await late) === 'InUse', `the call past 1024 gave ${await late}`);
+    const rows = await Promise.all(calls);
+    expect(rows[1].text === 'still', `a call that waited gave ${show(rows[1])}`);
+    expect((await inFlight) === 'OutcomeUnknown', `the write in flight gave ${await inFlight}`);
+    expect(made.length === 2, `${made.length} Workers`);
+    await sleep(300);
+    expect(told.length === 0, `the watch was told ${told.length} times`);
+    await notes.update({ id: 1 }, { text: 'moved' });
+    await until(still, (snapshot) => snapshot.value?.text === 'moved', 'the watch restored');
+    await client.shutdown();
+    return { workers: made.length };
+  },
+
+  async hidden() {
+    const { roomId, options } = await prepared('hidden');
+    delete Document.prototype.onfreeze;
+    expect(!('onfreeze' in document), 'the page has freeze');
+    const original = window.setTimeout;
+    window.setTimeout = (callback, ms, ...rest) => original(callback, ms === 180000 ? 300 : ms, ...rest);
+    let visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    const set = (state) => {
+      visibility = state;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const { made, create } = workers();
+    const client = await openClient({ ...options, worker: create });
+    const room = await client.room(roomId);
+    const notes = room.table('notes');
+    await notes.insert(STILL);
+    const still = notes.watch({ id: 1 });
+    await until(still, ready, 'the row');
+    set('hidden');
+    await sleep(100);
+    set('visible');
+    await sleep(600);
+    expect(made.length === 1, 'shown before the deadline, it keeps its Worker');
+    await notes.update({ id: 1 }, { text: 'kept' });
+    await until(still, (snapshot) => snapshot.value?.text === 'kept', 'the watch');
+    set('hidden');
+    await sleep(600);
+    // The directory is free: another client opens it without `share`, and shuts it down.
+    const other = new Worker('/dist/worker.js', { type: 'module' });
+    const listening = listen(other);
+    const { token, ...plain } = options;
+    other.postMessage({ id: 1, type: 'open', options: { ...plain, share: false } });
+    const opened = await replied(listening, 1, 'the open of another client');
+    expect(typeof opened.value === 'string', `the other client gave ${show(opened)}`);
+    other.postMessage({ id: 2, type: 'shutdown' });
+    await replied(listening, 2, 'the shutdown of the other client');
+    other.terminate();
+    set('visible');
+    await notes.update({ id: 1 }, { text: 'back' });
+    await until(still, (snapshot) => snapshot.value?.text === 'back', 'the watch restored');
+    expect(made.length === 2, `${made.length} Workers`);
+    await client.shutdown();
+    window.setTimeout = original;
+    return { workers: made.length };
+  },
+
+  async crash() {
+    const { roomId, options } = await prepared('crash');
+    const broken = await openClient({ ...options, worker: workers('/broken/worker.js').create })
+      .then(() => 'opened', (error) => error.code);
+    expect(broken === 'Terminated', `an open whose module does not load gave ${broken}`);
+    const { made, create } = workers('/crash.js');
+    const client = await openClient({ ...options, worker: create });
+    const room = await client.room(roomId);
+    const notes = room.table('notes');
+    await notes.insert(STILL);
+    const still = notes.watch({ id: 1 });
+    await until(still, ready, 'the row');
+    const ended = new Promise((resolve) => client.onTerminated(resolve));
+    const write = notes.update({ id: 1 }, { big: 6 }).then(() => 'done', (error) => error.code);
+    made[0].postMessage('crash');
+    await within(ended, 'onTerminated');
+    expect((await write) === 'OutcomeUnknown' || (await write) === 'done', `the write gave ${await write}`);
+    const after = await notes.get({ id: 1 }).then(() => 'done', (error) => error.code);
+    expect(after === 'Terminated', `a call after it gave ${after}`);
+    const snapshot = still.getSnapshot();
+    expect(snapshot.status === 'error' && snapshot.error.code === 'Terminated', `the watch is ${show(snapshot)}`);
+    await client.shutdown();
+    return { write: await write };
+  },
+});
 
 async function main() {
   const name = params.get('case');
