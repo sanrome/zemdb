@@ -58,8 +58,8 @@ export function follow(lifecycle: Lifecycle): () => void {
       visibility();
     }
   }
+  // A deadline that comes once the client ended does nothing.
   return () => {
-    clear();
     window.removeEventListener('pagehide', suspend);
     window.removeEventListener('pageshow', shown);
     page.removeEventListener('freeze', suspend);

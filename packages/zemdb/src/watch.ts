@@ -150,5 +150,5 @@ function same(a: unknown, b: unknown): boolean {
   }
   const names = Object.keys(a);
   return names.length === Object.keys(b).length
-    && names.every((name) => Object.hasOwn(b, name) && same((a as Record<string, unknown>)[name], (b as Record<string, unknown>)[name]));
+    && names.every((name) => same((a as Record<string, unknown>)[name], (b as Record<string, unknown>)[name]));
 }

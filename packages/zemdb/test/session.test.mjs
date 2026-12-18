@@ -5,8 +5,13 @@
 // values that do not change, the `error` of the Worker and a restoration that fails.
 import { test, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { open, ZemdbError } from '../dist/index.js';
 import { FakeWorker, settle } from './fake.mjs';
+
+setFlagsFromString('--expose-gc');
+const gc = runInNewContext('gc');
 
 const OPTIONS = { server: 'http://server', person: 'ana', directory: 'zemdb/test' };
 const HIDDEN_MS = 180_000;
@@ -14,10 +19,31 @@ const HIDDEN_MS = 180_000;
 // The Workers that the page created, in their order.
 let workers;
 
+// An event target that counts the listeners that it has.
+class Counted extends EventTarget {
+  #listening = [];
+
+  get listeners() {
+    return this.#listening.length;
+  }
+
+  addEventListener(type, listener, ...rest) {
+    if (!this.#listening.some((one) => one.type === type && one.listener === listener)) {
+      this.#listening.push({ type, listener });
+    }
+    super.addEventListener(type, listener, ...rest);
+  }
+
+  removeEventListener(type, listener, ...rest) {
+    this.#listening = this.#listening.filter((one) => one.type !== type || one.listener !== listener);
+    super.removeEventListener(type, listener, ...rest);
+  }
+}
+
 // A page: `window`, and a `document` with `freeze` or without it, shown or hidden.
 function page({ freeze = true, hidden = false } = {}) {
-  globalThis.window = new EventTarget();
-  const document = new EventTarget();
+  globalThis.window = new Counted();
+  const document = new Counted();
   document.visibilityState = hidden ? 'hidden' : 'visible';
   if (freeze) {
     document.onfreeze = null;
@@ -156,8 +182,20 @@ test('back from the bfcache, another Worker restores the keys, the modes, the ro
   pagehide();
   await failure(insert);
   pageshow();
+  // Each step waits for the replies of the one before.
+  const stepping = workers.at(-1);
+  await settle();
+  answer(stepping, 'open', { value: 'client-1' });
+  await settle();
+  assert.deepEqual(posted(stepping).map(({ type }) => type), ['open', 'setKey']);
+  answer(stepping, 'setKey');
+  await settle();
+  assert.deepEqual(posted(stepping).map(({ type }) => type), ['open', 'setKey', 'setFreshness']);
+  answer(stepping, 'setFreshness');
+  await settle();
+  assert.deepEqual(posted(stepping).slice(3).map(({ type }) => type), ['room', 'room']);
   const worker = await restore();
-  assert.notEqual(worker, workers[0]);
+  assert.equal(worker, stepping);
   assert.deepEqual(posted(worker), [
     { type: 'open', options: OPTIONS },
     { type: 'setKey', roomId: 'room-1', key },
@@ -207,8 +245,10 @@ test('a value or an error the same as the last one is not told again: -0, NaN, a
   for (const change of changed) {
     const before = watch.getSnapshot();
     value(worker, [{ ...rows()[0], ...change }], 20);
-    assert.notEqual(watch.getSnapshot(), before, `a change: ${Object.keys(change)}`);
+    const changed = watch.getSnapshot();
+    assert.notEqual(changed, before, `a change: ${Object.keys(change)}`);
     value(worker, rows(), 20);
+    assert.notEqual(watch.getSnapshot(), changed, `and back: ${Object.keys(change)}`);
   }
   value(worker, [...rows(), ...rows()], 20);
   const two = watch.getSnapshot();
@@ -335,14 +375,15 @@ test('a shutdown with the queue full cuts the restoration and answers: the calls
   for (const call of waiting) {
     assert.equal((await call).code, 'Terminated');
   }
+  assert.equal((await failure(notes.get({ id: 1 }))).code, 'Terminated', 'a call during the shutdown');
+  answer(worker, 'open', { value: 'client-1' });
+  await settle();
+  assert.deepEqual(posted(worker).map(({ type }) => type), ['open', 'shutdown'], 'the restoration does not go on');
   answer(worker, 'shutdown');
   await shutdown;
   assert.ok(worker.terminated);
   assert.equal(watch.getSnapshot().status, 'ended');
   assert.deepEqual([queued.getSnapshot().status, queued.getSnapshot().error?.code], ['error', 'Terminated']);
-  answer(worker, 'open', { value: 'client-1' });
-  await settle();
-  assert.deepEqual(posted(worker).map(({ type }) => type), ['open', 'shutdown'], 'the restoration does not go on');
   assert.equal((await failure(notes.get({ id: 1 }))).code, 'Terminated');
 });
 
@@ -356,6 +397,7 @@ test('a shutdown while the page is away answers at once, without a Worker', asyn
   assert.equal(watch.getSnapshot().status, 'ended');
   pageshow();
   assert.equal(workers.length, 1, 'the page is followed no more');
+  assert.equal(window.listeners + document.listeners, 0);
 });
 
 test('a watch closed during the restoration ends at once and is not restored, or is unwatched once subscribed', async () => {
@@ -426,8 +468,8 @@ test('freeze and resume terminate the Worker and restore it, as pagehide and pag
   fire(document, 'freeze');
   assert.ok(workers[0].terminated);
   fire(document, 'resume');
-  fire(window, 'pageshow', { persisted: true });
   const worker = await restore();
+  fire(window, 'pageshow', { persisted: true });
   assert.equal(workers.length, 2, 'once');
   value(worker, { id: 1 }, 20);
   assert.equal(watch.getSnapshot().status, 'ready');
@@ -464,6 +506,7 @@ test('an error of the Worker leaves the client Terminated, and calls onTerminate
     pagehide();
     pageshow();
     assert.equal(workers.length, 1, 'it does not open again');
+    assert.equal(window.listeners + document.listeners, 0, 'it follows the page no more');
     await client.shutdown();
   } finally {
     delete globalThis.reportError;
@@ -510,6 +553,7 @@ test('a page with no freeze terminates its Worker once hidden for 180 s, and ope
   const watch = await subscribed(notes.watch({ id: 1 }));
   document.visibilityState = 'hidden';
   fire(document, 'visibilitychange');
+  fire(document, 'visibilitychange');
   mock.timers.tick(HIDDEN_MS - 1);
   assert.ok(!workers[0].terminated, 'not before the deadline');
   document.visibilityState = 'visible';
@@ -554,4 +598,92 @@ test('a page with freeze has no deadline when hidden', async () => {
   fire(document, 'visibilitychange');
   mock.timers.tick(HIDDEN_MS * 2);
   assert.ok(!workers[0].terminated);
+});
+
+test('the callbacks of onTerminated are kept until they are called, or stopped', async () => {
+  const { client } = await opened();
+  let kept;
+  let stoppedKept;
+  (() => {
+    const callback = () => undefined;
+    kept = new WeakRef(callback);
+    client.onTerminated(callback);
+    const stopped = () => undefined;
+    stoppedKept = new WeakRef(stopped);
+    client.onTerminated(stopped)();
+  })();
+  await settle();
+  gc();
+  assert.notEqual(kept.deref(), undefined, 'kept until the client is Terminated');
+  assert.equal(stoppedKept.deref(), undefined, 'one stopped is kept no more');
+  fire(workers[0], 'error');
+  await settle();
+  gc();
+  assert.equal(kept.deref(), undefined, 'one called is kept no more');
+});
+
+test('a watch made while the page is away, and closed before it comes back, is not subscribed', async () => {
+  const { notes } = await opened();
+  pagehide();
+  const watch = notes.watch({ id: 1 });
+  const kept = notes.watch({ id: 2 });
+  await watch.close();
+  assert.equal(watch.getSnapshot().status, 'ended');
+  pageshow();
+  const worker = await restore();
+  assert.deepEqual(posted(worker).filter(({ type }) => type === 'watch').map(({ key }) => key), [{ id: 2 }]);
+  value(worker, { id: 2 }, 20);
+  assert.equal(kept.getSnapshot().status, 'ready');
+});
+
+test('a watch whose subscription failed is not subscribed again', async () => {
+  const { notes } = await opened();
+  const watch = notes.watch({ id: 1 });
+  await settle();
+  answer(workers[0], 'watch', { error: failed('Validation') });
+  await settle();
+  assert.equal(watch.getSnapshot().error.code, 'Validation');
+  pagehide();
+  pageshow();
+  const worker = await restore();
+  assert.deepEqual(posted(worker).map(({ type }) => type), ['open', 'room']);
+  assert.equal(watch.getSnapshot().error.code, 'Validation');
+});
+
+test('the page that goes away while the watches subscribe again cuts the restoration, and the calls keep waiting', async () => {
+  const { notes } = await opened();
+  const watch = await subscribed(notes.watch({ id: 1 }));
+  pagehide();
+  const waiting = notes.get({ id: 1 });
+  pageshow();
+  const cut = workers.at(-1);
+  await settle();
+  answer(cut, 'open', { value: 'client-1' });
+  await settle();
+  answer(cut, 'room');
+  await settle();
+  assert.equal(cut.last('watch').type, 'watch');
+  pagehide();
+  await settle();
+  assert.equal(cut.last('get'), undefined, 'the call did not go');
+  pageshow();
+  const worker = await restore();
+  answer(worker, 'get', { value: null });
+  assert.equal(await waiting, null);
+  value(worker, { id: 1 }, 20);
+  assert.equal(watch.getSnapshot().status, 'ready');
+});
+
+test('an error of the Worker during the shutdown fails it, Terminated, and calls no onTerminated', async () => {
+  const { client, notes } = await opened();
+  const watch = await subscribed(notes.watch({ id: 1 }));
+  let called = 0;
+  client.onTerminated(() => { called += 1; });
+  const shutdown = failure(client.shutdown());
+  await settle();
+  fire(workers[0], 'error');
+  assert.equal((await shutdown).code, 'Terminated');
+  assert.ok(workers[0].terminated);
+  assert.equal(called, 0);
+  assert.equal(watch.getSnapshot().status, 'ended');
 });

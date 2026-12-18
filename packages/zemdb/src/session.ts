@@ -262,6 +262,9 @@ export class Session {
       }
       return;
     }
+    if (!current()) {
+      return;
+    }
     // Neither fails with what the Worker took before.
     const quiet = (type: string, fields: object): Promise<unknown> => channel.call(type, fields).catch(() => undefined);
     await Promise.all([...this.#keys].map(([roomId, key]) => quiet('setKey', { roomId, key })));
