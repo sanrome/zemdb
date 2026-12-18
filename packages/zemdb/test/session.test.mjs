@@ -383,7 +383,7 @@ test('a shutdown with the queue full cuts the restoration and answers: the calls
   await shutdown;
   assert.ok(worker.terminated);
   assert.equal(watch.getSnapshot().status, 'ended');
-  assert.deepEqual([queued.getSnapshot().status, queued.getSnapshot().error?.code], ['error', 'Terminated']);
+  assert.deepEqual(queued.getSnapshot(), { status: 'ended' }, 'a watch that waited ends, as the others');
   assert.equal((await failure(notes.get({ id: 1 }))).code, 'Terminated');
 });
 
@@ -686,4 +686,99 @@ test('an error of the Worker during the shutdown fails it, Terminated, and calls
   assert.ok(workers[0].terminated);
   assert.equal(called, 0);
   assert.equal(watch.getSnapshot().status, 'ended');
+});
+
+test('a shutdown while the restoration waits for its open, its keys or its modes cuts it there', async () => {
+  for (const step of ['open', 'setKey', 'setFreshness']) {
+    workers = [];
+    const { client, room } = await opened();
+    for (const [call, type] of [[() => room.setKey({ a: 'key' }), 'setKey'], [() => room.setFreshness('manual'), 'setFreshness']]) {
+      const done = call();
+      await settle();
+      answer(workers[0], type);
+      await done;
+    }
+    pagehide();
+    pageshow();
+    const worker = workers.at(-1);
+    await settle();
+    if (step !== 'open') {
+      answer(worker, 'open', { value: 'client-1' });
+      await settle();
+    }
+    if (step === 'setFreshness') {
+      answer(worker, 'setKey');
+      await settle();
+    }
+    const shutdown = client.shutdown();
+    await settle();
+    answer(worker, step, step === 'open' ? { value: 'client-1' } : {});
+    await settle();
+    answer(worker, 'shutdown');
+    await shutdown;
+    const types = posted(worker).map(({ type }) => type);
+    assert.equal(types.at(-1), 'shutdown', `nothing after the shutdown, waiting for ${step}: ${types}`);
+    assert.ok(!types.includes('room'));
+  }
+});
+
+test('a room whose room answers after its close is not restored', async () => {
+  const { client, room } = await opened();
+  const again = client.room('room-1');
+  const closing = room.close();
+  await settle();
+  const [roomId, closeId] = [workers[0].last('room').id, workers[0].last('close').id];
+  workers[0].reply(roomId);
+  workers[0].reply(closeId);
+  await again;
+  await closing;
+  pagehide();
+  pageshow();
+  const worker = await restore();
+  assert.deepEqual(posted(worker).map(({ type }) => type), ['open']);
+});
+
+test('a watch closed while it waits leaves its place to another call', async () => {
+  const { notes } = await opened();
+  pagehide();
+  const watch = notes.watch({ id: 1 });
+  const waiting = [];
+  for (let n = 0; n < 1023; n += 1) {
+    waiting.push(notes.get({ id: n }));
+  }
+  await watch.close();
+  const last = notes.get({ id: 1023 });
+  pageshow();
+  const worker = await restore();
+  const gets = worker.posted.filter(({ type }) => type === 'get');
+  assert.equal(gets.length, 1024, 'the 1024th call took the place of the watch');
+  for (const { id } of gets) {
+    worker.reply(id, { value: null });
+  }
+  assert.equal(await last, null);
+  await Promise.all(waiting);
+});
+
+test('a Worker that cannot be created fails the open, and the page is followed no more', async () => {
+  const opening = open({ ...OPTIONS, worker: () => { throw new Error('refused by the policy'); } });
+  await assert.rejects(opening, /refused by the policy/);
+  assert.equal(window.listeners + document.listeners, 0);
+});
+
+test('the deadline of a hidden page goes with the shutdown, and keeps nothing', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  page({ freeze: false, hidden: true });
+  let kept;
+  await (async () => {
+    const token = () => null;
+    kept = new WeakRef(token);
+    const { client } = await opened({ token });
+    const shutdown = client.shutdown();
+    await settle();
+    answer(workers[0], 'shutdown');
+    await shutdown;
+  })();
+  await settle();
+  gc();
+  assert.equal(kept.deref(), undefined, 'the deadline keeps the client no more');
 });

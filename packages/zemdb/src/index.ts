@@ -173,7 +173,7 @@ async function persist(): Promise<boolean> {
  * Opens a client in a Worker of its own. A prerendered page waits until it is shown; then it asks
  * the browser to persist the storage, and creates the Worker without waiting for its answer, which
  * may wait for the person: `persisted` is that answer if it came before the open, and `false`
- * otherwise. It does not make the open fail. From then on the client follows the page (DC50): it
+ * otherwise. It does not make the open fail. From then on the client follows the page: it
  * terminates its Worker as the page goes away, and opens another one as it comes back.
  */
 export async function open(options: OpenOptions): Promise<ZemdbClient> {
@@ -219,7 +219,7 @@ export class ZemdbClient {
 
   /**
    * Calls `callback` once the client is `Terminated` by an error of its Worker (a panic) or a
-   * restoration that fails (DC50), not by `shutdown`: at once if it is. What stops calling it.
+   * restoration that fails, not by `shutdown`: at once if it is. What stops calling it.
    */
   onTerminated(callback: () => void): () => void {
     return this.#session.onTerminated(callback);

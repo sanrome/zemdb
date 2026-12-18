@@ -18,7 +18,7 @@ export type WatchSnapshot<V> =
 /**
  * A row, or the rows of a scan, as they keep changing. Its state changes its reference only when
  * a value, an error or the end comes, and not for a value or an error the same as those it has
- * (a Worker opened again publishes its first value, DC50); it keeps only the last value. It holds
+ * (a Worker opened again publishes its first value); it keeps only the last value. It holds
  * a subscription in the Worker until it ends or `close` ends it, also across the Workers of the
  * page.
  */

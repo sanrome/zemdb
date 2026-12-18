@@ -104,7 +104,8 @@ async function harness(path, body, status) {
   return text;
 }
 
-// A table `notes` with a column of each type, and a unique `text`.
+// A table `notes` with a column of each type, and a unique `text`; and a table `secrets` with an
+// encrypted column, which reads only with the key of the room.
 const column = (name, type, nullable = true) => ({ name, data_type: type, nullable, encrypted: false });
 const SCHEMA = {
   tables: [{
@@ -122,6 +123,12 @@ const SCHEMA = {
       column('uid', 'Uuid'),
     ],
     unique: [{ name: 'notes_text', columns: ['text'] }],
+  }, {
+    table_id: 1,
+    name: 'secrets',
+    primary_key: ['id'],
+    columns: [column('id', 'Int', false), { ...column('secret', 'String'), encrypted: true }],
+    unique: [],
   }],
 };
 
@@ -511,6 +518,8 @@ Object.assign(cases, {
     const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     await room.setKey(key);
     const notes = room.table('notes');
+    const secrets = room.table('secrets');
+    await secrets.insert({ id: 1, secret: 'kept' });
     await notes.insert(STILL);
     await notes.insert({ id: 2, text: 'two', ratio: NaN });
     // The write in flight is of a row out of the scan.
@@ -533,6 +542,8 @@ Object.assign(cases, {
     // It waits for the restoration.
     const row = await notes.get({ id: 1 });
     expect(row.big === 5, `the row is ${show(row)}`);
+    const secret = await secrets.get({ id: 1 }).then((found) => found?.secret, (error) => error.code);
+    expect(secret === 'kept', `the encrypted column, with the key restored, gave ${secret}`);
     const after = await head(room);
     expect(after - before <= 1n, `the server has ${after - before} writes of one`);
     await sleep(300);

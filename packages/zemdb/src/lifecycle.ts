@@ -1,4 +1,4 @@
-// The events of the page that terminate the Worker and open another one (DC50): `pagehide` and the
+// The events of the page that terminate the Worker and open another one: `pagehide` and the
 // `pageshow` of a page back from the back/forward cache; `freeze` and `resume` (Chromium); and,
 // where there is no `freeze` (Safari, whose Worker stops ~240 s after its page is hidden, with the
 // lock of the directory taken, and Firefox), a page hidden for `HIDDEN_MS`, until it is shown.
@@ -58,8 +58,8 @@ export function follow(lifecycle: Lifecycle): () => void {
       visibility();
     }
   }
-  // A deadline that comes once the client ended does nothing.
   return () => {
+    clear();
     window.removeEventListener('pagehide', suspend);
     window.removeEventListener('pageshow', shown);
     page.removeEventListener('freeze', suspend);

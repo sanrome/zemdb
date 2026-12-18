@@ -1,8 +1,8 @@
-// The client of the page across its Workers (DC50): the page terminates its Worker when it goes
+// The client of the page across its Workers: the page terminates its Worker when it goes
 // away (`pagehide`, `freeze`, or hidden for a while where there is no `freeze`), and once it comes
 // back it opens another one with the same options and restores what the page had there: its keys,
 // the modes of its rooms, its rooms and its watches, in that order. Meanwhile the calls of the
-// application wait, up to `WAITING`; a write or a discard is never sent again (DC54). An `error`
+// application wait, up to `WAITING`; a write or a discard is never sent again. An `error`
 // of the Worker, or a restoration that fails, leaves the client `Terminated`.
 import { Channel, type Sink, type TokenProvider } from './channel.js';
 import { report, restoring, terminated, type ZemdbError } from './errors.js';
@@ -19,17 +19,21 @@ export interface Entry {
   readonly type: string;
   readonly fields: Fields;
   readonly sink: Sink;
-  /** Whether it was closed: it is not subscribed again. */
-  closed: boolean;
+  /** Its place among the calls that wait for a restoration, while it has one. */
+  waiting?: Waiting;
   /** Its last subscription: the Worker of it, and its id, or `undefined` if it gave none. */
   channel?: Channel;
   subscribed?: Promise<number | undefined>;
 }
 
-/** A call that waits for a restoration: what sends it, and what fails it instead. */
+/**
+ * A call that waits for a restoration: what sends it, what fails it instead, and, for a watch,
+ * what ends it on a shutdown.
+ */
 interface Waiting {
   go: () => void;
   fail: (error: ZemdbError) => void;
+  end?: () => void;
 }
 
 type State = 'opening' | 'running' | 'suspended' | 'restoring' | 'ended';
@@ -62,8 +66,8 @@ export class Session {
 
   /** Opens the client in its first Worker: its id. If it fails, the session ends. */
   async open(): Promise<string> {
-    const channel = this.#start();
     try {
+      const channel = this.#start();
       const clientId = (await channel.call('open', { options: this.#options })) as string;
       this.#state = 'running';
       return clientId;
@@ -91,21 +95,26 @@ export class Session {
 
   /** Subscribes `sink` to what `type` and `fields` read: at once, or once a restoration ends. */
   watch(type: string, fields: Fields, sink: Sink): Entry {
-    const entry: Entry = { type, fields, sink, closed: false };
+    const entry: Entry = { type, fields, sink };
     if (this.#state === 'running') {
       void this.#subscribe(entry);
     } else if (this.#state === 'ended') {
       void Promise.resolve().then(() => sink.error(terminated()));
     } else {
-      this.#wait({ go: () => void this.#subscribe(entry), fail: (error) => sink.error(error) });
+      entry.waiting = { go: () => void this.#subscribe(entry), fail: (error) => sink.error(error), end: () => sink.ended() };
+      this.#wait(entry.waiting);
     }
     return entry;
   }
 
   /** Ends `entry`, which is not subscribed again: its `unwatch`, once its subscription came. */
   async unwatch(entry: Entry): Promise<void> {
-    entry.closed = true;
     this.#watches.delete(entry);
+    // It waits no more: it leaves its place to another call.
+    const place = entry.waiting === undefined ? -1 : this.#waiting.indexOf(entry.waiting);
+    if (place >= 0) {
+      this.#waiting.splice(place, 1);
+    }
     const subscription = await entry.subscribed;
     if (subscription !== undefined) {
       await entry.channel?.unsubscribe(subscription).catch(() => undefined);
@@ -136,8 +145,13 @@ export class Session {
         return;
       }
       this.#state = 'ended';
-      for (const { fail } of this.#waiting.splice(0)) {
-        fail(terminated());
+      // A watch that waited ends, as the others do.
+      for (const { fail, end } of this.#waiting.splice(0)) {
+        if (end === undefined) {
+          fail(terminated());
+        } else {
+          end();
+        }
       }
       const channel = this.#channel;
       try {
@@ -170,14 +184,18 @@ export class Session {
 
   /**
    * Posts a call to the Worker now, and keeps what its reply changes of what is restored. A room
-   * whose `close` or `discard` is sent is not restored, whatever it answers.
+   * whose `close` or `discard` settles is not restored, whatever it answers (one in flight settles
+   * as the Worker ends), also if a `room` of it sent before answers after it.
    */
   #send(type: string, fields: { roomId?: string; key?: unknown; freshness?: unknown }, writes: boolean): Promise<unknown> {
     const { roomId = '' } = fields;
-    if (type === 'close' || type === 'discard') {
-      this.#rooms.delete(roomId);
-    }
     const reply = (this.#channel as Channel).call(type, fields, writes);
+    if (type === 'close' || type === 'discard') {
+      const left = (): void => {
+        this.#rooms.delete(roomId);
+      };
+      reply.then(left, left);
+    }
     reply.then(() => {
       if (type === 'room') {
         this.#rooms.add(roomId);
@@ -196,10 +214,7 @@ export class Session {
    * Subscribes `entry` in the Worker now: its subscription, or `undefined` if it gave none. Its
    * error, unless the Worker ended first, is its last state.
    */
-  #subscribe(entry: Entry): Promise<number | undefined> | undefined {
-    if (entry.closed) {
-      return undefined;
-    }
+  #subscribe(entry: Entry): Promise<number | undefined> {
     const channel = this.#channel as Channel;
     this.#watches.add(entry);
     const sink: Sink = {
@@ -268,7 +283,13 @@ export class Session {
     // Neither fails with what the Worker took before.
     const quiet = (type: string, fields: object): Promise<unknown> => channel.call(type, fields).catch(() => undefined);
     await Promise.all([...this.#keys].map(([roomId, key]) => quiet('setKey', { roomId, key })));
+    if (!current()) {
+      return;
+    }
     await Promise.all([...this.#modes].map(([roomId, freshness]) => quiet('setFreshness', { roomId, freshness })));
+    if (!current()) {
+      return;
+    }
     const failed = new Map<string, ZemdbError>();
     await Promise.all([...this.#rooms].map((roomId) => channel.call('room', { roomId }).catch((error: ZemdbError) => {
       failed.set(roomId, error);
