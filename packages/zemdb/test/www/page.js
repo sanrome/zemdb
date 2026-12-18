@@ -35,6 +35,15 @@
 //   `share`, and once shown it restores its watch.
 // - `crash`: a Worker of the package that throws (as a panic does, with its trap) leaves the
 //   client `Terminated`, with `onTerminated`; and an open whose module does not load fails.
+// - `frozen` (Chromium, in a Chromium reached through CDP): the leader in a second page, which
+//   the runner freezes: with its `freeze` kept from the package, the restoration of this page
+//   waits, and ends once the leader runs again, or once its page closes; with the `freeze` of the
+//   package, its Worker terminates, this page leads, and the second, active again, follows it.
+// - `deadline`: the option 1 of Safari in two pages: the leader hidden past the deadline lets go
+//   of the directory, the second page leads, and this one, shown, follows it with its watch.
+// - `relay` (Chromium, with its bfcache): the page of the leader goes away, the second page leads,
+//   and this one, back from the bfcache, follows it with its watch.
+// - `peer`: the second page of the three, which the first asks on a `BroadcastChannel`.
 
 import { open as openClient, ZemdbError } from '/dist/index.js';
 
@@ -253,7 +262,7 @@ function simulated() {
 }
 
 // Asks the runner to set the lifecycle state of the second page (`frozen` or `active`) through
-// CDP, and waits until it says it did.
+// CDP, or to close it (`closed`), and waits until it says it did.
 async function lifecycle(state) {
   const answer = new Promise((resolve) => { window.lifecycleSet = resolve; });
   ask(`lifecycle ${state}`);
@@ -297,17 +306,17 @@ async function second(features) {
 // Once this client leads, which it does once a read goes: a write before it might go to a leader
 // that went away, and be `OutcomeUnknown`. How many reads failed before.
 async function leads(notes) {
+  const deadline = Date.now() + LIMIT_MS;
   for (let failed = 0; ; failed += 1) {
     const read = await notes.get({ id: 1 }).then(() => null, (error) => error);
     if (read === null) return failed;
-    if (failed > 200) throw new Error(`no read went: ${read}`);
+    if (Date.now() > deadline) throw new Error(`no read went within ${LIMIT_MS} ms: ${read}`);
     await sleep(50);
   }
 }
 
-// The texts of what `watch` told, and whether one came twice in a row.
+// The texts of what `watch` told.
 const texts = (told) => told.map((snapshot) => snapshot.value?.text ?? snapshot.status);
-const twice = (told) => texts(told).some((text, at, all) => at > 0 && all[at - 1] === text);
 
 const cases = {
   async open() {
@@ -762,7 +771,7 @@ Object.assign(cases, {
       },
       async see({ text }) {
         await until(still, (snapshot) => snapshot.value?.text === text, `'${text}' in the second page`);
-        return { texts: texts(told), twice: twice(told) };
+        return texts(told);
       },
       async workers() {
         return made.length;
@@ -795,6 +804,8 @@ Object.assign(cases, {
   // listener of `freeze` kept from the package, as a page that does not run: the restoration of
   // this page waits, and ends once it runs again. Then with the `freeze` of the package, which
   // terminates its Worker: this page leads, and the second, active again, restores and follows it.
+  // Last, this page goes away and the second leads, frozen with its `freeze` kept: the restoration
+  // of this page waits, and ends once the runner closes the second page, and its Worker with it.
   async frozen() {
     const { roomId, options } = await prepared('frozen');
     const peer = await second();
@@ -824,17 +835,33 @@ Object.assign(cases, {
     await notes.update({ id: 1 }, { text: 'led' });
     await until(still, (snapshot) => snapshot.value?.text === 'led', 'the write of the new leader');
     await lifecycle('active');
-    const seen = await peer.ask('see', { text: 'led' });
+    await peer.ask('see', { text: 'led' });
     await notes.update({ id: 1 }, { text: 'back' });
-    const back = await peer.ask('see', { text: 'back' });
+    const seen = await peer.ask('see', { text: 'back' });
     const theirs = await peer.ask('workers');
     expect(theirs === 2, `the second page has ${theirs} Workers`);
-    expect(!seen.twice && !back.twice, `the second page was told ${show(back.texts)}`);
+    expect(show(seen) === show(['led', 'back']), `the second page was told ${show(seen)}`);
     await until(still, (snapshot) => snapshot.value?.text === 'back', 'the write after');
-    expect(show(texts(told)) === show(['led', 'back']), `the watch was told ${show(texts(told))}`);
-    await peer.ask('shutdown');
+    document.dispatchEvent(new Event('freeze'));
+    const handed = await peer.ask('write', { text: 'theirs' });
+    await peer.ask('block', { on: true });
+    await lifecycle('frozen');
+    document.dispatchEvent(new Event('resume'));
+    let restored = false;
+    const after = notes.get({ id: 1 }).finally(() => { restored = true; });
+    await sleep(1000);
+    const held = !restored;
+    await lifecycle('closed');
+    expect(held, 'the restoration did not wait for the frozen leader, the second time');
+    const last = await within(after, 'the read once the page of the leader closed');
+    expect(last?.text === 'theirs', `the read gave ${show(last)}`);
+    expect(made.length === 3, `${made.length} Workers`);
+    await notes.update({ id: 1 }, { text: 'mine' });
+    await until(still, (snapshot) => snapshot.value?.text === 'mine', 'the write of this page, the leader');
+    const all = show(texts(told));
+    expect(all === show(['led', 'back', 'theirs', 'mine']), `the watch was told ${all}`);
     await client.shutdown();
-    return { failed, workers: made.length, theirs };
+    return { failed, handed, workers: made.length, theirs };
   },
 
   // The option 1 of Safari, in two pages: this page, the leader, hidden past the deadline (as
@@ -861,7 +888,7 @@ Object.assign(cases, {
     expect(made.length === 2, `${made.length} Workers`);
     await notes.update({ id: 1 }, { text: 'back' });
     const seen = await peer.ask('see', { text: 'back' });
-    expect(!seen.twice, `the second page was told ${show(seen.texts)}`);
+    expect(show(seen) === show(['led', 'back']), `the second page was told ${show(seen)}`);
     await until(still, (snapshot) => snapshot.value?.text === 'back', 'the write after');
     expect(show(texts(told)) === show(['led', 'back']), `the watch was told ${show(texts(told))}`);
     await peer.ask('shutdown');
@@ -898,7 +925,7 @@ Object.assign(cases, {
     expect(made.length === 2, `${made.length} Workers`);
     await notes.update({ id: 1 }, { text: 'back' });
     const seen = await peer.ask('see', { text: 'back' });
-    expect(show(seen.texts) === show(['led', 'back']), `the second page was told ${show(seen.texts)}`);
+    expect(show(seen) === show(['led', 'back']), `the second page was told ${show(seen)}`);
     await until(still, (snapshot) => snapshot.value?.text === 'back', 'the write after');
     expect(show(texts(told)) === show(['led', 'back']), `the watch was told ${show(texts(told))}`);
     await peer.ask('shutdown');

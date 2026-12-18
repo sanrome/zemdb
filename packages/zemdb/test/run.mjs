@@ -7,8 +7,8 @@
 // the runner watches too. A case that asks on its console `package away` is taken to another page
 // and back, and if it has a second page, the runner asks it to write (`window.led`) while the
 // first is away; one that asks `package lifecycle frozen` or `package lifecycle active`, its
-// second page is given that state through CDP (`Page.setWebLifecycleState`), and the first page
-// is told (`window.lifecycleSet`). Some cases run only in Chromium, each in a browser of its own
+// second page is given that state through CDP (`Page.setWebLifecycleState`), and with
+// `package lifecycle closed` it is closed; the first page is told (`window.lifecycleSet`). Some cases run only in Chromium, each in a browser of its own
 // (OWN), as the harness of the browser does: `away` and `relay` in the Chromium of Playwright with
 // its bfcache (Playwright turns it off; Firefox keeps no page with Web Locks in its bfcache), and
 // `frozen` in a Chromium that the runner starts and reaches through CDP, whose pages Playwright
@@ -146,15 +146,22 @@ function serve(pages, url, errors) {
       if (text === 'package away' && !away) {
         away = true;
         await first.goto(new URL('away.html', url).href);
-        await second?.evaluate(() => window.led());
-        await first.goBack({ waitUntil: 'commit' });
+        try {
+          await second?.evaluate(() => window.led());
+        } finally {
+          await first.goBack({ waitUntil: 'commit' });
+        }
       } else if (text.startsWith('package lifecycle ')) {
         const state = text.slice('package lifecycle '.length);
         let said = state;
         try {
           if (second === undefined) throw new Error('there is no second page');
-          pages.cdp ??= await second.context().newCDPSession(second);
-          await pages.cdp.send('Page.setWebLifecycleState', { state });
+          if (state === 'closed') {
+            await second.close({ runBeforeUnload: false });
+          } else {
+            pages.cdp ??= await second.context().newCDPSession(second);
+            await pages.cdp.send('Page.setWebLifecycleState', { state });
+          }
         } catch (error) {
           said = `not set: ${error.message}`;
         }
@@ -227,7 +234,11 @@ async function freezable() {
   ];
   // In a process group of its own, which `close` ends whole.
   const child = spawn(playwright.chromium.executablePath(), args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
-  const exit = new Promise((resolve) => child.on('exit', resolve));
+  // Also if it did not start, which gives no `exit`.
+  const exit = new Promise((resolve) => {
+    child.on('exit', resolve);
+    child.on('error', resolve);
+  });
   const end = (signal) => {
     try {
       process.kill(-child.pid, signal);
@@ -287,8 +298,13 @@ async function main() {
     browser = await playwright[options.browser].launch();
     for (const name of cases) {
       const started = Date.now();
-      const { context, close } = await contextFor(name, browser);
-      const result = await runCase(context, server.url, name).finally(close);
+      // A browser of its own that does not start, or does not stop, fails its case only.
+      const result = await contextFor(name, browser).then(
+        ({ context, close }) => runCase(context, server.url, name).then(
+          (outcome) => close().then(() => outcome, (error) => ({ ok: false, why: `the browser did not close: ${error.message}` })),
+        ),
+        (error) => ({ ok: false, why: `no browser: ${error.message}` }),
+      );
       const took = `${Date.now() - started} ms`;
       if (result.ok) {
         const { ok, ...said } = result;
