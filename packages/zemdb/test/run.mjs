@@ -3,10 +3,17 @@
 // leaves it in `dist/`, as `/dist/`; the package without its wasm, as `/broken/`; and the component
 // of React of `test/react.mjs`, bundled with React as `react.js`), starts that
 // server on it, and runs each case of the page (`test/www/page.js`) in a context of its own, with
-// its own Origin Private File System. A case that asks on its console (`package away`) is taken to
-// another page and back; `away` runs in a Chromium of its own with its bfcache (Playwright turns
-// it off), as the harness of the browser does, and not in Firefox, which keeps no page with Web
-// Locks in its bfcache.
+// its own Origin Private File System. A case may open a second page (`window.open`), whose console
+// the runner watches too. A case that asks on its console `package away` is taken to another page
+// and back, and if it has a second page, the runner asks it to write (`window.led`) while the
+// first is away; one that asks `package lifecycle frozen` or `package lifecycle active`, its
+// second page is given that state through CDP (`Page.setWebLifecycleState`), and the first page
+// is told (`window.lifecycleSet`). Some cases run only in Chromium, each in a browser of its own
+// (OWN), as the harness of the browser does: `away` and `relay` in the Chromium of Playwright with
+// its bfcache (Playwright turns it off; Firefox keeps no page with Web Locks in its bfcache), and
+// `frozen` in a Chromium that the runner starts and reaches through CDP, whose pages Playwright
+// does not keep awake (its emulation of the focus, in its own contexts, keeps Chromium from
+// freezing them).
 //
 // usage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>]
 import { spawn } from 'node:child_process';
@@ -21,12 +28,17 @@ import playwright from 'playwright';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..');
-const CASES = ['open', 'refused', 'broken', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'crash'];
-const CHROMIUM_ONLY = ['away'];
-// The cases with no error on the console.
-const QUIET = ['open', 'api', 'watch', 'react', 'away', 'freeze', 'hidden'];
+const CASES = [
+  'open', 'refused', 'broken', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'crash',
+  'frozen', 'deadline', 'relay',
+];
+// The cases that run only in Chromium, each with the browser it runs in.
+const OWN = { away: 'bfcache', relay: 'bfcache', frozen: 'freezable' };
+// The cases with no error on the console, of either page.
+const QUIET = ['open', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'frozen', 'deadline', 'relay'];
 const CASE_TIMEOUT_MS = 30000;
 const SERVER_TIMEOUT_MS = 10000;
+const BROWSER_TIMEOUT_MS = 30000;
 
 function parse(argv) {
   const options = {
@@ -120,19 +132,33 @@ function startServer(binary, www) {
   });
 }
 
-// Does what the page asks on its console, once: takes it to another page and back from the bfcache
-// (`away`).
-function serve(page, url, errors) {
-  const done = new Set();
+// Does what the first page of `pages` asks on its console: takes it to another page and back from
+// the bfcache, once (`away`), with a write of its second page while it is away; and sets the
+// lifecycle state of its second page (`lifecycle`).
+function serve(pages, url, errors) {
+  let away = false;
   return async (text) => {
-    if (!text.startsWith('package ') || done.has(text)) {
+    if (!text.startsWith('package ')) {
       return;
     }
-    done.add(text);
+    const { first, second } = pages;
     try {
-      if (text === 'package away') {
-        await page.goto(new URL('away.html', url).href);
-        await page.goBack({ waitUntil: 'commit' });
+      if (text === 'package away' && !away) {
+        away = true;
+        await first.goto(new URL('away.html', url).href);
+        await second?.evaluate(() => window.led());
+        await first.goBack({ waitUntil: 'commit' });
+      } else if (text.startsWith('package lifecycle ')) {
+        const state = text.slice('package lifecycle '.length);
+        let said = state;
+        try {
+          if (second === undefined) throw new Error('there is no second page');
+          pages.cdp ??= await second.context().newCDPSession(second);
+          await pages.cdp.send('Page.setWebLifecycleState', { state });
+        } catch (error) {
+          said = `not set: ${error.message}`;
+        }
+        await first.evaluate((answer) => window.lifecycleSet(answer), said);
       }
     } catch (error) {
       errors.push(`the runner: ${text}: ${error.message}`);
@@ -140,20 +166,29 @@ function serve(page, url, errors) {
   };
 }
 
-// Runs `name` in a context of its own: its outcome, which `ok` says.
-async function runCase(browser, url, name) {
-  const context = await browser.newContext();
+// Runs `name` in `context`: its outcome, which `ok` says.
+async function runCase(context, url, name) {
   const errors = [];
   try {
     const page = await context.newPage();
-    const asked = serve(page, url, errors);
-    page.on('pageerror', (error) => errors.push(String(error)));
-    page.on('console', (message) => {
-      if (message.type() === 'error') errors.push(message.text());
-      void asked(message.text());
+    const pages = { first: page };
+    const asked = serve(pages, url, errors);
+    const watch = (watched, which) => {
+      watched.on('pageerror', (error) => errors.push(`${which}${String(error)}`));
+      watched.on('console', (message) => {
+        if (message.type() === 'error') errors.push(`${which}${message.text()}`);
+        if (watched === page) void asked(message.text());
+      });
+    };
+    watch(page, '');
+    context.on('page', (opened) => {
+      if (opened === page) return;
+      pages.second = opened;
+      watch(opened, '(second page) ');
     });
     await page.goto(`${url}index.html?case=${name}&run=${randomUUID()}`);
-    await page.waitForFunction(() => window.result !== undefined, null, { timeout: CASE_TIMEOUT_MS });
+    // By time: a page of the Chromium reached through CDP, without the focus, runs no animation frame.
+    await page.waitForFunction(() => window.result !== undefined, null, { timeout: CASE_TIMEOUT_MS, polling: 100 });
     const result = await page.evaluate(() => window.result);
     if (result.ok && QUIET.includes(name) && errors.length > 0) {
       return { ok: false, why: `errors on the console: ${errors.join(' | ')}` };
@@ -162,8 +197,80 @@ async function runCase(browser, url, name) {
   } catch (error) {
     const said = errors.length > 0 ? ` (on the console: ${errors.join(' | ')})` : '';
     return { ok: false, why: `${String(error?.message ?? error)}${said}` };
-  } finally {
-    await context.close();
+  }
+}
+
+// A context for `name`, in `browser` or in a browser of its own (OWN), and what closes it.
+async function contextFor(name, browser) {
+  if (OWN[name] === 'freezable') {
+    return freezable();
+  }
+  // The Chromium of Playwright with its bfcache, not its shell without a window, which has none.
+  const own = OWN[name] === 'bfcache'
+    ? await playwright.chromium.launch({
+      executablePath: playwright.chromium.executablePath(),
+      ignoreDefaultArgs: ['--disable-back-forward-cache'],
+    })
+    : null;
+  const context = await (own ?? browser).newContext();
+  return { context, close: () => (own === null ? context.close() : own.close()) };
+}
+
+// A Chromium that the runner starts, without a window, and reaches through CDP without the
+// defaults of Playwright, so that it can freeze its pages; its default context, and what stops it,
+// with its helpers and its profile.
+async function freezable() {
+  const profile = mkdtempSync(join(tmpdir(), 'zemdb-package-chromium-'));
+  const args = [
+    '--headless', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run',
+    '--no-default-browser-check', '--no-sandbox', '--disable-popup-blocking', 'about:blank',
+  ];
+  // In a process group of its own, which `close` ends whole.
+  const child = spawn(playwright.chromium.executablePath(), args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  const exit = new Promise((resolve) => child.on('exit', resolve));
+  const end = (signal) => {
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // The group already ended.
+    }
+  };
+  let connected = null;
+  const close = async () => {
+    await connected?.close().catch(() => {});
+    end('SIGTERM');
+    let timer;
+    const stopped = await Promise.race([
+      exit.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), BROWSER_TIMEOUT_MS); }),
+    ]);
+    clearTimeout(timer);
+    end('SIGKILL');
+    if (!stopped) await exit;
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  };
+  try {
+    const endpoint = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('the Chromium to freeze did not start')), BROWSER_TIMEOUT_MS);
+      let said = '';
+      child.stderr.on('data', (chunk) => {
+        said += chunk;
+        const listening = /DevTools listening on (ws:\/\/\S+)/.exec(said);
+        if (listening !== null) {
+          clearTimeout(timer);
+          resolve(listening[1]);
+        }
+      });
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    connected = await playwright.chromium.connectOverCDP(endpoint, { noDefaults: true });
+    return { context: connected.contexts()[0], close };
+  } catch (error) {
+    await close();
+    throw error;
   }
 }
 
@@ -173,21 +280,15 @@ async function main() {
   let server = null;
   let browser = null;
   let failed = 0;
-  const cases = CASES.filter((name) => (options.browser === 'chromium' || !CHROMIUM_ONLY.includes(name))
+  const cases = CASES.filter((name) => (options.browser === 'chromium' || OWN[name] === undefined)
     && (options.only === undefined || name === options.only));
   try {
     server = await startServer(options.server, www);
     browser = await playwright[options.browser].launch();
     for (const name of cases) {
       const started = Date.now();
-      // The Chromium of Playwright with its bfcache, not its shell without a window, which has none.
-      const own = name === 'away'
-        ? await playwright.chromium.launch({
-          executablePath: playwright.chromium.executablePath(),
-          ignoreDefaultArgs: ['--disable-back-forward-cache'],
-        })
-        : null;
-      const result = await runCase(own ?? browser, server.url, name).finally(() => own?.close());
+      const { context, close } = await contextFor(name, browser);
+      const result = await runCase(context, server.url, name).finally(close);
       const took = `${Date.now() - started} ms`;
       if (result.ok) {
         const { ok, ...said } = result;

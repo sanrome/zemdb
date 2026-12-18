@@ -237,6 +237,78 @@ const STILL = { id: 1, text: 'still', ratio: -0, big: 5, data: new Uint8Array([1
 // Asks the runner for `what` on the console.
 const ask = (what) => console.log(`package ${what}`);
 
+// A page without `freeze` (Chromium's taken away), whose visibility the case sets with the
+// function it gives, and whose deadline of 180 s is 300 ms.
+function simulated() {
+  delete Document.prototype.onfreeze;
+  expect(!('onfreeze' in document), 'the page has freeze');
+  const original = window.setTimeout;
+  window.setTimeout = (callback, ms, ...rest) => original(callback, ms === 180000 ? 300 : ms, ...rest);
+  let visibility = 'visible';
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+  return (state) => {
+    visibility = state;
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+}
+
+// Asks the runner to set the lifecycle state of the second page (`frozen` or `active`) through
+// CDP, and waits until it says it did.
+async function lifecycle(state) {
+  const answer = new Promise((resolve) => { window.lifecycleSet = resolve; });
+  ask(`lifecycle ${state}`);
+  const said = await within(answer, `the second page ${state}`);
+  expect(said === state, `the runner did not make the second page ${state}: ${said}`);
+}
+
+// The channel between the first page of a case and its second page (the case `peer`).
+const PEER = `zemdb-package-peer-${run}`;
+
+// Opens the second page, with the `features` of `window.open`, and waits until it listens:
+// `ask(what, fields)` resolves with its answer, on a channel of its own that it closes after, so
+// that the page keeps no channel open while it is away.
+async function second(features) {
+  let next = 0;
+  const answer = (id, what) => {
+    const channel = new BroadcastChannel(PEER);
+    return within(new Promise((resolve, reject) => {
+      channel.onmessage = ({ data }) => {
+        if (data?.from !== 'peer' || data.id !== id) return;
+        if (data.error === undefined) resolve(data.value);
+        else reject(new Error(`the second page, asked ${what}: ${data.error}`));
+      };
+    }), `the answer of the second page to ${what}`).finally(() => channel.close());
+  };
+  const listens = answer(0, 'whether it listens');
+  window.open(`index.html?case=peer&run=${run}`, '_blank', features);
+  await listens;
+  return {
+    ask(what, fields = {}) {
+      next += 1;
+      const answered = answer(next, what);
+      const channel = new BroadcastChannel(PEER);
+      channel.postMessage({ from: 'first', id: next, what, ...fields });
+      channel.close();
+      return answered;
+    },
+  };
+}
+
+// Once this client leads, which it does once a read goes: a write before it might go to a leader
+// that went away, and be `OutcomeUnknown`. How many reads failed before.
+async function leads(notes) {
+  for (let failed = 0; ; failed += 1) {
+    const read = await notes.get({ id: 1 }).then(() => null, (error) => error);
+    if (read === null) return failed;
+    if (failed > 200) throw new Error(`no read went: ${read}`);
+    await sleep(50);
+  }
+}
+
+// The texts of what `watch` told, and whether one came twice in a row.
+const texts = (told) => told.map((snapshot) => snapshot.value?.text ?? snapshot.status);
+const twice = (told) => texts(told).some((text, at, all) => at > 0 && all[at - 1] === text);
+
 const cases = {
   async open() {
     const worker = new Worker('/dist/worker.js', { type: 'module' });
@@ -596,16 +668,7 @@ Object.assign(cases, {
 
   async hidden() {
     const { roomId, options } = await prepared('hidden');
-    delete Document.prototype.onfreeze;
-    expect(!('onfreeze' in document), 'the page has freeze');
-    const original = window.setTimeout;
-    window.setTimeout = (callback, ms, ...rest) => original(callback, ms === 180000 ? 300 : ms, ...rest);
-    let visibility = 'visible';
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
-    const set = (state) => {
-      visibility = state;
-      document.dispatchEvent(new Event('visibilitychange'));
-    };
+    const set = simulated();
     const { made, create } = workers();
     const client = await openClient({ ...options, worker: create });
     const room = await client.room(roomId);
@@ -637,7 +700,6 @@ Object.assign(cases, {
     await until(still, (snapshot) => snapshot.value?.text === 'back', 'the watch restored');
     expect(made.length === 2, `${made.length} Workers`);
     await client.shutdown();
-    window.setTimeout = original;
     return { workers: made.length };
   },
 
@@ -664,6 +726,184 @@ Object.assign(cases, {
     expect(snapshot.status === 'error' && snapshot.error.code === 'Terminated', `the watch is ${show(snapshot)}`);
     await client.shutdown();
     return { write: await write };
+  },
+
+  // The second page of `frozen`, `deadline` and `relay`, which the first opens: a client of the
+  // directory with `share`, a watch of the row 1 of the room, and what the first page asks.
+  async peer() {
+    let client = null;
+    let notes = null;
+    let still = null;
+    let told = [];
+    let blocking = false;
+    const { made, create } = workers();
+    // Before the listener of the package, which then does not see the event: its leader stays.
+    addEventListener('freeze', (event) => {
+      if (blocking) event.stopImmediatePropagation();
+    }, true);
+    const asked = {
+      async open({ roomId, seed }) {
+        const token = (request) => harness('/harness/token', { client_id: request.clientId, room_id: request.roomId }, 200);
+        const directory = `zemdb-package-tests/${run}`;
+        client = await openClient({ server: location.origin, person: 'package-tests', directory, token, share: true, worker: create });
+        notes = (await client.room(roomId)).table('notes');
+        if (seed) await notes.insert({ id: 1, text: 'one' });
+        still = notes.watch({ id: 1 });
+        await until(still, ready, 'the row in the second page');
+        told = telling(still);
+      },
+      async block({ on }) {
+        blocking = on;
+      },
+      async write({ text }) {
+        const failed = await leads(notes);
+        await notes.update({ id: 1 }, { text });
+        return failed;
+      },
+      async see({ text }) {
+        await until(still, (snapshot) => snapshot.value?.text === text, `'${text}' in the second page`);
+        return { texts: texts(told), twice: twice(told) };
+      },
+      async workers() {
+        return made.length;
+      },
+      async shutdown() {
+        await still.close();
+        await client.shutdown();
+      },
+    };
+    const channel = new BroadcastChannel(PEER);
+    const answer = (message) => {
+      const back = new BroadcastChannel(PEER);
+      back.postMessage({ from: 'peer', ...message });
+      back.close();
+    };
+    channel.onmessage = ({ data }) => {
+      if (data?.from !== 'first') return;
+      asked[data.what](data).then(
+        (value) => answer({ id: data.id, value }),
+        (error) => answer({ id: data.id, error: String(error?.message ?? error) }),
+      );
+    };
+    // For the runner: once the first page went away, this client leads, and writes.
+    window.led = () => asked.write({ text: 'led' });
+    answer({ id: 0, value: null });
+    return new Promise(() => {});
+  },
+
+  // The leader in the second page, frozen through CDP, in a Chromium of its own. First with its
+  // listener of `freeze` kept from the package, as a page that does not run: the restoration of
+  // this page waits, and ends once it runs again. Then with the `freeze` of the package, which
+  // terminates its Worker: this page leads, and the second, active again, restores and follows it.
+  async frozen() {
+    const { roomId, options } = await prepared('frozen');
+    const peer = await second();
+    await peer.ask('open', { roomId, seed: true });
+    await peer.ask('block', { on: true });
+    const { made, create } = workers();
+    const client = await openClient({ ...options, share: true, worker: create });
+    const notes = (await client.room(roomId)).table('notes');
+    const still = notes.watch({ id: 1 });
+    await until(still, ready, 'the row');
+    const told = telling(still);
+    await lifecycle('frozen');
+    document.dispatchEvent(new Event('freeze'));
+    document.dispatchEvent(new Event('resume'));
+    let settled = false;
+    const read = notes.get({ id: 1 }).finally(() => { settled = true; });
+    await sleep(1000);
+    const waited = !settled;
+    await lifecycle('active');
+    expect(waited, 'the restoration did not wait for the frozen leader');
+    const row = await within(read, 'the read once the leader runs again');
+    expect(row?.text === 'one', `the read gave ${show(row)}`);
+    expect(made.length === 2, `${made.length} Workers`);
+    await peer.ask('block', { on: false });
+    await lifecycle('frozen');
+    const failed = await leads(notes);
+    await notes.update({ id: 1 }, { text: 'led' });
+    await until(still, (snapshot) => snapshot.value?.text === 'led', 'the write of the new leader');
+    await lifecycle('active');
+    const seen = await peer.ask('see', { text: 'led' });
+    await notes.update({ id: 1 }, { text: 'back' });
+    const back = await peer.ask('see', { text: 'back' });
+    const theirs = await peer.ask('workers');
+    expect(theirs === 2, `the second page has ${theirs} Workers`);
+    expect(!seen.twice && !back.twice, `the second page was told ${show(back.texts)}`);
+    await until(still, (snapshot) => snapshot.value?.text === 'back', 'the write after');
+    expect(show(texts(told)) === show(['led', 'back']), `the watch was told ${show(texts(told))}`);
+    await peer.ask('shutdown');
+    await client.shutdown();
+    return { failed, workers: made.length, theirs };
+  },
+
+  // The option 1 of Safari, in two pages: this page, the leader, hidden past the deadline (as
+  // `hidden`), lets go of the directory, and the second page, with `share`, leads; shown, this
+  // page restores and follows it, with its watch.
+  async deadline() {
+    const { roomId, options } = await prepared('deadline');
+    const set = simulated();
+    const { made, create } = workers();
+    const client = await openClient({ ...options, share: true, worker: create });
+    const notes = (await client.room(roomId)).table('notes');
+    await notes.insert({ id: 1, text: 'one' });
+    const still = notes.watch({ id: 1 });
+    await until(still, ready, 'the row');
+    const told = telling(still);
+    const peer = await second();
+    await peer.ask('open', { roomId });
+    set('hidden');
+    await sleep(600);
+    expect(made.length === 1, `${made.length} Workers while hidden`);
+    const failed = await peer.ask('write', { text: 'led' });
+    set('visible');
+    await until(still, (snapshot) => snapshot.value?.text === 'led', 'the watch restored, following the second page');
+    expect(made.length === 2, `${made.length} Workers`);
+    await notes.update({ id: 1 }, { text: 'back' });
+    const seen = await peer.ask('see', { text: 'back' });
+    expect(!seen.twice, `the second page was told ${show(seen.texts)}`);
+    await until(still, (snapshot) => snapshot.value?.text === 'back', 'the write after');
+    expect(show(texts(told)) === show(['led', 'back']), `the watch was told ${show(texts(told))}`);
+    await peer.ask('shutdown');
+    await client.shutdown();
+    return { failed, workers: made.length };
+  },
+
+  // The handover of the leader whose page goes away (Chromium, in a browser with its bfcache):
+  // this page leads, and the second follows; this page goes to another page (the runner takes it,
+  // once it says `package away`, and asks the second page to write while it is away, which it
+  // does once it leads); back from the bfcache, this page restores and follows it, with its watch.
+  async relay() {
+    if (sessionStorage.getItem('relay') !== null) {
+      throw new Error('the page came back loaded, not from the bfcache');
+    }
+    const { roomId, options } = await prepared('relay');
+    const { made, create } = workers();
+    const client = await openClient({ ...options, share: true, worker: create });
+    const notes = (await client.room(roomId)).table('notes');
+    await notes.insert({ id: 1, text: 'one' });
+    const still = notes.watch({ id: 1 });
+    await until(still, ready, 'the row');
+    const told = telling(still);
+    // Without its opener, which would keep this page out of the bfcache.
+    const peer = await second('noopener');
+    await peer.ask('open', { roomId });
+    sessionStorage.setItem('relay', 'went');
+    const back = new Promise((resolve) => {
+      addEventListener('pageshow', (event) => event.persisted && resolve());
+    });
+    ask('away');
+    await within(back, 'the page back from the bfcache');
+    await until(still, (snapshot) => snapshot.value?.text === 'led', 'the watch restored, following the second page');
+    expect(made.length === 2, `${made.length} Workers`);
+    await notes.update({ id: 1 }, { text: 'back' });
+    const seen = await peer.ask('see', { text: 'back' });
+    expect(show(seen.texts) === show(['led', 'back']), `the second page was told ${show(seen.texts)}`);
+    await until(still, (snapshot) => snapshot.value?.text === 'back', 'the write after');
+    expect(show(texts(told)) === show(['led', 'back']), `the watch was told ${show(texts(told))}`);
+    await peer.ask('shutdown');
+    await client.shutdown();
+    return { workers: made.length };
   },
 });
 
