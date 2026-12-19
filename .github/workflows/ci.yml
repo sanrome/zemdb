@@ -159,11 +159,19 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: packages/zemdb/package-lock.json
+          cache-dependency-path: |
+            packages/zemdb/package-lock.json
+            packages/zemdb/example/package-lock.json
       - run: npm ci
       - run: npm run build
       - run: npm run check
       - run: node --test 'test/*.test.mjs'
+      # The reference app, over the package as the build left it (`file:..`), with Vite, which the
+      # runner calls to build it.
+      - run: npm ci
+        working-directory: packages/zemdb/example
+      - run: npm run check
+        working-directory: packages/zemdb/example
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright

@@ -26,7 +26,10 @@
 //!   - `/harness/native/...`: native clients of the server itself, `ZemdbClient`s of
 //!     `zemdb-client` ([`native`]);
 //!   - `/harness/barrier`, where steps in several pages wait for each other, and `/harness/disk`,
-//!     which marks the files of the data directory hold ([`meeting`]).
+//!     which marks the files of the data directory hold ([`meeting`]);
+//!   - `/harness/log`: for `{"room_id"}`, the oldest sequence that the log of the room retains,
+//!     its head, and the sequence of the snapshot that the relay serves for it (`null` without
+//!     one), as `{"tail", "head", "snapshot"}`.
 //! - the vias, `/harness/via/{id}/...`, of any method: the router under that path, with the faults
 //!   of the via, and nothing with the network cut ([`via`]).
 //!
@@ -161,6 +164,7 @@ async fn serve(config: ServerConfig, args: Args) -> Result<(), Box<dyn Error>> {
         data_dir,
         natives: native::Natives::default(),
         barriers: meeting::Barriers::default(),
+        state: state.clone(),
     });
     println!("listening on http://{}/", listener.local_addr()?);
 
@@ -292,6 +296,8 @@ struct Harness {
     data_dir: PathBuf,
     natives: native::Natives,
     barriers: meeting::Barriers,
+    /// The state of the router, for what the operator of the server sees (`/harness/log`).
+    state: AppState,
 }
 
 impl Harness {
@@ -337,12 +343,41 @@ impl Harness {
             "cookie" => cookie(),
             "barrier" => self.barriers.arrive(&body).await,
             "disk" => meeting::disk(self, &body).await,
+            "log" => self.log(&body).await,
             native if native.starts_with("native/") => {
                 let route = native.trim_start_matches("native/");
                 self.natives.route(self, route, &body).await
             }
             _ => status(StatusCode::NOT_FOUND),
         }
+    }
+
+    /// The bounds of the log of a room, and the snapshot of the relay, as the operator sees them.
+    async fn log(&self, body: &[u8]) -> Response<Body> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Log {
+            room_id: String,
+        }
+        let room_id = serde_json::from_slice::<Log>(body)
+            .map_err(|err| err.to_string())
+            .and_then(|log| RoomId::new(&log.room_id).map_err(|err| err.to_string()));
+        let room_id = match room_id {
+            Ok(room_id) => room_id,
+            Err(err) => return text(StatusCode::BAD_REQUEST, err),
+        };
+        let bounds = match self.state.room_manager.log_bounds(&room_id).await {
+            Ok(bounds) => bounds,
+            Err(err) => return text(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+        let relay = &self.state.snapshot_relay;
+        let snapshot = relay.active_snapshot_seq(&room_id).map(|seq| seq.get());
+        let said = serde_json::json!({
+            "tail": bounds.tail_seq.get(),
+            "head": bounds.head_seq.get(),
+            "snapshot": snapshot,
+        });
+        text(StatusCode::OK, said.to_string())
     }
 
     /// The Control Plane request `/admin/{path}`, with the admin secret. The network switch

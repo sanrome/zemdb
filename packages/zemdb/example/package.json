@@ -1,0 +1,19 @@
+{
+  "name": "zemdb-ranking",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The reference app of ZemDB, the ranking by votes, in TypeScript over the package, built with Vite (README.md)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zemdb": "file:.."
+  },
+  "devDependencies": {
+    "typescript": "6.0.2",
+    "vite": "8.4.2"
+  }
+}

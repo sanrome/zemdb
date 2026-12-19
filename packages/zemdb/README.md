@@ -76,4 +76,18 @@ await client.shutdown();
 
   The first three talk to the Worker by its messages, with the codec of objects of JavaScript of the client, as the API does (`crates/client/src/dispatch/objects.rs` and `posted.rs` say their shape).
 
+  It also builds the reference app (`example/`, the ranking by votes of §6 of the plan of Fase 4, in TypeScript) with `vite build`, over the package as `npm run build` left it, installed by its path (`"zemdb": "file:.."`: a symlink, as the real app uses it while they are developed together), into the directory that the server serves, as `/example/`, and runs each of its scenarios as a case `ranking-<scenario>` (`example/index.html?scenario=<scenario>`), in a room of its own. The members of the page are clients of the package, each with a directory of its own and the key of the notes; the others, native clients of the test server (its `/harness/native/...`, with a person of their own), which have no key, so only the members of the page open rounds:
+  - `standings`: two members of the page and a native one vote in two rounds, and every replica reaches the same standings, as the workers of the page bring them;
+  - `rejections`: a second vote in the same round (`duplicate`), a vote for someone who is not a member and one of someone who is not a member (`foreignKey`) and a title repeated (`unique`), each `PrecheckFailed` with nothing sequenced; and a title of a replica behind the log (`manual`), which the server sequences after the same one of another member and the replica rejects (`ConstraintViolation`);
+  - `devices`: the same person in the page and in a native device, two client ids of the same owner: the second vote, from the page behind the log, is `ConstraintViolation` (`duplicate`), and both replicas converge;
+  - `restrict`: the members keep the creator from deleting the ranking (`restrict`) until both left, and a ranking without members of others is deleted;
+  - `snapshot`: once the members acknowledged the head, the server prunes the log (a room of segments of 5 operations), and a new member catches up from the snapshot that a member uploads, at the head, reads the notes, joins and votes;
+  - `offline`: without network (`/harness/network`), the standings read, a vote is `Offline` and nothing is sequenced; with it back, the vote goes;
+  - `watch`: a watch of the votes, whose standings change as the votes of the native members arrive by the event stream (the heartbeats almost a minute apart), with the worker live while it watches, and back to `periodic` without it;
+  - `notes`: over a via with marks, the notes of the rounds are in no request of the page (nor in the snapshot that a member uploads, decoded), in no file of the data directory of the server, and in no file of the Origin Private File System, and the titles in the clear are in each;
+  - `reload`: the page reloads with the client open; without network the room opens from its replica, unregistered, with the standings it had, and a write is `Offline`; with the network back, it registers and goes on;
+  - `back` (Chromium, with its bfcache, as `away`): the page goes away and comes back, and another Worker restores the room, the key and the watch of the standings, which goes on with the votes that arrive.
+
+  Its own checks: `npm ci` and `npm run check` (`tsc --noEmit`) in `example/`.
+
 `npm test` runs both, once `npm run build` ran. The `package` job of the CI runs all of it, in the Chromium and the Firefox of Playwright.

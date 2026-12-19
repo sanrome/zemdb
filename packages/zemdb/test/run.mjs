@@ -15,8 +15,13 @@
 // does not keep awake (its emulation of the focus, in its own contexts, keeps Chromium from
 // freezing them).
 //
+// It also runs the scenarios of the reference app (`example/`), which it builds with `vite build`
+// into the directory that the server serves, as `/example/`: each case `ranking-<scenario>` loads
+// `example/index.html?scenario=<scenario>`. Of them, `ranking-back` runs only in Chromium, in the
+// browser with its bfcache, and is taken to another page and back as `away` is.
+//
 // usage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>]
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,12 +36,19 @@ const root = join(here, '..');
 const CASES = [
   'open', 'refused', 'broken', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'crash',
   'frozen', 'deadline', 'relay',
+  ...['standings', 'rejections', 'devices', 'restrict', 'snapshot', 'offline', 'watch', 'notes', 'reload', 'back']
+    .map((scenario) => `ranking-${scenario}`),
 ];
 // The cases that run only in Chromium, each with the browser it runs in.
-const OWN = { away: 'bfcache', relay: 'bfcache', frozen: 'freezable' };
+const OWN = { away: 'bfcache', relay: 'bfcache', frozen: 'freezable', 'ranking-back': 'bfcache' };
 // The cases with no error on the console, of either page.
-const QUIET = ['open', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'frozen', 'deadline', 'relay'];
+const QUIET = [
+  'open', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'frozen', 'deadline', 'relay',
+  ...CASES.filter((name) => name.startsWith('ranking-')),
+];
 const CASE_TIMEOUT_MS = 30000;
+// A scenario of the reference app waits up to 30 s for each thing that the workers do on their own.
+const SCENARIO_TIMEOUT_MS = 120000;
 const SERVER_TIMEOUT_MS = 10000;
 const BROWSER_TIMEOUT_MS = 30000;
 
@@ -79,6 +91,15 @@ function assemble() {
     cpSync(join(root, 'dist'), join(www, 'dist'), { recursive: true });
     cpSync(join(root, 'dist'), join(www, 'broken'), { recursive: true });
     rmSync(join(www, 'broken', 'zemdb_bg.wasm'));
+    // The reference app, over the package as `npm run build` left it, installed by its path.
+    const example = join(root, 'example');
+    if (!existsSync(join(example, 'node_modules', 'vite'))) {
+      throw new Error('example/node_modules is missing: install it first (npm ci in example/)');
+    }
+    const built = spawnSync('npx', ['vite', 'build', '--outDir', join(www, 'example'), '--emptyOutDir', '--logLevel', 'warn'], {
+      cwd: example, stdio: 'inherit',
+    });
+    if (built.status !== 0) throw new Error(`vite build of the example failed (${built.error?.message ?? built.status})`);
     // In development, React says on the console what it warns of.
     buildSync({
       entryPoints: [join(here, 'react.mjs')],
@@ -193,9 +214,12 @@ async function runCase(context, url, name) {
       pages.second = opened;
       watch(opened, '(second page) ');
     });
-    await page.goto(`${url}index.html?case=${name}&run=${randomUUID()}`);
+    const scenario = name.startsWith('ranking-') ? name.slice('ranking-'.length) : null;
+    const path = scenario === null ? `index.html?case=${name}` : `example/index.html?scenario=${scenario}`;
+    await page.goto(`${url}${path}&run=${randomUUID()}`);
     // By time: a page of the Chromium reached through CDP, without the focus, runs no animation frame.
-    await page.waitForFunction(() => window.result !== undefined, null, { timeout: CASE_TIMEOUT_MS, polling: 100 });
+    const timeout = scenario === null ? CASE_TIMEOUT_MS : SCENARIO_TIMEOUT_MS;
+    await page.waitForFunction(() => window.result !== undefined, null, { timeout, polling: 100 });
     const result = await page.evaluate(() => window.result);
     if (result.ok && QUIET.includes(name) && errors.length > 0) {
       return { ok: false, why: `errors on the console: ${errors.join(' | ')}` };

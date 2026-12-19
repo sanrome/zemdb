@@ -2,14 +2,24 @@
 //! `zemdb-client` over a `MemoryStorageEngine`, with tokens of the server, in `Manual`, whose
 //! requests go to the router in this process, without the cut of the network: they belong to the
 //! test, as those of [`behind`](crate::behind). By its name, in the table `users` of its room:
-//! - `open` `{"name", "room_id"}`: opens the client and its room, once: the open of a name that is
-//!   open is that client;
+//! - `open` `{"name", "room_id", "person"}`: opens the client, of `person` (`harness` by default),
+//!   and its room, once: the open of a name that is open is that client;
 //! - `write` `{"name", "rows": [[id, "name"], ...], "background"}`: inserts each row, one after
 //!   another, once the write before is confirmed; in the background (`"background": true`), it
 //!   answers at once, and `rows` waits for them;
 //! - `rows` `{"name", "head"}`: once its writes in the background ended, syncs until its replica
 //!   reaches `head`, within [`ROWS_WAIT`], and answers `{"head", "rows": [[id, "name"], ...]}`;
 //! - `close` `{"name"}`: shuts it down.
+//!
+//! And in any table of its room, as the reference app of the package does (`packages/zemdb/example`),
+//! with the values in JSON: `null`, a boolean, an integer, a string, and a `Uuid` as `{"uuid": "..."}`
+//! (32 hexadecimal digits, with hyphens or without) when written and as a string with hyphens, in
+//! lowercase, when read:
+//! - `insert` `{"name", "table", "row"}` and `delete` `{"name", "table", "key"}`: the write, which
+//!   answers 409 with `{"error"}`, the error of the client as Rust debugs it, if it fails;
+//! - `scan` `{"name", "table", "head"}`: once its writes in the background ended, syncs until its
+//!   replica reaches `head` (0 by default: a sync), within [`ROWS_WAIT`], and answers
+//!   `{"head", "rows": [{...}, ...]}`, every row of the table.
 //!
 //! Each opens its room with an anchor beside it, another client that registers in the room at 0
 //! and never syncs, and closes it with it. The server prunes the log, on each `Ack`, down to the
@@ -29,7 +39,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{Request, Response, StatusCode};
 use axum::Router;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Map};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -38,7 +48,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use zemdb_client::{
-    endpoint, ClientConfig, Freshness, MemoryMetadata, RoomHandle, Row, Scan, TokenError,
+    endpoint, ClientConfig, Freshness, Key, MemoryMetadata, RoomHandle, Row, Scan, TokenError,
     TokenProvider, TransportClient, TransportError, ZemdbClient,
 };
 use zemdb_core::id::{ClientId, RoomId};
@@ -112,6 +122,10 @@ struct Asked {
     #[serde(default)]
     background: bool,
     head: Option<u64>,
+    person: Option<String>,
+    table: Option<String>,
+    row: Option<Map<String, serde_json::Value>>,
+    key: Option<Map<String, serde_json::Value>>,
 }
 
 fn failed(err: impl fmt::Display) -> Response<Body> {
@@ -150,6 +164,7 @@ impl Natives {
                 Err(err) => failed(err),
             },
             "rows" => native.rows(asked.head.unwrap_or(0)).await,
+            "insert" | "delete" | "scan" => native.table(route, asked).await,
             "close" => {
                 self.0.lock().await.remove(&asked.name);
                 let shut = native.client.shutdown().await;
@@ -171,7 +186,7 @@ impl Natives {
         let Some(Ok(room_id)) = room_id else {
             return text(StatusCode::BAD_REQUEST, "no valid room_id".to_string());
         };
-        let mut config = ClientConfig::new("harness");
+        let mut config = ClientConfig::new(asked.person.as_deref().unwrap_or("harness"));
         config.freshness = Freshness::Manual;
         config.heartbeat_interval = Duration::from_secs(59);
         // The anchor registers first, at 0, before the native client can write.
@@ -218,31 +233,33 @@ async fn enter(
 }
 
 impl Native {
-    async fn rows(&self, head: u64) -> Response<Body> {
+    /// Once its writes in the background ended, syncs until its replica reaches `head`.
+    async fn reach(&self, head: u64) -> Result<(), Response<Body>> {
         if let Some(writing) = self.background.lock().await.take() {
             match writing.await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => return failed(format!("a write in the background: {err}")),
-                Err(err) => return failed(err),
+                Ok(Err(err)) => return Err(failed(format!("a write in the background: {err}"))),
+                Err(err) => return Err(failed(err)),
             }
         }
         let started = Instant::now();
         loop {
-            if let Err(err) = self.room.sync().await {
-                return failed(err);
-            }
-            let reached = match self.room.status().await {
-                Ok(status) => status.head_seq.get(),
-                Err(err) => return failed(err),
-            };
+            self.room.sync().await.map_err(failed)?;
+            let reached = self.room.status().await.map_err(failed)?.head_seq.get();
             if reached >= head {
-                break;
+                return Ok(());
             }
             if started.elapsed() > ROWS_WAIT {
                 let waited = format!("the native client reached the head {reached}, not {head}");
-                return text(StatusCode::GATEWAY_TIMEOUT, waited);
+                return Err(text(StatusCode::GATEWAY_TIMEOUT, waited));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn rows(&self, head: u64) -> Response<Body> {
+        if let Err(response) = self.reach(head).await {
+            return response;
         }
         let read = async {
             let head = self.room.status().await?.head_seq.get();
@@ -262,6 +279,132 @@ impl Native {
             Err(err) => failed(err),
         }
     }
+
+    /// `insert`, `delete` or `scan` in the table of `asked`.
+    async fn table(&self, route: &str, asked: Asked) -> Response<Body> {
+        let Some(name) = asked.table else {
+            return text(StatusCode::BAD_REQUEST, "no table".to_string());
+        };
+        let table = match self.room.table(&name) {
+            Ok(table) => table,
+            Err(err) => return failed(err),
+        };
+        let written = match (route, asked.row, asked.key) {
+            ("insert", Some(row), None) => match values(row) {
+                Ok(values) => table
+                    .insert(&values.into_iter().collect::<Row>())
+                    .await
+                    .map(drop),
+                Err(err) => return text(StatusCode::BAD_REQUEST, err),
+            },
+            ("delete", None, Some(key)) => match values(key) {
+                Ok(values) => table.delete(&values.into_iter().collect::<Key>()).await,
+                Err(err) => return text(StatusCode::BAD_REQUEST, err),
+            },
+            ("scan", None, None) => {
+                if let Err(response) = self.reach(asked.head.unwrap_or(0)).await {
+                    return response;
+                }
+                let read = async {
+                    let head = self.room.status().await?.head_seq.get();
+                    Ok::<_, zemdb_client::ClientError>((head, table.scan(&Scan::new()).await?))
+                };
+                return match read.await {
+                    Ok((head, rows)) => {
+                        match rows.iter().map(json_row).collect::<Result<Vec<_>, _>>() {
+                            Ok(rows) => text(
+                                StatusCode::OK,
+                                json!({ "head": head, "rows": rows }).to_string(),
+                            ),
+                            Err(err) => failed(err),
+                        }
+                    }
+                    Err(err) => failed(err),
+                };
+            }
+            _ => {
+                return text(
+                    StatusCode::BAD_REQUEST,
+                    format!("{route} takes no such fields"),
+                )
+            }
+        };
+        match written {
+            Ok(()) => text(StatusCode::OK, String::new()),
+            Err(err) => text(
+                StatusCode::CONFLICT,
+                json!({ "error": format!("{err:?}") }).to_string(),
+            ),
+        }
+    }
+}
+
+/// The values of a row or a key in JSON (the module's doc).
+fn values(json: Map<String, serde_json::Value>) -> Result<Vec<(String, Value)>, String> {
+    use serde_json::Value as Json;
+    json.into_iter()
+        .map(|(column, value)| {
+            let value = match &value {
+                Json::Null => Value::Null,
+                Json::Bool(bool) => Value::Bool(*bool),
+                Json::Number(number) => match number.as_i64() {
+                    Some(int) => Value::Int(int),
+                    None => return Err(format!("{column}: {number} is not an integer")),
+                },
+                Json::String(string) => Value::from(string.as_str()),
+                Json::Object(object) => match object.get("uuid").and_then(Json::as_str) {
+                    Some(uuid) if object.len() == 1 => Value::Uuid(uuid_bytes(uuid)?),
+                    _ => return Err(format!("{column}: {value} is not a Uuid")),
+                },
+                Json::Array(_) => return Err(format!("{column}: {value} is not a value")),
+            };
+            Ok((column, value))
+        })
+        .collect()
+}
+
+/// The bytes of a `Uuid` of 32 hexadecimal digits, with hyphens or without.
+fn uuid_bytes(uuid: &str) -> Result<[u8; 16], String> {
+    let digits: Vec<u8> = uuid.bytes().filter(|byte| *byte != b'-').collect();
+    let mut bytes = [0; 16];
+    let digit = |byte: u8| (byte as char).to_digit(16);
+    if digits.len() != 32 {
+        return Err(format!("{uuid} is not a Uuid"));
+    }
+    for (at, pair) in digits.chunks(2).enumerate() {
+        match (digit(pair[0]), digit(pair[1])) {
+            (Some(high), Some(low)) => bytes[at] = (high * 16 + low) as u8,
+            _ => return Err(format!("{uuid} is not a Uuid")),
+        }
+    }
+    Ok(bytes)
+}
+
+/// A row in JSON (the module's doc), or what it holds that has no JSON here.
+fn json_row(row: &Row) -> Result<Map<String, serde_json::Value>, String> {
+    row.iter()
+        .map(|(column, value)| {
+            let json = match value {
+                Value::Null => serde_json::Value::Null,
+                Value::Bool(bool) => json!(bool),
+                Value::Int(int) => json!(int),
+                Value::String(string) => json!(string),
+                Value::Uuid(bytes) => {
+                    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                    let parts = [
+                        &hex[..8],
+                        &hex[8..12],
+                        &hex[12..16],
+                        &hex[16..20],
+                        &hex[20..],
+                    ];
+                    json!(parts.join("-"))
+                }
+                other => return Err(format!("{column}: {other:?} has no JSON here")),
+            };
+            Ok((column.to_string(), json))
+        })
+        .collect()
 }
 
 /// Inserts `rows` in the table `users` of `room`, one after another.
@@ -284,3 +427,7 @@ fn pair(row: &Row) -> Result<(i64, String), String> {
         _ => Err(format!("a row of users is {row:?}")),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/native.rs"]
+mod tests;
