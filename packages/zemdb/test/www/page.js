@@ -43,9 +43,15 @@
 //   of the directory, the second page leads, and this one, shown, follows it with its watch.
 // - `relay` (Chromium, with its bfcache): the page of the leader goes away, the second page leads,
 //   and this one, back from the bfcache, follows it with its watch.
+// - `values` (`values.js`): the values of every type, at random from a seed, written and read back
+//   in the two modes of `int64`, alone and through a leader, and the ways to break that.
+// - `hidden-lead`, `hidden-follow` and `prerender` (`hand.js`): by hand, from the page of the
+//   acceptance (`acceptance.html`), not by the runner.
 // - `peer`: the second page of the three, which the first asks on a `BroadcastChannel`.
 
 import { open as openClient, ZemdbError } from '/dist/index.js';
+import { hand } from './hand.js';
+import { values } from './values.js';
 
 const params = new URLSearchParams(location.search);
 const run = params.get('run');
@@ -319,6 +325,9 @@ async function leads(notes) {
 const texts = (told) => told.map((snapshot) => snapshot.value?.text ?? snapshot.status);
 
 const cases = {
+  values,
+  ...hand,
+
   async open() {
     const worker = new Worker('/dist/worker.js', { type: 'module' });
     const listening = listen(worker);

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>zemdb: the acceptance of the package, by hand</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; max-width: 760px; }
+  code { word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>The acceptance of the package, by hand</h1>
+<p>
+  For a browser without Playwright (Safari, with <code>open -a Safari</code>). In
+  <code>packages/zemdb</code>, after <code>npm run build</code> and <code>npm ci</code> in
+  <code>example/</code>, <code>node test/run.mjs --serve</code> builds what the test server
+  serves, starts it, and prints the URL of this page; it stops with Ctrl-C. Each link runs with a
+  run id of its own, from that of this page, <code id="run"></code>, and runs once with it: reload
+  this page for another one. Each page says its outcome at its top, <code>"ok":true</code> or
+  <code>"ok":false</code> with why. Not in a private window, which has no Origin Private File
+  System. Each run leaves its directories in the Origin Private File System of the origin of the
+  test server; removing the data of the site, in the settings of the browser, removes them.
+</p>
+<h2>1. The scenarios of the reference app</h2>
+<p>Each in a tab of its own; the native clients are clients of the test server.</p>
+<ul id="scenarios"></ul>
+<p>
+  <code>reload</code> reloads its page by itself. <code>back</code> asks, at its top, to go to
+  another page in its tab and press Back, within 30 s: it passes if the page comes back from the
+  bfcache, and says so if it came back loaded again.
+</p>
+<h2>2. The values</h2>
+<p>
+  <a data-case="values" href="#">The case <code>values</code></a>: every type of value written
+  and read back, at random from a seed, which it says, in the two modes of <code>int64</code>,
+  alone and through a leader, and the ways to break that. With the seed
+  <input id="seed" size="12" placeholder="at random">, the same values as a run that said it.
+</p>
+<h2>3. The leader hidden past 180 s (the option 1)</h2>
+<p>
+  <a data-case="hidden-lead" data-run="hidden" href="#">The page of the leader</a> and then
+  <a data-case="hidden-follow" data-run="hidden" href="#">the page of the follower</a>, each in a
+  tab of its own of this window. Each says what to do at its bottom: stay in the tab of the
+  follower for more than 185 s, until it leads and writes, and then go back to the tab of the
+  leader. Both pass once the leader, shown again, follows the follower, and the follower sees
+  what it writes. Not in Chromium, which has <code>freeze</code>: there the package sets no
+  deadline of 180 s, and the leader does not let go.
+</p>
+<h2>4. The prerender</h2>
+<p>
+  This page asks the browser to prerender <a id="prerender" href="#">the case
+  <code>prerender</code></a> (<span id="rules"></span>). Wait some seconds and open it, in this
+  tab: it says whether it was prerendered, and that its client opened only once it was shown.
+</p>
+<script type="module">
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const run = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  document.getElementById('run').textContent = run;
+  const tab = (link, href) => {
+    link.href = href;
+    link.target = '_blank';
+    // Without its opener, which would keep it out of the bfcache.
+    link.rel = 'noopener';
+  };
+  const list = document.getElementById('scenarios');
+  for (const scenario of ['standings', 'rejections', 'devices', 'restrict', 'snapshot', 'offline', 'watch', 'notes', 'reload', 'back']) {
+    const item = document.createElement('li');
+    const link = document.createElement('a');
+    link.innerHTML = `<code>${scenario}</code>`;
+    tab(link, `example/index.html?scenario=${scenario}&run=${run}-${scenario}`);
+    item.append(link);
+    list.append(item);
+  }
+  for (const link of document.querySelectorAll('a[data-case]')) {
+    tab(link, `index.html?case=${link.dataset.case}&run=${run}-${link.dataset.run ?? link.dataset.case}`);
+  }
+  const values = document.querySelector('a[data-case=values]');
+  const plain = values.href;
+  document.getElementById('seed').addEventListener('input', ({ target }) => {
+    const seed = target.value.trim();
+    values.href = seed === '' ? plain : `${plain}&seed=${encodeURIComponent(seed)}`;
+  });
+  const prerendered = `index.html?case=prerender&run=${run}-prerender`;
+  document.getElementById('prerender').href = prerendered;
+  const rules = document.createElement('script');
+  rules.type = 'speculationrules';
+  rules.textContent = JSON.stringify({ prerender: [{ source: 'list', urls: [prerendered], eagerness: 'immediate' }] });
+  document.body.append(rules);
+  const supported = HTMLScriptElement.supports?.('speculationrules') === true;
+  document.getElementById('rules').textContent = supported
+    ? 'this browser says it has speculation rules'
+    : 'this browser says it has no speculation rules';
+</script>
+</body>
+</html>

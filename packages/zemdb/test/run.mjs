@@ -20,7 +20,15 @@
 // `example/index.html?scenario=<scenario>`. Of them, `ranking-back` runs only in Chromium, in the
 // browser with its bfcache, and is taken to another page and back as `away` is.
 //
-// usage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>]
+// The case `values` takes its values at random from a seed, which it says, also if it does not
+// end in time (the runner says what its page shows); `--seed` gives it one, below 2^32, to run it
+// again with the same values.
+//
+// With `--serve`, it runs no case: it builds the directory, with the reference app, starts the
+// server on it, and prints the URL of the page of the acceptance by hand (`test/www/acceptance.html`,
+// for the step S2 in Safari) until it is stopped (Ctrl-C).
+//
+// usage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>] [--seed <n>] [--serve]
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,7 +43,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..');
 const CASES = [
   'open', 'refused', 'broken', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'crash',
-  'frozen', 'deadline', 'relay',
+  'frozen', 'deadline', 'relay', 'values',
   ...['standings', 'rejections', 'devices', 'restrict', 'snapshot', 'offline', 'watch', 'notes', 'reload', 'back']
     .map((scenario) => `ranking-${scenario}`),
 ];
@@ -43,12 +51,14 @@ const CASES = [
 const OWN = { away: 'bfcache', relay: 'bfcache', frozen: 'freezable', 'ranking-back': 'bfcache' };
 // The cases with no error on the console, of either page.
 const QUIET = [
-  'open', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'frozen', 'deadline', 'relay',
+  'open', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'frozen', 'deadline', 'relay', 'values',
   ...CASES.filter((name) => name.startsWith('ranking-')),
 ];
 const CASE_TIMEOUT_MS = 30000;
 // A scenario of the reference app waits up to 30 s for each thing that the workers do on their own.
 const SCENARIO_TIMEOUT_MS = 120000;
+// The cases with the time of a scenario.
+const SLOW = ['values'];
 const SERVER_TIMEOUT_MS = 10000;
 const BROWSER_TIMEOUT_MS = 30000;
 
@@ -67,16 +77,21 @@ function parse(argv) {
       case '--browser': options.browser = value(); break;
       case '--server': options.server = value(); break;
       case '--case': options.only = value(); break;
+      case '--seed': options.seed = value(); break;
+      case '--serve': options.serve = true; break;
       default: usage(`unknown argument ${argv[i]}`);
     }
   }
   if (!['chromium', 'firefox'].includes(options.browser)) usage(`no browser ${options.browser}`);
   if (options.only !== undefined && !CASES.includes(options.only)) usage(`no case ${options.only}`);
+  if (options.seed !== undefined && !(/^\d{1,10}$/.test(options.seed) && Number(options.seed) < 2 ** 32)) {
+    usage(`no seed ${options.seed}: an integer below 2^32`);
+  }
   return options;
 }
 
 function usage(problem) {
-  console.error(`${problem}\nusage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>]`);
+  console.error(`${problem}\nusage: node test/run.mjs [--browser chromium|firefox] [--server <binary>] [--case <name>] [--seed <n>] [--serve]`);
   process.exit(2);
 }
 
@@ -198,10 +213,11 @@ function serve(pages, url, errors) {
 }
 
 // Runs `name` in `context`: its outcome, which `ok` says.
-async function runCase(context, url, name) {
+async function runCase(context, url, name, seed) {
   const errors = [];
+  let page = null;
   try {
-    const page = await context.newPage();
+    page = await context.newPage();
     const pages = { first: page };
     const asked = serve(pages, url, errors);
     const watch = (watched, which) => {
@@ -219,9 +235,10 @@ async function runCase(context, url, name) {
     });
     const scenario = name.startsWith('ranking-') ? name.slice('ranking-'.length) : null;
     const path = scenario === null ? `index.html?case=${name}` : `example/index.html?scenario=${scenario}`;
-    await page.goto(`${url}${path}&run=${randomUUID()}`);
+    const seeded = name === 'values' && seed !== undefined ? `&seed=${seed}` : '';
+    await page.goto(`${url}${path}&run=${randomUUID()}${seeded}`);
     // By time: a page of the Chromium reached through CDP, without the focus, runs no animation frame.
-    const timeout = scenario === null ? CASE_TIMEOUT_MS : SCENARIO_TIMEOUT_MS;
+    const timeout = scenario === null && !SLOW.includes(name) ? CASE_TIMEOUT_MS : SCENARIO_TIMEOUT_MS;
     await page.waitForFunction(() => window.result !== undefined, null, { timeout, polling: 100 });
     const result = await page.evaluate(() => window.result);
     if (result.ok && QUIET.includes(name) && errors.length > 0) {
@@ -230,7 +247,10 @@ async function runCase(context, url, name) {
     return result;
   } catch (error) {
     const said = errors.length > 0 ? ` (on the console: ${errors.join(' | ')})` : '';
-    return { ok: false, why: `${String(error?.message ?? error)}${said}` };
+    // What the page shows, as `values` its seed while it runs.
+    const shown = await page?.textContent('#outcome', { timeout: 1000 }).catch(() => null);
+    const showing = shown ? ` (the page shows: ${shown})` : '';
+    return { ok: false, why: `${String(error?.message ?? error)}${showing}${said}` };
   } finally {
     // The network of the server is one for every case: a case cut short with it down (by the
     // timeout) would leave it down for the next ones.
@@ -318,8 +338,25 @@ async function freezable() {
   }
 }
 
+// Serves the page of the acceptance by hand until the process is stopped.
+async function serveByHand(options) {
+  const www = assemble(true);
+  try {
+    const server = await startServer(options.server, www);
+    console.log(`the acceptance by hand: ${server.url}acceptance.html (Ctrl-C stops it)`);
+    await new Promise((resolve) => {
+      process.once('SIGINT', resolve);
+      process.once('SIGTERM', resolve);
+    });
+    return (await server.stop()) ? 0 : 1;
+  } finally {
+    rmSync(www, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const options = parse(process.argv.slice(2));
+  if (options.serve) return serveByHand(options);
   const cases = CASES.filter((name) => (options.browser === 'chromium' || OWN[name] === undefined)
     && (options.only === undefined || name === options.only));
   const www = assemble(cases.some((name) => name.startsWith('ranking-')));
@@ -333,7 +370,7 @@ async function main() {
       const started = Date.now();
       // A browser of its own that does not start, or does not stop, fails its case only.
       const result = await contextFor(name, browser).then(
-        ({ context, close }) => runCase(context, server.url, name).then(
+        ({ context, close }) => runCase(context, server.url, name, options.seed).then(
           (outcome) => close().then(() => outcome, (error) => ({ ok: false, why: `the browser did not close: ${error.message}` })),
         ),
         (error) => ({ ok: false, why: `no browser: ${error.message}` }),

@@ -571,9 +571,10 @@ export const scenarios: Record<string, () => Promise<object>> = {
   },
 
   /**
-   * The page goes to another page and comes back from the bfcache (Chromium, by the runner): the
-   * package terminates the Worker as the page goes, and another one restores the room, the key and
-   * the watch of the standings, which goes on with the votes that arrive.
+   * The page goes to another page and comes back from the bfcache (Chromium, by the runner; by
+   * hand, from the page of the acceptance of the package, in Safari): the package terminates the
+   * Worker as the page goes, and another one restores the room, the key and the watch of the
+   * standings, which goes on with the votes that arrive.
    */
   async back() {
     if (sessionStorage.getItem(`back-${run}`) !== null) {
@@ -593,7 +594,9 @@ export const scenarios: Record<string, () => Promise<object>> = {
     const back = new Promise<void>((resolve) => {
       addEventListener('pageshow', (event) => { if (event.persisted) resolve(); });
     });
+    // The runner takes it; by hand (the page of the acceptance), a person.
     console.log('package away');
+    document.getElementById('outcome')!.textContent = 'go to another page in this tab and press Back, within 30 s';
     await until('the page back from the bfcache', () => back.then(() => true));
     await nativeVotes(bob, ranking, round, 'ana', await head(ana.room));
     await until('the watch restored sees bob\'s vote', () => show(standingsOf(votes.getSnapshot(), ranking)) === show([['ana', 1]]));
