@@ -18,8 +18,22 @@ const FIRST_NOTES = 'The one who loses pays for dinner';
 const SECOND_NOTES = 'Bob owes Carla a beer';
 const THIRD_NOTES = 'Dani brings the cards';
 
-/** The key of the notes, which the members share outside the server. */
-const notesKey = crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+/**
+ * The key of the notes, which the members share outside the server. The page keeps it across a
+ * reload (`reload`), in its session storage: a test of the harness, not how an app keeps a key.
+ */
+const notesKey = (async (): Promise<CryptoKey> => {
+  const usages: KeyUsage[] = ['encrypt', 'decrypt'];
+  const saved = sessionStorage.getItem(`key-${run}`);
+  if (saved !== null) {
+    const raw = Uint8Array.from(atob(saved), (char) => char.charCodeAt(0));
+    return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, usages);
+  }
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, usages);
+  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key));
+  sessionStorage.setItem(`key-${run}`, btoa(String.fromCharCode(...raw)));
+  return key;
+})();
 
 export const show = (value: unknown): string =>
   JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? `${v}n` : v));
@@ -39,13 +53,19 @@ async function fails(promise: Promise<unknown>, code: string, details: object, w
 
 const sleep = (ms: number) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-/** The first value of `check` that is not `undefined` or `false`, within `ms`, looking every 50 ms. */
+/**
+ * The first value of `check` that is not `undefined` or `false`, within `ms`, looking every 50 ms;
+ * a `check` that does not settle counts against `ms` too.
+ */
 async function until<T>(what: string, check: () => Promise<T | undefined | false> | T | undefined | false, ms = WAIT_MS): Promise<T> {
-  const started = Date.now();
+  const deadline = Date.now() + ms;
+  const late = Symbol('late');
   for (;;) {
-    const value = await check();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<typeof late>((resolve) => { timer = setTimeout(() => resolve(late), deadline - Date.now()); });
+    const value = await Promise.race([Promise.resolve(check()), expired]).finally(() => clearTimeout(timer));
+    if (value === late || Date.now() > deadline) throw new Error(`not ${what} within ${ms} ms`);
     if (value !== undefined && value !== false) return value;
-    if (Date.now() - started > ms) throw new Error(`not ${what} within ${ms} ms`);
     await sleep(50);
   }
 }
@@ -92,10 +112,15 @@ async function nativeStandings(member: Native, ranking: string, at = 0): Promise
   return tally((await member.scan<Vote>('votes', at)).rows, ranking);
 }
 
-/** Waits until the workers bring the replica of each device of the page to `expected`, and the natives sync to it. */
+/**
+ * Waits until the workers bring the replica of each device of the page to `expected`, all within
+ * `WAIT_MS`, and the natives sync to it.
+ */
 async function reach(devices: Device[], natives: Native[], ranking: string, expected: Standings): Promise<void> {
+  const deadline = Date.now() + WAIT_MS;
   for (const { person, room } of devices) {
-    await until(`${person} reaches ${show(expected)}`, async () => show(await standings(room, ranking)) === show(expected));
+    await until(`${person} reaches ${show(expected)}`, async () => show(await standings(room, ranking)) === show(expected),
+      Math.max(0, deadline - Date.now()));
   }
   const { head: at } = await log(roomId);
   for (const member of natives) {
@@ -154,8 +179,11 @@ async function welcome(game: Awaited<ReturnType<typeof played>>, options: Partia
   return dani;
 }
 
-async function shutdown(...devices: Device[]): Promise<void> {
-  for (const { client } of devices) await client.shutdown();
+/** Shuts the devices of the page down, and closes the native ones. */
+async function shutdown(...devices: Array<Device | Native>): Promise<void> {
+  for (const device of devices) {
+    await (device instanceof Native ? device.close() : device.client.shutdown());
+  }
 }
 
 /** Whether `bytes` hold `text`, in UTF-8. */
@@ -220,7 +248,7 @@ export const scenarios: Record<string, () => Promise<object>> = {
     await reach([ana, carla], [bob], ranking, expected);
     const notes = [(await roundOf(ana.room, ranking, first))?.notes, (await roundOf(ana.room, ranking, second))?.notes];
     expect(show(notes) === show([FIRST_NOTES, SECOND_NOTES]), `ana reads the notes ${show(notes)}`);
-    await shutdown(ana, carla);
+    await shutdown(ana, carla, bob);
     return { standings: expected };
   },
 
@@ -268,7 +296,7 @@ export const scenarios: Record<string, () => Promise<object>> = {
     expect((await log(roomId)).head === before + 2, 'the server did not sequence both rounds');
     const hers = await roundOf(carla.room, ranking, anas);
     expect(hers?.opened_by === 'ana' && hers.notes === 'At Bob\'s', `carla has ${show(hers)}`);
-    await shutdown(ana, carla, eve);
+    await shutdown(ana, carla, eve, bob);
     return { codes: [...rejected, late].map(({ code, details }) => `${code} ${show(details)}`) };
   },
 
@@ -281,7 +309,8 @@ export const scenarios: Record<string, () => Promise<object>> = {
     const laptop = await device('ana', 'laptop', { freshness: 'manual' });
     const phone = await native('ana', 'phone');
     const bob = await native('bob');
-    expect(laptop.client.clientId.startsWith('ana#'), `the client id is ${laptop.client.clientId}`);
+    const ids = [laptop.client.clientId, phone.clientId];
+    expect(ids[0] !== ids[1] && ids.every((id) => id.startsWith('ana#')), `the client ids are ${show(ids)}`);
     const ranking = await createRanking(laptop.room, 'Paddle');
     await join(laptop.room, ranking, 'Ana');
     await nativeJoins(bob, ranking, await head(laptop.room), 'Bob');
@@ -291,14 +320,14 @@ export const scenarios: Record<string, () => Promise<object>> = {
     await nativeVotes(phone, ranking, round, 'bob', await head(laptop.room));
     // The laptop votes before catching up with the vote of the phone: the server sequences it
     // after the phone's, and the replica rejects it.
-    const second = await fails(vote(laptop.room, ranking, round, 'ana'), 'ConstraintViolation',
+    const second = await fails(vote(laptop.room, ranking, round, 'bob'), 'ConstraintViolation',
       { violation: 'duplicate' }, 'the vote of the laptop');
     const expected: Standings = [['bob', 1]];
     await laptop.room.sync();
     await reach([laptop], [phone, bob], ranking, expected);
     const voted = await voteOf(laptop.room, 'ana', ranking, round);
     expect(voted === 'bob', `the laptop says ana voted ${voted}`);
-    await shutdown(laptop);
+    await shutdown(laptop, phone, bob);
     return { clientId: laptop.client.clientId, second: second.code };
   },
 
@@ -333,7 +362,7 @@ export const scenarios: Record<string, () => Promise<object>> = {
     await join(ana.room, own, 'Ana');
     await leave(ana.room, own, 'ana');
     await deleteRanking(ana.room, own);
-    await shutdown(ana);
+    await shutdown(ana, bob, carla);
     return {};
   },
 
@@ -387,7 +416,7 @@ export const scenarios: Record<string, () => Promise<object>> = {
     await vote(ana.room, ranking, round, 'bob');
     const expected = sorted([['ana', 1], ['bob', 1], ['carla', 1]]);
     await reach([ana], [bob, carla], ranking, expected);
-    await shutdown(ana);
+    await shutdown(ana, bob, carla);
     return { before, standings: expected };
   },
 
@@ -426,13 +455,16 @@ export const scenarios: Record<string, () => Promise<object>> = {
       await nativeVotes(member, ranking, round, candidate, at);
       await until(`ana sees ${show(expected)}`, () => show(standingsOf(votes.getSnapshot(), ranking)) === show(expected));
     }
+    // Each standings once, in their order: none older after a newer one.
+    const each = [[], ...steps.map(([, , expected]) => expected)].map(show);
+    expect(show(told) === show(each), `the watch told ${show(told)}`);
     const last = await standings(ana.room, ranking);
     expect(show(last) === show(steps[2][2]), `a read gives ${show(last)}`);
     // Without the watch, the worker goes back to its mode.
     await votes.close();
     const after = await ana.room.status();
     expect(after.watches === 0 && after.worker?.effective === 'periodic', `without the watch: ${show(after)}`);
-    await shutdown(ana);
+    await shutdown(ana, ...others);
     return { told };
   },
 
@@ -470,13 +502,18 @@ export const scenarios: Record<string, () => Promise<object>> = {
     expect(decoded.every((marks) => marks.includes('Round 1') && marks.includes('Round 2')
       && !marks.some((mark) => notes.includes(mark))), `the snapshots hold ${show(decoded)}`);
 
-    const marks = [...notes, 'Round 3'];
+    // The title of each round is the control of its notes: in the clear where they would be. On
+    // the server, the log of the short room may have been pruned past the first two rounds, and
+    // the snapshot of the relay is compressed, so there only the third, the last, is the control;
+    // in the page, the replicas of Ana, Bob and Carla wrote each round.
+    const marks = [...notes, 'Round 1', 'Round 2', 'Round 3'];
     const onServer = await disk(marks);
     expect(notes.every((mark) => onServer.marks[mark] === 0) && onServer.marks['Round 3'] > 0,
       `the server has ${show(onServer)}`);
     await shutdown(...game.members, dani);
     const inPage = await opfs(marks);
-    expect(notes.every((mark) => inPage.marks[mark] === 0) && inPage.marks['Round 3'] > 0,
+    expect(notes.every((mark) => inPage.marks[mark] === 0)
+      && ['Round 1', 'Round 2', 'Round 3'].every((mark) => inPage.marks[mark] > 0),
       `the Origin Private File System has ${show(inPage)}`);
     return { requests: requests.length, server: onServer.files, opfs: inPage.files };
   },
@@ -501,12 +538,12 @@ export const scenarios: Record<string, () => Promise<object>> = {
       await nativeVotes(bob, ranking, round, 'ana', await head(ana.room));
       const expected: Standings = [['ana', 1], ['bob', 1]];
       await reach([ana], [bob], ranking, expected);
-      sessionStorage.setItem(`reload-${run}`, JSON.stringify({ ranking, expected }));
+      sessionStorage.setItem(`reload-${run}`, JSON.stringify({ ranking, first: round, expected }));
       // As a person does: the page goes, with the client open.
       location.reload();
       return new Promise<never>(() => {});
     }
-    const { ranking, expected } = JSON.parse(saved) as { ranking: string; expected: Standings };
+    const { ranking, first, expected } = JSON.parse(saved) as { ranking: string; first: string; expected: Standings };
     const bob = await native('bob');
     await network(false);
     let ana: Device;
@@ -516,8 +553,10 @@ export const scenarios: Record<string, () => Promise<object>> = {
       expect(!status.registered, `without network the room is ${show(status)}`);
       const read = await standings(ana.room, ranking);
       expect(show(read) === show(expected), `after the reload ana has ${show(read)}`);
-      const second = await openRound(ana.room, ranking, 'Round 2', 'Elsewhere').then(() => 'opened', (error: unknown) => error);
-      expect(second instanceof ZemdbError && second.code === 'Offline', `a round without network gave ${String(second)}`);
+      // The encrypted part of the replica too, with the key that the page keeps.
+      const notes = (await roundOf(ana.room, ranking, first))?.notes;
+      expect(notes === 'At home', `after the reload ana reads the notes ${notes}`);
+      await fails(openRound(ana.room, ranking, 'Round 2', 'Elsewhere'), 'Offline', { roomId }, 'a round without network');
     } finally {
       await network(true);
     }
@@ -527,7 +566,7 @@ export const scenarios: Record<string, () => Promise<object>> = {
     await vote(ana.room, ranking, round, 'bob');
     const after: Standings = [['ana', 2], ['bob', 2]];
     await reach([ana], [bob], ranking, after);
-    await shutdown(ana);
+    await shutdown(ana, bob);
     return { before: expected, after };
   },
 
@@ -565,7 +604,7 @@ export const scenarios: Record<string, () => Promise<object>> = {
     const notes = (await roundOf(ana.room, ranking, round))?.notes;
     expect(notes === 'Double six', `back, ana reads the notes ${notes}`);
     await votes.close();
-    await shutdown(ana);
+    await shutdown(ana, bob);
     return { standings: expected };
   },
 };

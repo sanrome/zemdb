@@ -83,11 +83,11 @@ await client.shutdown();
   - `restrict`: the members keep the creator from deleting the ranking (`restrict`) until both left, and a ranking without members of others is deleted;
   - `snapshot`: once the members acknowledged the head, the server prunes the log (a room of segments of 5 operations), and a new member catches up from the snapshot that a member uploads, at the head, reads the notes, joins and votes;
   - `offline`: without network (`/harness/network`), the standings read, a vote is `Offline` and nothing is sequenced; with it back, the vote goes;
-  - `watch`: a watch of the votes, whose standings change as the votes of the native members arrive by the event stream (the heartbeats almost a minute apart), with the worker live while it watches, and back to `periodic` without it;
-  - `notes`: over a via with marks, the notes of the rounds are in no request of the page (nor in the snapshot that a member uploads, decoded), in no file of the data directory of the server, and in no file of the Origin Private File System, and the titles in the clear are in each;
+  - `watch`: a watch of the votes, whose standings change as the votes of the native members arrive by the event stream, each once and in their order (the heartbeats almost a minute apart), with the worker live while it watches, and back to `periodic` without it;
+  - `notes`: over a via with marks, the notes of the rounds are in no request of the page (nor in the snapshot that a member uploads, decoded), in no file of the data directory of the server, and in no file of the Origin Private File System; the titles in the clear are the control (that of each round in the Origin Private File System and in the snapshots, and that of the last on the server, whose log may have pruned the others);
   - `reload`: the page reloads with the client open; without network the room opens from its replica, unregistered, with the standings it had, and a write is `Offline`; with the network back, it registers and goes on;
   - `back` (Chromium, with its bfcache, as `away`): the page goes away and comes back, and another Worker restores the room, the key and the watch of the standings, which goes on with the votes that arrive.
 
-  Its own checks: `npm ci` and `npm run check` (`tsc --noEmit`) in `example/`.
+  The runner restores the network of the server after each case, also one cut short with it down. Its own checks: `npm ci` and `npm run check` (`tsc --noEmit`) in `example/`.
 
-`npm test` runs both, once `npm run build` ran. The `package` job of the CI runs all of it, in the Chromium and the Firefox of Playwright.
+`npm test` runs both, once `npm run build` ran, and `npm ci` in `example/` (the runner builds the example only when it runs one of its cases). The `package` job of the CI runs all of it, in the Chromium and the Firefox of Playwright.

@@ -1,4 +1,4 @@
-use super::{json_row, values};
+use super::{json_row, unused, values, Asked};
 use serde_json::{json, Map, Value as Json};
 use zemdb_client::Row;
 use zemdb_core::Value;
@@ -42,6 +42,8 @@ fn what_is_not_a_value_of_a_row_in_json_is_refused() {
         json!({ "x": 1.5 }),
         json!({ "x": [1] }),
         json!({ "x": { "uuid": "a1b2c3d4" } }),
+        json!({ "x": { "uuid": "a1b2c3d4-00004000-8000-00000000000f-" } }),
+        json!({ "x": { "uuid": "a1b2c3d40-000-4000-8000-00000000000f" } }),
         json!({ "x": { "uuid": "g1b2c3d400004000800000000000000f" } }),
         json!({ "x": { "uuid": "a1b2c3d400004000800000000000000f", "more": 1 } }),
         json!({ "x": { "other": "a1b2c3d400004000800000000000000f" } }),
@@ -76,4 +78,21 @@ fn a_row_reads_in_json_with_its_uuid_in_lowercase_with_hyphens() {
     assert_eq!(Json::Object(read), expected);
     let float: Row = [("x".to_string(), Value::Float(1.5))].into_iter().collect();
     assert!(json_row(&float).is_err());
+}
+
+#[test]
+fn a_route_takes_only_its_fields() {
+    let asked = |json: Json| serde_json::from_value::<Asked>(json).unwrap();
+    let open = asked(json!({ "name": "a", "room_id": "r", "person": "p" }));
+    assert_eq!(unused("open", &open), None);
+    assert_eq!(unused("insert", &open), Some("room_id"));
+    let insert = asked(json!({ "name": "a", "table": "t", "row": {} }));
+    assert_eq!(unused("insert", &insert), None);
+    assert_eq!(unused("delete", &insert), Some("row"));
+    assert_eq!(unused("rows", &insert), Some("table"));
+    let scan = asked(json!({ "name": "a", "table": "t", "head": 3 }));
+    assert_eq!(unused("scan", &scan), None);
+    assert_eq!(unused("write", &scan), Some("head"));
+    let close = asked(json!({ "name": "a" }));
+    assert_eq!(unused("close", &close), None);
 }

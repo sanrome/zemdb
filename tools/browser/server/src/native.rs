@@ -3,7 +3,8 @@
 //! requests go to the router in this process, without the cut of the network: they belong to the
 //! test, as those of [`behind`](crate::behind). By its name, in the table `users` of its room:
 //! - `open` `{"name", "room_id", "person"}`: opens the client, of `person` (`harness` by default),
-//!   and its room, once: the open of a name that is open is that client;
+//!   and its room, once, and answers `{"client_id"}`: the open of a name that is open is that
+//!   client, and 409 with another person or room;
 //! - `write` `{"name", "rows": [[id, "name"], ...], "background"}`: inserts each row, one after
 //!   another, once the write before is confirmed; in the background (`"background": true`), it
 //!   answers at once, and `rows` waits for them;
@@ -16,10 +17,15 @@
 //! (32 hexadecimal digits, with hyphens or without) when written and as a string with hyphens, in
 //! lowercase, when read:
 //! - `insert` `{"name", "table", "row"}` and `delete` `{"name", "table", "key"}`: the write, which
-//!   answers 409 with `{"error"}`, the error of the client as Rust debugs it, if it fails;
+//!   answers 409 with `{"error"}`, the error of the client as Rust debugs it, if it fails; it does
+//!   not wait for the writes in the background;
 //! - `scan` `{"name", "table", "head"}`: once its writes in the background ended, syncs until its
 //!   replica reaches `head` (0 by default: a sync), within [`ROWS_WAIT`], and answers
 //!   `{"head", "rows": [{...}, ...]}`, every row of the table.
+//!
+//! A route given a field that it does not take answers 400. The client has no key: a row of a
+//! table with an encrypted column is `Crypto` when it writes one, also with the column `NULL`, and
+//! when it reads one (500).
 //!
 //! Each opens its room with an anchor beside it, another client that registers in the room at 0
 //! and never syncs, and closes it with it. The server prunes the log, on each `Ack`, down to the
@@ -143,6 +149,10 @@ impl Natives {
             Ok(asked) => asked,
             Err(err) => return text(StatusCode::BAD_REQUEST, err.to_string()),
         };
+        if let Some(unused) = unused(route, &asked) {
+            let said = format!("native/{route} takes no field {unused}");
+            return text(StatusCode::BAD_REQUEST, said);
+        }
         if route == "open" {
             return self.open(harness, asked).await;
         }
@@ -179,14 +189,23 @@ impl Natives {
 
     async fn open(&self, harness: &Harness, asked: Asked) -> Response<Body> {
         let mut natives = self.0.lock().await;
-        if natives.contains_key(&asked.name) {
-            return text(StatusCode::OK, String::new());
-        }
         let room_id = asked.room_id.as_deref().map(RoomId::new);
         let Some(Ok(room_id)) = room_id else {
             return text(StatusCode::BAD_REQUEST, "no valid room_id".to_string());
         };
-        let mut config = ClientConfig::new(asked.person.as_deref().unwrap_or("harness"));
+        let person = asked.person.as_deref().unwrap_or("harness");
+        if let Some(open) = natives.get(&asked.name) {
+            let id = open.client.client_id();
+            if id.owner() != person || open.room.room_id() != &room_id {
+                let said = format!("{} is open, of {id} in {}", asked.name, open.room.room_id());
+                return text(StatusCode::CONFLICT, said);
+            }
+            return text(
+                StatusCode::OK,
+                json!({ "client_id": id.to_string() }).to_string(),
+            );
+        }
+        let mut config = ClientConfig::new(person);
         config.freshness = Freshness::Manual;
         config.heartbeat_interval = Duration::from_secs(59);
         // The anchor registers first, at 0, before the native client can write.
@@ -202,6 +221,7 @@ impl Natives {
             }
         };
         let background = Mutex::default();
+        let said = json!({ "client_id": client.client_id().to_string() }).to_string();
         let native = Native {
             client,
             room,
@@ -209,7 +229,7 @@ impl Natives {
             background,
         };
         natives.insert(asked.name, Arc::new(native));
-        text(StatusCode::OK, String::new())
+        text(StatusCode::OK, said)
     }
 }
 
@@ -233,33 +253,37 @@ async fn enter(
 }
 
 impl Native {
-    /// Once its writes in the background ended, syncs until its replica reaches `head`.
-    async fn reach(&self, head: u64) -> Result<(), Response<Body>> {
+    /// Once its writes in the background ended, syncs until its replica reaches `head`; or the
+    /// status and the text of the response that says why not.
+    async fn reach(&self, head: u64) -> Result<(), (StatusCode, String)> {
+        let internal =
+            |err: &dyn fmt::Display| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
         if let Some(writing) = self.background.lock().await.take() {
             match writing.await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => return Err(failed(format!("a write in the background: {err}"))),
-                Err(err) => return Err(failed(err)),
+                Ok(Err(err)) => return Err(internal(&format!("a write in the background: {err}"))),
+                Err(err) => return Err(internal(&err)),
             }
         }
         let started = Instant::now();
         loop {
-            self.room.sync().await.map_err(failed)?;
-            let reached = self.room.status().await.map_err(failed)?.head_seq.get();
+            self.room.sync().await.map_err(|err| internal(&err))?;
+            let status = self.room.status().await.map_err(|err| internal(&err))?;
+            let reached = status.head_seq.get();
             if reached >= head {
                 return Ok(());
             }
             if started.elapsed() > ROWS_WAIT {
                 let waited = format!("the native client reached the head {reached}, not {head}");
-                return Err(text(StatusCode::GATEWAY_TIMEOUT, waited));
+                return Err((StatusCode::GATEWAY_TIMEOUT, waited));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
     async fn rows(&self, head: u64) -> Response<Body> {
-        if let Err(response) = self.reach(head).await {
-            return response;
+        if let Err((code, said)) = self.reach(head).await {
+            return text(code, said);
         }
         let read = async {
             let head = self.room.status().await?.head_seq.get();
@@ -302,8 +326,8 @@ impl Native {
                 Err(err) => return text(StatusCode::BAD_REQUEST, err),
             },
             ("scan", None, None) => {
-                if let Err(response) = self.reach(asked.head.unwrap_or(0)).await {
-                    return response;
+                if let Err((code, said)) = self.reach(asked.head.unwrap_or(0)).await {
+                    return text(code, said);
                 }
                 let read = async {
                     let head = self.room.status().await?.head_seq.get();
@@ -339,6 +363,33 @@ impl Native {
     }
 }
 
+/// A field of `asked` that `route` does not take, if one is there.
+fn unused(route: &str, asked: &Asked) -> Option<&'static str> {
+    let given = [
+        ("room_id", asked.room_id.is_some()),
+        ("person", asked.person.is_some()),
+        ("rows", !asked.rows.is_empty()),
+        ("background", asked.background),
+        ("head", asked.head.is_some()),
+        ("table", asked.table.is_some()),
+        ("row", asked.row.is_some()),
+        ("key", asked.key.is_some()),
+    ];
+    let takes: &[&str] = match route {
+        "open" => &["room_id", "person"],
+        "write" => &["rows", "background"],
+        "rows" => &["head"],
+        "insert" => &["table", "row"],
+        "delete" => &["table", "key"],
+        "scan" => &["table", "head"],
+        _ => &[],
+    };
+    let unused = given
+        .into_iter()
+        .find(|(field, set)| *set && !takes.contains(field));
+    unused.map(|(field, _)| field)
+}
+
 /// The values of a row or a key in JSON (the module's doc).
 fn values(json: Map<String, serde_json::Value>) -> Result<Vec<(String, Value)>, String> {
     use serde_json::Value as Json;
@@ -365,6 +416,14 @@ fn values(json: Map<String, serde_json::Value>) -> Result<Vec<(String, Value)>, 
 
 /// The bytes of a `Uuid` of 32 hexadecimal digits, with hyphens or without.
 fn uuid_bytes(uuid: &str) -> Result<[u8; 16], String> {
+    // Hyphens only as 8-4-4-4-12, or none.
+    let hyphens: Vec<usize> = (uuid.bytes().enumerate())
+        .filter(|(_, byte)| *byte == b'-')
+        .map(|(at, _)| at)
+        .collect();
+    if !hyphens.is_empty() && hyphens != [8, 13, 18, 23] {
+        return Err(format!("{uuid} is not a Uuid"));
+    }
     let digits: Vec<u8> = uuid.bytes().filter(|byte| *byte != b'-').collect();
     let mut bytes = [0; 16];
     let digit = |byte: u8| (byte as char).to_digit(16);

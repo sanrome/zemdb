@@ -77,18 +77,20 @@ type NativeValue = null | boolean | number | string | { uuid: string };
  */
 export class Native {
   readonly name: string;
+  readonly clientId: string;
 
-  private constructor(name: string) {
+  private constructor(name: string, clientId: string) {
     this.name = name;
+    this.clientId = clientId;
   }
 
   /** The native client `name` of `person`, with `roomId` open. */
   static async open(name: string, person: string, roomId: string): Promise<Native> {
-    await post('/harness/native/open', { name, person, room_id: roomId }, 200);
-    return new Native(name);
+    const opened = JSON.parse(await post('/harness/native/open', { name, person, room_id: roomId }, 200));
+    return new Native(name, opened.client_id);
   }
 
-  /** Inserts `row`: `null`, or the error of the client if it fails. */
+  /** Inserts `row`: `null`, or the error of the client if it fails. It does not wait for a sync. */
   async insert(table: string, row: Record<string, NativeValue>): Promise<string | null> {
     return this.#write('insert', { table, row });
   }

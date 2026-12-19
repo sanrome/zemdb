@@ -80,8 +80,9 @@ function usage(problem) {
   process.exit(2);
 }
 
-// The directory that the server serves, in a temporary directory.
-function assemble() {
+// The directory that the server serves, in a temporary directory, with the reference app if
+// `example`.
+function assemble(example) {
   if (!existsSync(join(root, 'dist/zemdb_bg.wasm'))) {
     throw new Error('dist/zemdb_bg.wasm is missing: build first (npm run build)');
   }
@@ -92,14 +93,16 @@ function assemble() {
     cpSync(join(root, 'dist'), join(www, 'broken'), { recursive: true });
     rmSync(join(www, 'broken', 'zemdb_bg.wasm'));
     // The reference app, over the package as `npm run build` left it, installed by its path.
-    const example = join(root, 'example');
-    if (!existsSync(join(example, 'node_modules', 'vite'))) {
-      throw new Error('example/node_modules is missing: install it first (npm ci in example/)');
+    if (example) {
+      const app = join(root, 'example');
+      if (!existsSync(join(app, 'node_modules', 'vite'))) {
+        throw new Error('example/node_modules is missing: install it first (npm ci in example/)');
+      }
+      const built = spawnSync('npx', ['vite', 'build', '--outDir', join(www, 'example'), '--emptyOutDir', '--logLevel', 'warn'], {
+        cwd: app, stdio: 'inherit',
+      });
+      if (built.status !== 0) throw new Error(`vite build of the example failed (${built.error?.message ?? built.status})`);
     }
-    const built = spawnSync('npx', ['vite', 'build', '--outDir', join(www, 'example'), '--emptyOutDir', '--logLevel', 'warn'], {
-      cwd: example, stdio: 'inherit',
-    });
-    if (built.status !== 0) throw new Error(`vite build of the example failed (${built.error?.message ?? built.status})`);
     // In development, React says on the console what it warns of.
     buildSync({
       entryPoints: [join(here, 'react.mjs')],
@@ -228,6 +231,12 @@ async function runCase(context, url, name) {
   } catch (error) {
     const said = errors.length > 0 ? ` (on the console: ${errors.join(' | ')})` : '';
     return { ok: false, why: `${String(error?.message ?? error)}${said}` };
+  } finally {
+    // The network of the server is one for every case: a case cut short with it down (by the
+    // timeout) would leave it down for the next ones.
+    await fetch(new URL('harness/network', url), {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"up":true}',
+    }).catch(() => {});
   }
 }
 
@@ -311,12 +320,12 @@ async function freezable() {
 
 async function main() {
   const options = parse(process.argv.slice(2));
-  const www = assemble();
+  const cases = CASES.filter((name) => (options.browser === 'chromium' || OWN[name] === undefined)
+    && (options.only === undefined || name === options.only));
+  const www = assemble(cases.some((name) => name.startsWith('ranking-')));
   let server = null;
   let browser = null;
   let failed = 0;
-  const cases = CASES.filter((name) => (options.browser === 'chromium' || OWN[name] === undefined)
-    && (options.only === undefined || name === options.only));
   try {
     server = await startServer(options.server, www);
     browser = await playwright[options.browser].launch();
