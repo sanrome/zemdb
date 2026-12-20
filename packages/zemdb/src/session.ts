@@ -48,6 +48,8 @@ export class Session {
   readonly #waiting: Waiting[] = [];
   /** What it restores: the rooms open, the mode of each room, its key, and the watches. */
   readonly #rooms = new Set<string>();
+  /** Each `room` in flight, by its room, until it answers or the room is left. */
+  readonly #opening = new Map<string, Set<object>>();
   readonly #modes = new Map<string, unknown>();
   readonly #keys = new Map<string, unknown>();
   readonly #watches = new Set<Entry>();
@@ -169,9 +171,28 @@ export class Session {
   }
 
   #start(): Channel {
-    const channel = new Channel(this.#create(), this.#token, () => this.#crash(channel));
+    const channel = new Channel(
+      this.#create(),
+      this.#token,
+      () => this.#crash(channel),
+      (roomId) => {
+        if (this.#channel === channel) {
+          this.#left(roomId);
+        }
+      },
+    );
     this.#channel = channel;
     return channel;
+  }
+
+  /**
+   * The page left the room `roomId`, by its `close` or its `discard`, or another client released
+   * it: it is not restored, also if a `room` of it sent before answers after it.
+   */
+  #left(roomId: string): void {
+    this.#rooms.delete(roomId);
+    this.#opening.get(roomId)?.clear();
+    this.#opening.delete(roomId);
   }
 
   #wait(waiting: Waiting): void {
@@ -185,21 +206,33 @@ export class Session {
   /**
    * Posts a call to the Worker now, and keeps what its reply changes of what is restored. A room
    * whose `close` or `discard` settles is not restored, whatever it answers (one in flight settles
-   * as the Worker ends), also if a `room` of it sent before answers after it.
+   * as the Worker ends), also if a `room` of it sent before answers after it, in either order.
    */
   #send(type: string, fields: { roomId?: string; key?: unknown; freshness?: unknown }, writes: boolean): Promise<unknown> {
     const { roomId = '' } = fields;
     const reply = (this.#channel as Channel).call(type, fields, writes);
     if (type === 'close' || type === 'discard') {
-      const left = (): void => {
-        this.#rooms.delete(roomId);
-      };
+      const left = (): void => this.#left(roomId);
       reply.then(left, left);
     }
+    if (type === 'room') {
+      // Its own mark, which the room left takes away: then its answer does not restore it.
+      const mark = {};
+      const marks = this.#opening.get(roomId) ?? new Set<object>();
+      marks.add(mark);
+      this.#opening.set(roomId, marks);
+      const answered = (opened: boolean): void => {
+        if (marks.delete(mark) && opened) {
+          this.#rooms.add(roomId);
+        }
+        if (marks.size === 0 && this.#opening.get(roomId) === marks) {
+          this.#opening.delete(roomId);
+        }
+      };
+      reply.then(() => answered(true), () => answered(false));
+    }
     reply.then(() => {
-      if (type === 'room') {
-        this.#rooms.add(roomId);
-      } else if (type === 'setFreshness') {
+      if (type === 'setFreshness') {
         this.#modes.set(roomId, fields.freshness);
       } else if (type === 'setKey') {
         this.#keys.set(roomId, fields.key);
@@ -241,10 +274,11 @@ export class Session {
 
   /**
    * Terminates the Worker as the page goes away: a call in flight fails (a write or a discard with
-   * `OutcomeUnknown`), and the watches wait for the next one. A client that did not open yet ends.
+   * `OutcomeUnknown`), and the watches wait for the next one. A client that did not open yet ends,
+   * and so does one whose shutdown is in flight, which fails with `Terminated`, as after a crash.
    */
   #suspend(): void {
-    if (this.#state === 'opening') {
+    if (this.#state === 'opening' || this.#state === 'ended') {
       this.#end();
     } else if (this.#state === 'running' || this.#state === 'restoring') {
       this.#state = 'suspended';
@@ -267,7 +301,14 @@ export class Session {
    */
   async #restore(): Promise<void> {
     this.#state = 'restoring';
-    const channel = this.#start();
+    let channel: Channel;
+    try {
+      channel = this.#start();
+    } catch {
+      // The option `worker` threw: the client ends, as when the open fails.
+      this.#fail(terminated());
+      return;
+    }
     const current = (): boolean => this.#channel === channel && this.#state === 'restoring';
     try {
       await channel.call('open', { options: this.#options });
@@ -361,7 +402,7 @@ export class Session {
     }
   }
 
-  /** Ends the session here: no Worker, and no events of the page. */
+  /** Ends the session here, also again: no Worker, and no events of the page. */
   #end(): void {
     this.#state = 'ended';
     this.#channel?.end();

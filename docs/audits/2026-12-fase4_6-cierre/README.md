@@ -6,11 +6,11 @@ Son los tests que cada revisor de la revisión de cierre de la sub-fase 4.6 escr
 - **Los Bajos de código, cuatro, todos del paquete y de origen (a):** cada uno con un test que falla en `99e15e3`. Los arregla el Lote 8b.
 - **Los Bajos de documentos:** los corrigió el Lote 8.
 
-El veredicto por invariante y los Bajos están en la nota **Hecho** del Lote 8; los arreglos van en la del Lote 8b.
+El veredicto por invariante y los Bajos están en la nota **Hecho** del Lote 8; los arreglos, en la del Lote 8b.
 
 **Ya están en la suite:**
 - **Los tests del codec y el despachador:** el Lote 8 los trajo con otros nombres, sin el prefijo `review_a_`.
-- **Los del paquete:** los trae el Lote 8b, con sus arreglos (la columna *En la suite*, abajo).
+- **Los del paquete:** los trajo el Lote 8b, con sus arreglos (la columna *En la suite*, abajo).
 
 Para usarlos, en una copia en `99e15e3`:
 
@@ -39,6 +39,6 @@ Antes de traer un test al repo:
 | | | `review_a_a_boxed_primitive_is_a_value_of_no_column` (`dispatch/tests/objects.rs`, wasm32): `new Number`, `new String`, `new Boolean`, `Object(1n)` y un `Uint8ClampedArray` dan `InvalidOperation` con la tabla y la columna | Pasa | `a_boxed_primitive_is_a_value_of_no_column` |
 | | | `review_a_a_column_named_proto_reads_its_own_value`: una propiedad propia `__proto__` es una columna, en una fila y en una clave | Pasa | `a_column_named_proto_reads_its_own_value` |
 | | | `review_a_a_limit_of_minus_zero_is_zero_and_one_of_a_fraction_is_config`: `limit: -0` da 0; `0.5`, `-1`, `NaN`, `Infinity`, `1n` y `'1'` dan `Config` | Pasa | `a_limit_of_minus_zero_is_zero_and_one_of_a_fraction_is_config` |
-| `paquete.patch` | El paquete (K2, K9, K10, K11, K13, K14 y K15) | `review_b_session.test.mjs` (Node), sus cinco tests: `pagehide` y `freeze` con un `shutdown` en vuelo terminan el Worker (B2); una restauración cuyo Worker no se puede crear deja el cliente `Terminated` (B3); una sala cuyo `close` responde antes que su `room` no se restaura (el Bajo de tests); una opción `constructor` da `Config` (B4) | **Fallan los cinco**, cada uno por su hallazgo | Con el Lote 8b |
-| | | `review_b_released` (`test/www/review_b.js`, Chromium): un cliente cuya sala liberó el descarte de otro cliente de la página no la reabre al volver la página (B1) | **Falla**: la sala se reabre | Con el Lote 8b |
-| | | `review_b_quick`: 20 veces seguidas `freeze` y `resume`, sin `share`, sin un `InUse` ni un `Terminated` | Pasa, 2 de 2 | Con el Lote 8b |
+| `paquete.patch` | El paquete (K2, K9, K10, K11, K13, K14 y K15) | `review_b_session.test.mjs` (Node), sus cinco tests: `pagehide` y `freeze` con un `shutdown` en vuelo terminan el Worker (B2); una restauración cuyo Worker no se puede crear deja el cliente `Terminated` (B3); una sala cuyo `close` responde antes que su `room` no se restaura (el Bajo de tests); una opción `constructor` da `Config` (B4) | **Fallan los cinco**, cada uno por su hallazgo | En `test/session.test.mjs`: `the page that goes away with a shutdown in flight terminates its Worker, and the shutdown is Terminated` (los dos primeros, con los 180 s oculta), `a restoration whose Worker cannot be created ends the client, Terminated` y `a room whose close answers before its room is not restored`; y el quinto, en la lista de `options of another type, or unknown, are Config, without a Worker` (`test/api.test.mjs`) |
+| | | `review_b_released` (`test/www/review_b.js`, Chromium): un cliente cuya sala liberó el descarte de otro cliente de la página no la reabre al volver la página (B1) | **Falla**: la sala se reabre | `released` (`test/www/restored.js`), y en Node `a room that another client released is not restored, and its watches end` |
+| | | `review_b_quick`: 20 veces seguidas `freeze` y `resume`, sin `share`, sin un `InUse` ni un `Terminated` | Pasa, 2 de 2 | `rounds` (`test/www/restored.js`) |

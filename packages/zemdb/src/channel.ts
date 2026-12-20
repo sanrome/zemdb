@@ -1,7 +1,7 @@
 // What the page says to one Worker: each call is a message with an id of its own, which the reply
 // to that id resolves or rejects, in any order; each value of a subscription goes to its sink,
 // and is confirmed at once; each token that the Worker asks for is answered with what the option
-// `token` gives; and its `error` event is told.
+// `token` gives; and its `error` event, and each room that another client released, are told.
 import {
   outcomeUnknown,
   posted,
@@ -50,12 +50,23 @@ export class Channel {
   readonly #token: TokenProvider | undefined;
   readonly #listener = (event: MessageEvent): void => this.#received(event.data);
   readonly #failed: () => void;
+  readonly #released: (roomId: string) => void;
 
-  /** On `worker`, whose `error` event (a panic, or a load that fails) calls `failed`. */
-  constructor(worker: Worker, token: TokenProvider | undefined, failed: () => void) {
+  /**
+   * On `worker`, whose `error` event (a panic, or a load that fails) calls `failed`, and whose
+   * `released` of a room (another client discarded it, and its subscriptions ended) calls
+   * `released`.
+   */
+  constructor(
+    worker: Worker,
+    token: TokenProvider | undefined,
+    failed: () => void,
+    released: (roomId: string) => void,
+  ) {
     this.#worker = worker;
     this.#token = token;
     this.#failed = failed;
+    this.#released = released;
     worker.addEventListener('message', this.#listener);
     worker.addEventListener('error', failed);
   }
@@ -169,6 +180,8 @@ export class Channel {
       sink?.ended();
     } else if (message.type === 'token') {
       void this.#answer(data as { request: number } & TokenRequest);
+    } else if (message.type === 'released') {
+      this.#released((data as { roomId: string }).roomId);
     }
   }
 

@@ -43,7 +43,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..');
 const CASES = [
   'open', 'refused', 'broken', 'api', 'watch', 'react', 'away', 'freeze', 'hidden', 'crash',
-  'frozen', 'deadline', 'relay', 'values',
+  'frozen', 'deadline', 'relay', 'values', 'released', 'rounds',
   ...['standings', 'rejections', 'devices', 'restrict', 'snapshot', 'offline', 'watch', 'notes', 'reload', 'back']
     .map((scenario) => `ranking-${scenario}`),
 ];

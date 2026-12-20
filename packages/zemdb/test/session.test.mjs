@@ -782,3 +782,136 @@ test('the deadline of a hidden page goes with the shutdown, and keeps nothing', 
   gc();
   assert.equal(kept.deref(), undefined, 'the deadline keeps the client no more');
 });
+
+test('a room whose close answers before its room is not restored', async () => {
+  const { client, room } = await opened();
+  const again = client.room('room-1');
+  const closing = room.close();
+  await settle();
+  const [roomId, closeId] = [workers[0].last('room').id, workers[0].last('close').id];
+  workers[0].reply(closeId);
+  await settle();
+  workers[0].reply(roomId);
+  await again;
+  await closing;
+  pagehide();
+  pageshow();
+  const worker = await restore();
+  assert.deepEqual(posted(worker).map(({ type }) => type), ['open']);
+});
+
+test('a room opened again after its close answered is restored', async () => {
+  const { client, room } = await opened();
+  const closing = room.close();
+  await settle();
+  answer(workers[0], 'close');
+  await closing;
+  const again = client.room('room-1');
+  await settle();
+  answer(workers[0], 'room');
+  await again;
+  pagehide();
+  pageshow();
+  const worker = await restore();
+  assert.deepEqual(posted(worker).map(({ type }) => type), ['open', 'room']);
+});
+
+test('a room that another client released is not restored, and its watches end', async () => {
+  const { client, notes } = await opened();
+  const other = client.room('room-2');
+  await settle();
+  answer(workers[0], 'room');
+  await other;
+  const watch = await subscribed(notes.watch({ id: 1 }));
+  workers[0].send({ type: 'ended', subscription: 7 });
+  workers[0].send({ type: 'released', roomId: 'room-1' });
+  assert.equal(watch.getSnapshot().status, 'ended');
+  pagehide();
+  pageshow();
+  const worker = await restore();
+  assert.deepEqual(posted(worker).map(({ type, roomId }) => [type, roomId]), [['open', undefined], ['room', 'room-2']]);
+});
+
+test('a room whose room answers after the room was released is not restored', async () => {
+  const { client } = await opened();
+  const again = client.room('room-1');
+  await settle();
+  workers[0].send({ type: 'released', roomId: 'room-1' });
+  answer(workers[0], 'room');
+  await again;
+  pagehide();
+  pageshow();
+  const worker = await restore();
+  assert.deepEqual(posted(worker).map(({ type }) => type), ['open']);
+});
+
+test('the page that goes away with a shutdown in flight terminates its Worker, and the shutdown is Terminated', async () => {
+  for (const away of ['pagehide', 'freeze', 'hidden']) {
+    workers = [];
+    page({ freeze: away !== 'hidden' });
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const { client, notes } = await opened();
+    const insert = notes.insert({ id: 1, text: 'a' });
+    const shutdown = client.shutdown();
+    await settle();
+    assert.equal(workers[0].last('shutdown')?.type, 'shutdown', away);
+    if (away === 'pagehide') {
+      pagehide();
+    } else if (away === 'freeze') {
+      fire(document, 'freeze');
+    } else {
+      document.visibilityState = 'hidden';
+      fire(document, 'visibilitychange');
+      mock.timers.tick(HIDDEN_MS);
+    }
+    assert.ok(workers[0].terminated, `${away}: the Worker still runs`);
+    assert.equal((await failure(shutdown)).code, 'Terminated', away);
+    assert.equal((await failure(insert)).code, 'OutcomeUnknown', away);
+    assert.equal(window.listeners + document.listeners, 0, `${away}: the page is followed no more`);
+    mock.timers.reset();
+  }
+});
+
+test('a restoration whose Worker cannot be created ends the client, Terminated', async () => {
+  let refuse = false;
+  const opening = open({
+    ...OPTIONS,
+    worker: () => {
+      if (refuse) {
+        throw new Error('refused by the policy');
+      }
+      return create();
+    },
+  });
+  await settle();
+  answer(workers[0], 'open', { value: 'client-1' });
+  const client = await opening;
+  const room = client.room('room-1');
+  await settle();
+  answer(workers[0], 'room');
+  const notes = (await room).table('notes');
+  const watch = await subscribed(notes.watch({ id: 1 }));
+  let called = 0;
+  client.onTerminated(() => {
+    called += 1;
+  });
+  pagehide();
+  const waiting = notes.get({ id: 1 });
+  refuse = true;
+  const unhandled = [];
+  const record = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', record);
+  try {
+    pageshow();
+    assert.equal((await failure(waiting)).code, 'Terminated');
+    await settle();
+    assert.equal(called, 1);
+    const snapshot = watch.getSnapshot();
+    assert.deepEqual([snapshot.status, snapshot.error.code], ['error', 'Terminated']);
+    assert.equal((await failure(notes.get({ id: 1 }))).code, 'Terminated');
+    assert.equal(window.listeners + document.listeners, 0, 'the page is followed no more');
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', record);
+  }
+});

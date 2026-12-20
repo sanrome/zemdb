@@ -52,6 +52,7 @@
 import { open as openClient, ZemdbError } from '/dist/index.js';
 import { hand } from './hand.js';
 import { values } from './values.js';
+import { restored } from './restored.js';
 
 const params = new URLSearchParams(location.search);
 const run = params.get('run');
@@ -327,6 +328,7 @@ const texts = (told) => told.map((snapshot) => snapshot.value?.text ?? snapshot.
 const cases = {
   values,
   ...hand,
+  ...restored,
 
   async open() {
     const worker = new Worker('/dist/worker.js', { type: 'module' });

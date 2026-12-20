@@ -171,15 +171,17 @@ fn a_room_opened_twice_is_in_the_registry_once_and_leaves_with_its_close_its_dis
         test.answer(own.unwrap(), result);
         assert!(test.rooms().is_empty());
     }
-    // A `Released`, which does not go to the page; one of a room it does not hold changes nothing.
+    // A `Released`, which goes on to the page; one of a room it does not hold changes nothing, and
+    // goes on too.
     test.open(&room_a, Ok(Answer::Done));
     test.open(&room_b, Ok(Answer::Done));
     let released = |room_id: &RoomId| {
         let room_id = room_id.clone();
         Message::Notice(Notice::Released { tab: 1, room_id })
     };
-    assert!(test.publish(released(&room_a)).is_empty());
-    assert!(test.publish(released(&room("room-c"))).is_empty());
+    assert_eq!(test.publish(released(&room_a)), [released(&room_a)]);
+    let room_c = room("room-c");
+    assert_eq!(test.publish(released(&room_c)), [released(&room_c)]);
     assert_eq!(test.rooms(), HashSet::from([room_b.clone()]));
     // Its mode, once it answers well, also of a room that is closed; and a `Shutdown`, whatever it
     // answers, closes them all.
@@ -198,13 +200,16 @@ fn a_room_opened_twice_is_in_the_registry_once_and_leaves_with_its_close_its_dis
     assert!(test.rooms().is_empty());
     let modes = test.front.state().modes.clone();
     assert_eq!(modes, HashMap::from([(room_a, Freshness::Manual)]));
-    // What the page saw: a reply to each of its commands, with its id.
+    // What the page saw: a reply to each of its commands, with its id, and the two `Released`.
     let page = test.page.lock().unwrap();
-    let ids = page.iter().map(|message| match message {
-        Message::Reply(reply) => (reply.tab, reply.id),
+    let ids = page.iter().filter_map(|message| match message {
+        Message::Reply(reply) => Some((reply.tab, reply.id)),
+        Message::Notice(Notice::Released { .. }) => None,
         message => panic!("{message:?}"),
     });
     let ids = ids.collect::<Vec<_>>();
+    let released = |message: &&Message| matches!(message, Message::Notice(Notice::Released { .. }));
+    assert_eq!(page.iter().filter(released).count(), 2);
     assert_eq!(
         ids,
         (1..=test.last).map(|id| (PAGE, id)).collect::<Vec<_>>()
@@ -634,6 +639,26 @@ fn confirmed(test: &mut Test, subscription: u64) -> Vec<Message> {
 }
 
 #[test]
+fn a_released_room_goes_on_to_the_page_after_the_ends_of_its_subscriptions_that_it_ends() {
+    let mut test = Test::new();
+    let room_a = room("room-a");
+    test.open(&room_a, Ok(Answer::Done));
+    let subscription = subscribed(&mut test, 60);
+    // No leader serves it: the `Released` ends it at once, and goes on to the page after its end.
+    assert!(end(&test, false, None).is_empty());
+    let released = Message::Notice(Notice::Released {
+        tab: PAGE,
+        room_id: room_a,
+    });
+    assert_eq!(
+        test.publish(released.clone()),
+        [ended(subscription), released]
+    );
+    assert!(test.rooms().is_empty());
+    assert!(test.front.state().subscriptions.is_empty());
+}
+
+#[test]
 fn without_a_leader_a_subscription_lives_on_and_ends_once_the_tab_shut_down() {
     let mut test = Test::new();
     test.open(&room("room-a"), Ok(Answer::Done));
@@ -1054,7 +1079,7 @@ fn a_subscription_that_waits_for_a_confirmation_to_subscribe_again_gets_no_in_us
         let room_id = room("room-a");
         if released {
             let notice = Message::Notice(Notice::Released { tab: 1, room_id });
-            assert_eq!(test.publish(notice), []);
+            assert_eq!(test.publish(notice.clone()), [notice]);
         } else {
             let close = test.send(Request::Room(room_id, RoomCall::Close));
             let closed = test.answer(close.unwrap(), Ok(Answer::Done));

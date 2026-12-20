@@ -102,6 +102,9 @@ test('options of another type, or unknown, are Config, without a Worker', async 
     { token: 'a token' },
     { worker: {} },
     { writeTimout: 5 },
+    { constructor: 1 },
+    { toString: 'x' },
+    { __proto__: null, hasOwnProperty: 1 },
   ]) {
     const options = Object.keys(wrong).length === 0 ? {} : { ...OPTIONS, ...wrong };
     const error = await open(options).then(() => null, (error) => error);

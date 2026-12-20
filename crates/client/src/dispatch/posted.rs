@@ -29,7 +29,9 @@
 //! What it keeps, to name the table of a value: of each command of a table in flight, its table,
 //! until its reply; of each subscription, its table, until its `ended`, the reply to its
 //! `unwatch`, the `released` of its room or the reply to the `shutdown` of the page, whatever they
-//! answer, as the front of the tab ends it then.
+//! answer, as the front of the tab ends it then. Besides, the mode of an `open` in flight, until its
+//! reply, and then the mode of the page, as long as the Worker lives; and an entry of a fixed size
+//! for each `unwatch` and each `shutdown` in flight, until its reply.
 
 use js_sys::{Array, Date, Object, Reflect, Uint8Array};
 use std::cell::RefCell;

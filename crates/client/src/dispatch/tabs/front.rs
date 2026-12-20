@@ -50,7 +50,8 @@ impl<B, T: Fn(u64, Request, B) + ClientConcurrencyBounds> Upstream<B> for T {}
 ///
 /// It keeps the registry of the tab, what the leader confirmed to it: the rooms it opened (with a
 /// `room` that answered well), each once, until their `close`, their `discard` (whatever they
-/// answer: the room is of no tab either way) or a `Released`, which does not go to the page; the
+/// answer: the room is of no tab either way) or a `Released`, which goes on to the page after the
+/// ends of the subscriptions of the room that it ends at once; the
 /// mode it asked for each room, also for one that is closed; the keys of its page; and its
 /// subscriptions, each with what it reads and the hash of the last value that its page got, until
 /// their `Unwatch` answers or they end. A `Shutdown` that answers closes all of its rooms. A value
@@ -340,11 +341,13 @@ impl<B: Clone + Default> Front<B> {
                     room_id,
                 })
             }
-            Message::Notice(Notice::Released { room_id, .. }) => {
+            Message::Notice(Notice::Released { tab, room_id }) => {
                 state.rooms.remove(&room_id);
                 let ended = state.orphans(&room_id);
                 drop(state);
-                return self.notify(ended);
+                // The page, which keeps what it restores, learns it after the ends.
+                let released = Message::Notice(Notice::Released { tab, room_id });
+                return self.notify(ended.into_iter().chain([released]));
             }
         };
         drop(state);

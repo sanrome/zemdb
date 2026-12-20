@@ -121,7 +121,8 @@ function checked(options: OpenOptions): Record<string, unknown> {
   }
   const sent: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(options)) {
-    const kind = KINDS[name as keyof OpenOptions];
+    // Only its own names: one of `Object.prototype`, such as `constructor`, is no option.
+    const kind = Object.hasOwn(KINDS, name) ? KINDS[name as keyof OpenOptions] : undefined;
     if (kind === undefined) {
       throw config(`there is no option '${name}'`);
     }
