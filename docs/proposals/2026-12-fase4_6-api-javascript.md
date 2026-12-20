@@ -645,7 +645,7 @@ Partido en dos el 19 de Diciembre de 2026, por el tamaño de sus pruebas, para r
 
 **Hecho** (20 de Diciembre de 2026).
 - **Los arreglos:**
-  - **B1, la sala liberada.** El frente de la pestaña (`tabs/front.rs`) le pasa a la página el `Released` de una sala, después de los `ended` de las suscripciones que termina en el acto; el codec de objetos ya lo publicaba como `released`. El canal del paquete (`channel.ts`) se lo dice a la sesión, que saca la sala de las que restaura, solo si viene del Worker de ahora. Un `room` de la sala que responde después del `released` corrió después del descarte (el despachador avisa antes de las respuestas a las llamadas de la sala despachadas después), y la abrió otra vez: su respuesta la restaura (de la revisión de delta, su ronda 1). Un descarte mientras la página no está (en el bfcache, suspendida, o restaurando antes de su `room`) no le llega, y la restauración abre la sala otra vez.
+  - **B1, la sala liberada.** El frente de la pestaña (`tabs/front.rs`) le pasa a la página el `Released` de una sala, después de los `ended` de las suscripciones que termina en el acto; el codec de objetos ya lo publicaba como `released`. El canal del paquete (`channel.ts`) se lo dice a la sesión, que saca la sala de las que restaura, solo si viene del Worker de ahora. Un `room` de la sala que responde después del `released` corrió después del descarte (el turno de la sala sigue recién cuando la llamada anterior publicó su respuesta: en el Worker, de un solo hilo, la respuesta de un `room` despachado antes sale antes del `released`), y la abrió otra vez: su respuesta la restaura (de la revisión de delta, su ronda 1). Un descarte mientras la página no está (en el bfcache, suspendida, o restaurando antes de su `room`) no le llega, y la restauración abre la sala otra vez.
   - **El Bajo de tests, la sala cerrada en cualquier orden.** Cada `room` en vuelo lleva una marca de su sala (`Session.#opening`); un `close` o un `discard` de la sala la saca, y su respuesta ya no la restaura, la responda antes o después. Lo que retiene es una marca por `room` en vuelo, que sale con su respuesta.
   - **B2, el `shutdown` en vuelo.** Con un `shutdown` en vuelo, la página que se va (`pagehide`, `freeze` o los 180 s oculta) termina su Worker como un cliente que no abrió: el `shutdown` falla con `Terminated`, y una escritura en vuelo, con `OutcomeUnknown`, como después de un crash.
   - **B3, el Worker que no se crea.** Una restauración cuya opción `worker` lanza deja el cliente `Terminated`, como una que falla: las llamadas que esperaban dan `Terminated`, cada `watch` toma el error, se llama a `onTerminated` y la página deja de seguir los eventos, sin una promesa rechazada sin manejar.
@@ -660,6 +660,10 @@ Partido en dos el 19 de Diciembre de 2026, por el tamaño de sus pruebas, para r
   - los del cliente: `cargo fmt`, `clippy` nativo y en wasm32 con `--features wasm`, sus tests unitarios (120), `tabs_tests` (104) y `dispatch_tests` (74);
   - el arnés del navegador, entero en Chromium (147 pasos);
   - los de la raíz: `clippy --workspace --all-targets` y `cargo test --workspace`.
+- **La revisión de delta,** en verde en su segunda ronda:
+  - **la ronda 1** encontró un ajuste: el `released` sacaba también las marcas de los `room` en vuelo, y una sala que un `room` abrió otra vez después del descarte no se restauraba (B1 al revés); ahora el `released` solo la saca de las salas que restaura, y el test se invirtió. Y tres menores: el comentario de `posted.rs` sobre `released`, la línea de Estado del plan de la fase, y el README del paquete y `ARCHITECTURE.md`, que no decían que un descarte mientras la página no está no le llega;
+  - **la ronda 2,** dos menores de redacción: el porqué del orden en esta nota, y que el README y `ARCHITECTURE.md` digan que esa sala se restaura. Corregidos.
+  - Después de la ronda 1, pasan los 74 tests de Node y, en Chromium, `released`, `rounds`, `relay` y `away`.
 
 ---
 
