@@ -715,3 +715,60 @@ fn the_name_of_a_table_is_copied_once_whatever_its_columns() {
     assert!(matches!(read, Err(ClientError::Config(_))), "not Config");
     assert!(grown <= 1 << 20, "the memory grew {grown} bytes");
 }
+
+#[wasm_bindgen_test]
+fn a_boxed_primitive_is_a_value_of_no_column() {
+    // Structured clone keeps a `Number`, a `String`, a `Boolean` and a `BigInt` boxed: none is a
+    // value of a column, and none is read as the primitive it boxes.
+    for value in [
+        "new Number(1)",
+        "new String('a')",
+        "new Boolean(true)",
+        "Object(1n)",
+        "new Uint8ClampedArray(1)",
+    ] {
+        let source = format!(
+            "{{ id: 7, type: 'insert', roomId: 'r', table: 'notes', row: {{ body: {value} }} }}"
+        );
+        let ClientError::InvalidOperation(why) = refused(&source) else {
+            panic!("{value}: not an invalid operation");
+        };
+        assert!(why.contains("'notes'") && why.contains("'body'"), "{why}");
+    }
+}
+
+#[wasm_bindgen_test]
+fn a_column_named_proto_reads_its_own_value() {
+    // An own property `__proto__` (as `JSON.parse` makes one) is a column like the others, in a
+    // row and in a key, and is never the prototype.
+    let read = command(
+        r#"{ id: 1, type: 'insert', roomId: 'r', table: 't', row: JSON.parse('{"__proto__": 5, "a": -0}') }"#,
+    );
+    let Request::Table(_, TableCall::Insert(row)) = read.command.request else {
+        panic!("an insert");
+    };
+    assert_eq!(row.get("__proto__"), Some(&PageValue::Number(5.0)));
+    assert_eq!(row.get("a"), Some(&PageValue::Number(-0.0)));
+    let read = command(
+        r#"{ id: 2, type: 'get', roomId: 'r', table: 't', key: JSON.parse('{"__proto__": "x"}') }"#,
+    );
+    let Request::Table(_, TableCall::Get(key)) = read.command.request else {
+        panic!("a get");
+    };
+    assert_eq!(key.get("__proto__"), Some(&PageValue::String("x".into())));
+}
+
+#[wasm_bindgen_test]
+fn a_limit_of_minus_zero_is_zero_and_one_of_a_fraction_is_config() {
+    let read = command("{ id: 1, type: 'scan', roomId: 'r', table: 't', scan: { limit: -0 } }");
+    let Request::Table(_, TableCall::Scan(scan)) = read.command.request else {
+        panic!("a scan");
+    };
+    assert_eq!(scan.limit, Some(0));
+    for limit in ["0.5", "-1", "NaN", "Infinity", "1n", "'1'"] {
+        let source = format!(
+            "{{ id: 7, type: 'scan', roomId: 'r', table: 't', scan: {{ limit: {limit} }} }}"
+        );
+        assert!(is_config(&refused(&source)), "{limit}");
+    }
+}

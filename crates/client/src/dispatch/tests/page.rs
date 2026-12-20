@@ -281,3 +281,73 @@ fn a_call_copies_of_the_schema_only_the_columns_that_it_names_and_the_table_has(
         [("id", DataType::Int, true), ("int", DataType::Int, false)]
     );
 }
+
+#[test]
+fn a_uuid_of_the_length_of_one_whose_bytes_are_not_ascii_is_refused_without_a_panic() {
+    // `Value::parse_uuid` looks at the bytes: a string of 36 or 32 bytes of UTF-8 that are not
+    // ASCII digits, also with a hyphen where one goes, is no UUID, and nothing panics.
+    let wide = "é".repeat(16); // 32 bytes
+    let hyphened = format!(
+        "{}-{}-{}-{}-{}",
+        "é".repeat(4),
+        "éé",
+        "éé",
+        "éé",
+        "é".repeat(6)
+    );
+    assert_eq!(hyphened.len(), 36);
+    let mixed = "0123abcd-89ab-cdef-0123-456789abcdé".to_string(); // 36 bytes, 35 characters
+    assert_eq!(mixed.len(), 36);
+    for uuid in [wide, hyphened, mixed, "０".repeat(32)] {
+        let resolved = resolved("kinds", "uuid", PageValue::String(uuid.clone()));
+        assert!(
+            refused(resolved.clone(), "kinds", "uuid", &uuid),
+            "{uuid}: {resolved:?}"
+        );
+    }
+}
+
+#[test]
+fn a_nan_in_a_column_of_the_key_is_refused_also_in_the_changes_of_an_update() {
+    // The changes of an update resolve as a row: a `NaN` in a column of the key there is refused
+    // too, with every payload, and one in a column out of the key is taken.
+    let schema = schema();
+    let floats = schema.get_table_by_name("floats").unwrap();
+    for bits in [
+        f64::NAN.to_bits(),
+        0x7ff0_0000_0000_0001,
+        0xfff8_0000_0000_0000,
+    ] {
+        let nan = f64::from_bits(bits);
+        let changes = PageRow::new().with("x", PageValue::Number(nan));
+        let resolved = row(&all(floats), changes).map(|mut row| row.remove("x").unwrap());
+        assert!(refused(resolved, "floats", "x", ""), "{bits:x}");
+        let changes = PageRow::new().with("y", PageValue::Number(nan));
+        let resolved = row(&all(floats), changes).unwrap();
+        assert!(matches!(resolved.get("y"), Some(Value::Float(y)) if y.is_nan()));
+    }
+}
+
+#[test]
+fn a_date_of_minus_zero_and_at_the_edges_is_its_timestamp() {
+    // `getTime()` never gives `-0` (TimeClip), but a `-0` is the same instant, `0`.
+    assert_eq!(
+        resolved("kinds", "time", PageValue::Date(-0.0)),
+        Ok(Value::Timestamp(0))
+    );
+    for edge in [8.64e15, -8.64e15] {
+        assert_eq!(
+            resolved("kinds", "time", PageValue::Date(edge)),
+            Ok(Value::Timestamp(edge as i64))
+        );
+    }
+    for out in [
+        8.64e15 + 1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MIN_POSITIVE,
+    ] {
+        let resolved = resolved("kinds", "time", PageValue::Date(out));
+        assert!(refused(resolved, "kinds", "time", ""), "{out}");
+    }
+}

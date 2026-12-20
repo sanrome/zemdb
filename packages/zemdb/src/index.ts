@@ -310,7 +310,11 @@ export class Table<T extends object = Row> {
     return (await this.#call('scan', scan === undefined ? {} : { scan })) as T[];
   }
 
-  /** Inserts `row`: its key. */
+  /**
+   * Inserts `row`: its key. In the mode `number`, an insert whose key has an `Int` past
+   * ±(2⁵³−1), given as a `bigint`, rejects with `OutOfRange` once it was written: its key does not
+   * fit in a `number`, and the insert is not to be sent again.
+   */
   async insert(row: T): Promise<Row> {
     return (await this.#call('insert', { row }, true)) as Row;
   }

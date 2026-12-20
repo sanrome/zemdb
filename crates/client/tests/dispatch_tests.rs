@@ -4885,3 +4885,44 @@ async fn a_watch_while_the_replica_is_empty_is_room_closed_with_no_subscription(
     assert_eq!(status_of(&mut page, &room_id).await.watches, 0);
     assert!(page.notices.is_empty(), "{:?}", page.notices);
 }
+
+/// An insert of the page whose key is an `Int` past ±(2⁵³−1), as a `bigint` (which a page takes
+/// in both of its modes), is applied, and its reply is `Ok`, with the key that the codec of
+/// objects posts, in the mode `number`, as `OutOfRange`
+/// (`a_value_past_the_range_of_the_page_is_out_of_range_in_a_reply_and_in_a_subscription`, in
+/// `src/dispatch/tests/posted.rs`): so the `OutOfRange` of an insert says that it was written.
+#[tokio::test]
+async fn an_insert_whose_key_is_past_2_53_is_applied_and_its_reply_is_its_key() {
+    let server = TestServer::new();
+    let dir = tempdir().unwrap();
+    let (mut page, room_id) = measured(&server, dir.path()).await;
+    let big = (1_i64 << 60) + 1;
+    let before = head(&server, &room_id).await;
+    let row = PageRow::new()
+        .with("id", PageValue::BigInt(big))
+        .with("x", PageValue::Number(1.0));
+    let written = page.call(TAB, on_measures(&room_id, TableCall::Insert(row)));
+    assert_eq!(written.await, Ok(Answer::Key(Key::new().with("id", big))));
+    assert_eq!(
+        head(&server, &room_id).await,
+        before + 1,
+        "it was sequenced"
+    );
+    let key = PageKey::new().with("id", PageValue::BigInt(big));
+    let read = page.call(TAB, on_measures(&room_id, TableCall::Get(key)));
+    let Ok(Answer::Row(Some(read))) = read.await else {
+        panic!("no row");
+    };
+    assert_eq!(read.get("id"), Some(&Value::Int(big)));
+    // The same insert again replaces the row (an insert of a key in the table replaces it), on a
+    // second sequence: what an application that took the `OutOfRange` for a failure, and wrote
+    // again, does, without knowing that the first had been applied.
+    let row = PageRow::new()
+        .with("id", PageValue::BigInt(big))
+        .with("x", PageValue::Number(1.0));
+    let again = page
+        .call(TAB, on_measures(&room_id, TableCall::Insert(row)))
+        .await;
+    assert_eq!(again, Ok(Answer::Key(Key::new().with("id", big))));
+    assert_eq!(head(&server, &room_id).await, before + 2, "a second write");
+}

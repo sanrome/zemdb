@@ -1,0 +1,201 @@
+diff --git a/crates/client/src/dispatch/tests/objects.rs b/crates/client/src/dispatch/tests/objects.rs
+index 272b2fe..fa72857 100644
+--- a/crates/client/src/dispatch/tests/objects.rs
++++ b/crates/client/src/dispatch/tests/objects.rs
+@@ -715,3 +715,63 @@ fn the_name_of_a_table_is_copied_once_whatever_its_columns() {
+     assert!(matches!(read, Err(ClientError::Config(_))), "not Config");
+     assert!(grown <= 1 << 20, "the memory grew {grown} bytes");
+ }
++
++// ---------------------------------------------------------------------------------------------
++// The closing review of 4.6 (reviewer A)
++
++#[wasm_bindgen_test]
++fn review_a_a_boxed_primitive_is_a_value_of_no_column() {
++    // Structured clone keeps a `Number`, a `String`, a `Boolean` and a `BigInt` boxed: none is a
++    // value of a column, and none is read as the primitive it boxes.
++    for value in [
++        "new Number(1)",
++        "new String('a')",
++        "new Boolean(true)",
++        "Object(1n)",
++        "new Uint8ClampedArray(1)",
++    ] {
++        let source = format!(
++            "{{ id: 7, type: 'insert', roomId: 'r', table: 'notes', row: {{ body: {value} }} }}"
++        );
++        let ClientError::InvalidOperation(why) = refused(&source) else {
++            panic!("{value}: not an invalid operation");
++        };
++        assert!(why.contains("'notes'") && why.contains("'body'"), "{why}");
++    }
++}
++
++#[wasm_bindgen_test]
++fn review_a_a_column_named_proto_reads_its_own_value() {
++    // An own property `__proto__` (as `JSON.parse` makes one) is a column like the others, in a
++    // row and in a key, and is never the prototype.
++    let read = command(
++        r#"{ id: 1, type: 'insert', roomId: 'r', table: 't', row: JSON.parse('{"__proto__": 5, "a": -0}') }"#,
++    );
++    let Request::Table(_, TableCall::Insert(row)) = read.command.request else {
++        panic!("an insert");
++    };
++    assert_eq!(row.get("__proto__"), Some(&PageValue::Number(5.0)));
++    assert_eq!(row.get("a"), Some(&PageValue::Number(-0.0)));
++    let read = command(
++        r#"{ id: 2, type: 'get', roomId: 'r', table: 't', key: JSON.parse('{"__proto__": "x"}') }"#,
++    );
++    let Request::Table(_, TableCall::Get(key)) = read.command.request else {
++        panic!("a get");
++    };
++    assert_eq!(key.get("__proto__"), Some(&PageValue::String("x".into())));
++}
++
++#[wasm_bindgen_test]
++fn review_a_a_limit_of_minus_zero_is_zero_and_one_of_a_fraction_is_config() {
++    let read = command("{ id: 1, type: 'scan', roomId: 'r', table: 't', scan: { limit: -0 } }");
++    let Request::Table(_, TableCall::Scan(scan)) = read.command.request else {
++        panic!("a scan");
++    };
++    assert_eq!(scan.limit, Some(0));
++    for limit in ["0.5", "-1", "NaN", "Infinity", "1n", "'1'"] {
++        let source = format!(
++            "{{ id: 7, type: 'scan', roomId: 'r', table: 't', scan: {{ limit: {limit} }} }}"
++        );
++        assert!(is_config(&refused(&source)), "{limit}");
++    }
++}
+diff --git a/crates/client/src/dispatch/tests/page.rs b/crates/client/src/dispatch/tests/page.rs
+index ce92354..c8d718d 100644
+--- a/crates/client/src/dispatch/tests/page.rs
++++ b/crates/client/src/dispatch/tests/page.rs
+@@ -281,3 +281,76 @@ fn a_call_copies_of_the_schema_only_the_columns_that_it_names_and_the_table_has(
+         [("id", DataType::Int, true), ("int", DataType::Int, false)]
+     );
+ }
++
++// ---------------------------------------------------------------------------------------------
++// The closing review of 4.6 (reviewer A)
++
++#[test]
++fn review_a_a_uuid_of_the_length_of_one_whose_bytes_are_not_ascii_is_refused_without_a_panic() {
++    // `Value::parse_uuid` looks at the bytes: a string of 36 or 32 bytes of UTF-8 that are not
++    // ASCII digits, also with a hyphen where one goes, is no UUID, and nothing panics.
++    let wide = "é".repeat(16); // 32 bytes
++    let hyphened = format!(
++        "{}-{}-{}-{}-{}",
++        "é".repeat(4),
++        "éé",
++        "éé",
++        "éé",
++        "é".repeat(6)
++    );
++    assert_eq!(hyphened.len(), 36);
++    let mixed = "0123abcd-89ab-cdef-0123-456789abcdé".to_string(); // 36 bytes, 35 characters
++    assert_eq!(mixed.len(), 36);
++    for uuid in [wide, hyphened, mixed, "０".repeat(32)] {
++        let resolved = resolved("kinds", "uuid", PageValue::String(uuid.clone()));
++        assert!(
++            refused(resolved.clone(), "kinds", "uuid", &uuid),
++            "{uuid}: {resolved:?}"
++        );
++    }
++}
++
++#[test]
++fn review_a_a_nan_in_a_column_of_the_key_is_refused_also_in_the_changes_of_an_update() {
++    // The changes of an update resolve as a row: a `NaN` in a column of the key there is refused
++    // too, with every payload, and one in a column out of the key is taken.
++    let schema = schema();
++    let floats = schema.get_table_by_name("floats").unwrap();
++    for bits in [
++        f64::NAN.to_bits(),
++        0x7ff0_0000_0000_0001,
++        0xfff8_0000_0000_0000,
++    ] {
++        let nan = f64::from_bits(bits);
++        let changes = PageRow::new().with("x", PageValue::Number(nan));
++        let resolved = row(&all(floats), changes).map(|mut row| row.remove("x").unwrap());
++        assert!(refused(resolved, "floats", "x", ""), "{bits:x}");
++        let changes = PageRow::new().with("y", PageValue::Number(nan));
++        let resolved = row(&all(floats), changes).unwrap();
++        assert!(matches!(resolved.get("y"), Some(Value::Float(y)) if y.is_nan()));
++    }
++}
++
++#[test]
++fn review_a_a_date_of_minus_zero_and_at_the_edges_is_its_timestamp() {
++    // `getTime()` never gives `-0` (TimeClip), but a `-0` is the same instant, `0`.
++    assert_eq!(
++        resolved("kinds", "time", PageValue::Date(-0.0)),
++        Ok(Value::Timestamp(0))
++    );
++    for edge in [8.64e15, -8.64e15] {
++        assert_eq!(
++            resolved("kinds", "time", PageValue::Date(edge)),
++            Ok(Value::Timestamp(edge as i64))
++        );
++    }
++    for out in [
++        8.64e15 + 1.0,
++        f64::INFINITY,
++        f64::NEG_INFINITY,
++        f64::MIN_POSITIVE,
++    ] {
++        let resolved = resolved("kinds", "time", PageValue::Date(out));
++        assert!(refused(resolved, "kinds", "time", ""), "{out}");
++    }
++}
+diff --git a/crates/client/tests/dispatch_tests.rs b/crates/client/tests/dispatch_tests.rs
+index ca45b54..f48a0cf 100644
+--- a/crates/client/tests/dispatch_tests.rs
++++ b/crates/client/tests/dispatch_tests.rs
+@@ -4885,3 +4885,47 @@ async fn a_watch_while_the_replica_is_empty_is_room_closed_with_no_subscription(
+     assert_eq!(status_of(&mut page, &room_id).await.watches, 0);
+     assert!(page.notices.is_empty(), "{:?}", page.notices);
+ }
++
++// ---------------------------------------------------------------------------------------------
++// The closing review of 4.6 (reviewer A)
++
++/// An insert of the page whose key is an `Int` past ±(2⁵³−1), as a `bigint` (which a page takes
++/// in both of its modes), is applied, and its reply is `Ok`, with the key that the codec of
++/// objects posts, in the mode `number`, as `OutOfRange`
++/// (`a_value_past_the_range_of_the_page_is_out_of_range_in_a_reply_and_in_a_subscription`, in
++/// `src/dispatch/tests/posted.rs`): so the `OutOfRange` of an insert says that it was written.
++#[tokio::test]
++async fn review_a_an_insert_whose_key_is_past_2_53_is_applied_and_its_reply_is_its_key() {
++    let server = TestServer::new();
++    let dir = tempdir().unwrap();
++    let (mut page, room_id) = measured(&server, dir.path()).await;
++    let big = (1_i64 << 60) + 1;
++    let before = head(&server, &room_id).await;
++    let row = PageRow::new()
++        .with("id", PageValue::BigInt(big))
++        .with("x", PageValue::Number(1.0));
++    let written = page.call(TAB, on_measures(&room_id, TableCall::Insert(row)));
++    assert_eq!(written.await, Ok(Answer::Key(Key::new().with("id", big))));
++    assert_eq!(
++        head(&server, &room_id).await,
++        before + 1,
++        "it was sequenced"
++    );
++    let key = PageKey::new().with("id", PageValue::BigInt(big));
++    let read = page.call(TAB, on_measures(&room_id, TableCall::Get(key)));
++    let Ok(Answer::Row(Some(read))) = read.await else {
++        panic!("no row");
++    };
++    assert_eq!(read.get("id"), Some(&Value::Int(big)));
++    // The same insert again replaces the row (an insert of a key in the table replaces it), on a
++    // second sequence: what an application that took the `OutOfRange` for a failure, and wrote
++    // again, does, without knowing that the first had been applied.
++    let row = PageRow::new()
++        .with("id", PageValue::BigInt(big))
++        .with("x", PageValue::Number(1.0));
++    let again = page
++        .call(TAB, on_measures(&room_id, TableCall::Insert(row)))
++        .await;
++    assert_eq!(again, Ok(Answer::Key(Key::new().with("id", big))));
++    assert_eq!(head(&server, &room_id).await, before + 2, "a second write");
++}
