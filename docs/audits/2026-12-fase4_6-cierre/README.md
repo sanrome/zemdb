@@ -6,11 +6,11 @@ Son los tests que cada revisor de la revisión de cierre de la sub-fase 4.6 escr
 - **Los Bajos de código, cuatro, todos del paquete y de origen (a):** cada uno con un test que falla en `99e15e3`. Los arregla el Lote 8b.
 - **Los Bajos de documentos:** los corrigió el Lote 8.
 
-El veredicto por invariante y los Bajos están en la nota **Hecho** del Lote 8; los arreglos, en la del Lote 8b.
+El veredicto por invariante y los Bajos están en la nota **Hecho** del Lote 8; los arreglos van en la del Lote 8b.
 
 **Ya están en la suite:**
 - **Los tests del codec y el despachador:** el Lote 8 los trajo con otros nombres, sin el prefijo `review_a_`.
-- **Los del paquete:** los trajo el Lote 8b, con sus arreglos (la columna *En la suite*, abajo).
+- **Los del paquete:** los trae el Lote 8b, con sus arreglos (la columna *En la suite*, abajo).
 
 Para usarlos, en una copia en `99e15e3`:
 
