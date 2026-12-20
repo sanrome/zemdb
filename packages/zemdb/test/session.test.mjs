@@ -832,7 +832,7 @@ test('a room that another client released is not restored, and its watches end',
   assert.deepEqual(posted(worker).map(({ type, roomId }) => [type, roomId]), [['open', undefined], ['room', 'room-2']]);
 });
 
-test('a room whose room answers after the room was released is not restored', async () => {
+test('a room whose room answers after the room was released is restored, as it opened it again', async () => {
   const { client } = await opened();
   const again = client.room('room-1');
   await settle();
@@ -842,7 +842,7 @@ test('a room whose room answers after the room was released is not restored', as
   pagehide();
   pageshow();
   const worker = await restore();
-  assert.deepEqual(posted(worker).map(({ type }) => type), ['open']);
+  assert.deepEqual(posted(worker).map(({ type }) => type), ['open', 'room']);
 });
 
 test('the page that goes away with a shutdown in flight terminates its Worker, and the shutdown is Terminated', async () => {

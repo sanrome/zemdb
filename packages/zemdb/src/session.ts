@@ -176,8 +176,10 @@ export class Session {
       this.#token,
       () => this.#crash(channel),
       (roomId) => {
+        // A `room` that answers after it ran after the discard, and opened the room again: its
+        // answer restores it.
         if (this.#channel === channel) {
-          this.#left(roomId);
+          this.#rooms.delete(roomId);
         }
       },
     );
@@ -186,8 +188,8 @@ export class Session {
   }
 
   /**
-   * The page left the room `roomId`, by its `close` or its `discard`, or another client released
-   * it: it is not restored, also if a `room` of it sent before answers after it.
+   * The page left the room `roomId`, by its `close` or its `discard`: it is not restored, also if a
+   * `room` of it sent before answers after it.
    */
   #left(roomId: string): void {
     this.#rooms.delete(roomId);

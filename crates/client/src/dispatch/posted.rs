@@ -10,8 +10,8 @@
 //! - `value`, with its `subscription`, and its `value` or its `error`;
 //! - `ended`, with its `subscription`;
 //! - `token`, with its `request`, its `clientId` and its `roomId`;
-//! - `released`, with its `roomId`, which the front of the tab keeps for itself today (it ends the
-//!   subscriptions of the room with their `ended`), and posts only if it ever lets one through.
+//! - `released`, with its `roomId`, which the front of the tab posts after the `ended` of the
+//!   subscriptions of the room that it ends, and the package takes out of the rooms it restores.
 //!
 //! A value is the client id, a string; the id of a subscription, a `number`; a row or a key, an
 //! object with the values of its columns, by their names; the rows of a scan, an array of them;
