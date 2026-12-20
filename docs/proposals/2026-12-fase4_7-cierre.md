@@ -1,0 +1,176 @@
+# Cierre de la Fase 4 — Plan de la sub-fase 4.7
+
+**Fecha:** 20 de Diciembre de 2026
+**Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
+**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. Sus decisiones, DC55 a DC57 (§1), están *Propuestas*: se confirman con el dueño del proyecto antes del paso S1 y de los lotes que dependen de ellas.
+**Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.7. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
+**Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
+**Parte de:** las sub-fases 4.1 a 4.6, todas cerradas: la última, 4.6, el 20 de Diciembre de 2026 (`3e1f9e9`), con su Lote 8b.
+
+---
+
+## 0. Resumen
+
+- **Qué.** El cierre de la Fase 4, con lo que su plan le pide a 4.7 (§4.7):
+  - **la revisión de cierre del delta completo de la fase** contra todas las invariantes que tocó (DC56), que no es otra auditoría amplia (DC3): mira lo que ninguna revisión de cierre de una sub-fase pudo ver entero, las cadenas que cruzan varias sub-fases;
+  - **lo que la revisión de cierre de 4.3 dejó indeterminado para INV-K7:** en macOS y Windows, el sistema verifica el certificado dentro del handshake, con una revisión de la revocación que puede ir a la red y bloquea un hilo del runtime, y el plazo de conexión no la corta. Se corre en esos sistemas, contra un certificado cuya URL de OCSP o de CRL no responde: el paso S1 (DC55), y, si hace falta, un lote que lo arregla;
+  - **los documentos** (DC57): la sección del cliente en `ARCHITECTURE.md` (§11, con un mapa de sus capas), `INVARIANTES.md` con el estado final de cada invariante del SDK, `ROADMAP.md` y `README.md`;
+  - **el traspaso a la Fase 5** (DC57): lo que la app de referencia y los arneses dejan listo para las pruebas E2E, y lo que queda abierto.
+- **Dónde.** Casi todo en documentos. El código solo cambia si el paso S1 lo pide (Lote 1) o si la revisión de cierre encuentra rupturas (Lotes 2b en adelante). El paso S1 corre en los runners de macOS y Windows de la CI, con un workflow y un test propios en la rama de la sesión, que no se mergean (`docs/METODOLOGIA.md` §3), como el paso S2 de 4.6.
+- **El modelo de amenaza.** No cambia. No hay invariantes nuevas ni ajustadas: por eso este Lote 0 no lleva revisión cruzada (`docs/METODOLOGIA.md` §2 la pide para el contrato que agrega garantías). Lo que el paso S1 encuentre cambia, a lo sumo, el estado de INV-K7, o suma un riesgo aceptado en §4 de `INVARIANTES.md`, con la decisión del dueño del proyecto.
+- **Qué no.**
+  - Otra auditoría amplia del SDK (DC3: ya la hubo al cerrar 4.2, y cada sub-fase tuvo su revisión de cierre).
+  - Arreglar lo que está en el backlog (`ROADMAP.md` §3, puntos 17, 19 y 20) salvo que la revisión de cierre lo encuentre roto en un nivel que bloquea (`INVARIANTES.md` §1.4).
+  - El plan de la Fase 5: se escribe al terminar la Fase 4 (`ROADMAP.md` §2); 4.7 deja su traspaso, no su plan.
+  - Publicar el paquete en npm (DC47).
+- **Decisiones nuevas:** DC55 a DC57 (§1), *Propuestas*.
+- **Cómo cierra:** con la revisión de cierre de la fase en verde (o con sus rupturas arregladas en lotes nuevos de 4.7), el estado de INV-K7 en macOS y Windows determinado, los documentos al día y la CI de `main` en verde en las tres plataformas. Con eso cierra la Fase 4.
+
+---
+
+## 1. Decisiones
+
+Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del delta, no otra auditoría amplia) y DC4 (la app de referencia, base de las pruebas E2E de la Fase 5). Agrega las siguientes:
+
+| ID | Decisión | Lotes | Estado |
+|---|---|---|---|
+| **DC55** | La verificación del certificado en macOS y Windows (INV-K7): el paso S1, en los runners, y la salida según lo que mida | S1, 1 | Propuesta |
+| **DC56** | La revisión de cierre de la fase: su delta, sus revisores y sus corridas | 2 | Propuesta |
+| **DC57** | Los documentos del cierre y el traspaso a la Fase 5 | 3 | Propuesta |
+
+### DC55 · La verificación del certificado en macOS y Windows (INV-K7)
+
+- **El problema** (la nota del Lote 11 del [plan de 4.3](2026-11-fase4_3-transporte-worker.md), *Indeterminada, para K7*). El transporte HTTP nativo (`HttpTransport`, sobre `reqwest` con `rustls` y `rustls-platform-verifier` 0.7.1) verifica el certificado del servidor con el verificador del sistema:
+  - **en macOS**, `SecTrustEvaluateWithError`, síncrono, con la política SSL por defecto, que puede ir a la red a buscar la revocación sin un tope que el crate fije;
+  - **en Windows**, `CertGetCertificateChain` con `CERT_CHAIN_REVOCATION_CHECK_END_CERT` y `CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT`, y un plazo por URL de 10 s, que se acumula entre las descargas de la cadena;
+  - **en Linux**, `webpki` con los certificados de la plataforma, sin revocación en línea: no va a la red.
+
+  En macOS y Windows esa llamada corre dentro del `poll` del handshake, así que bloquea un hilo del runtime mientras dura, y `connect_timeout` (10 s por defecto) no la corta: un temporizador no interrumpe una llamada síncrona. Si el sistema no recuerda que la URL no responde, cada conexión nueva paga lo mismo, y con un plazo de conexión más corto que la verificación, ninguna conexión llegaría a abrirse.
+- **La pregunta del paso S1,** escrita de antemano: *en los runners de macOS y Windows de la CI, contra un servidor TLS local cuyo certificado (de una CA local instalada en el almacén del sistema) tiene una URL de OCSP y un punto de distribución de CRL que no responden, ¿cuánto tarda en abrirse una conexión del `HttpTransport`, la corta `connect_timeout`, cuánto bloquea el hilo del runtime, y pasa lo mismo en la segunda y la tercera conexión?*
+- **El montaje** (en la rama de la sesión, no se mergea):
+  - **una CA local** y un certificado hoja para `localhost` y `127.0.0.1`, con la extensión AIA (OCSP) y CRL DP hacia una URL que no responde, en dos variantes: un listener de `127.0.0.1` que acepta y nunca contesta, y una dirección que descarta los SYN (`192.0.2.1`, TEST-NET-1);
+  - **la CA, en el almacén del sistema** del runner: en macOS, `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain`; en Windows, `certutil -addstore -f Root`;
+  - **un servidor TLS local** que contesta los pedidos del protocolo (el servidor de la suite detrás de un terminador TLS de prueba, o un servidor `rustls` mínimo que da una respuesta válida), con TLS 1.3 y con TLS 1.2;
+  - **un test con `#[ignore]`**, que corre un workflow propio (`workflow_dispatch` y `push` de la rama del spike) en `macos-latest` y `windows-latest`, y en `ubuntu-latest` como control. Mide, con un runtime `current_thread` y con uno multihilo: el tiempo hasta la respuesta de tres pedidos seguidos, cada uno con un cliente nuevo y con el mismo cliente (el pool reusa la conexión); el atraso de un temporizador de 50 ms de otra tarea mientras dura el handshake (cuánto bloquea el hilo); y lo mismo con `connect_timeout` de 2 s y de 10 s;
+  - **un control:** el mismo certificado sin AIA ni CRL DP, para separar lo que cuesta la revocación de lo que cuesta el resto del handshake.
+- **Lo que se anota** en §1.2: la versión del sistema y de la imagen del runner, cada medición con su variante, y si el sistema recordó la URL caída entre conexiones.
+- **La salida, según lo que mida** (el dueño del proyecto elige con la medición, antes del Lote 1):
+  - **(a) Se sostiene:** la verificación termina antes del plazo de conexión, o el sistema no va a la red sin un OCSP o una CRL en caché, o recuerda la URL caída y la siguiente conexión no la paga. INV-K7 pasa a ✅ en macOS y Windows, con la medición; no hay Lote 1. Lo que bloquea el hilo queda documentado en `ARCHITECTURE.md` §11 (*Timeouts that do not cut a request that advances*).
+  - **(b) Se rompe:** la verificación pasa del plazo en cada conexión, o bloquea el hilo más que el plazo. Opciones para el Lote 1, que se proponen con la medición:
+    1. **el mismo verificador en las tres plataformas:** `webpki` con los certificados de la plataforma (`rustls-native-certs`), sin revocación en línea, como ya es en Linux. Iguala el comportamiento y saca la red del handshake; pierde la revocación del sistema y su política (los certificados de una CA que el sistema distrusta por política, más allá de su almacén);
+    2. **la verificación fuera del runtime:** un `ServerCertVerifier` propio no puede: rustls lo llama síncrono, dentro del `poll`. Tendría que abrirse la conexión TLS en el pool bloqueante, fuera de `reqwest`, con un conector propio: más código de transporte para un caso raro;
+    3. **un riesgo aceptado** en `INVARIANTES.md` §4: K7 se sostiene salvo con un OCSP o una CRL que no responde en macOS o Windows, y la aplicación lo ve como pedidos que no avanzan (`Offline` en una escritura, el worker que reintenta).
+
+    La recomendación, si se rompe, es la 1: es lo que ya corre en Linux, no suma código propio de transporte, y un SDK que habla con un servidor de su aplicación no depende de la revocación en línea para su seguridad (el servidor se identifica también por el token, INV-A1).
+- **Alternativas descartadas:** correrlo en una máquina local de macOS o Windows en lugar de los runners (no hay una en este flujo, y los runners son los de la CI de cada lote); simular el verificador en Linux (no mide lo que la pregunta pregunta).
+
+### DC56 · La revisión de cierre de la fase
+
+- **El delta.** Lo que la Fase 4 cambió desde su contrato: `9b90d1d..<punta de main al empezar el Lote 2>`, menos los commits de la Fase 3.12, que corrió en paralelo y cerró con su propia revisión (su plan, Lote 8c). Lo de 3.12 que el SDK usa (el evento `ops`, el SSE que se apaga, los plazos del servidor) entra como mecanismo con el que el delta interactúa, no como delta. Hoy son unas 122.000 líneas agregadas en `crates/`, `packages/` y `tools/`, la mayor parte tests y resultados de mediciones.
+- **Lo que mira, que ninguna revisión de sub-fase vio entero:**
+  - **las cadenas que cruzan sub-fases**, de punta a punta: una escritura desde la página (el paquete de 4.6) por el codec de objetos y la pestaña (4.5 y 4.6), el despachador y la fachada (4.4), el núcleo con su worker (4.2 y 4.3), hasta el servidor (4.1); un `watch`, del aplicador a la página; un descarte y una sala recreada; un relevo de la líder con escrituras en vuelo;
+  - **lo de 4.1 en el servidor y el storage**, después de la Fase 3.12, que llegó encima: `delete_room`, la encarnación en los chunks del relay, `reload_schema`, el `schema_id` en las respuestas y los plazos con el reloj de Tokio, contra INV-D, Y, R, L, E y S;
+  - **la coherencia del estado de cada invariante** en `INVARIANTES.md` con el código y sus tests (un ✅ que nombra un test que ya no existe, o un lote que no lo trajo, es un Bajo de documentos);
+  - **los Bajos del backlog del SDK** (`ROADMAP.md` §3, puntos 17 y 20): si alguno es una ruptura más alta de lo que dice.
+- **Los revisores:** tres, en paralelo, de contexto fresco y solo lectura (`docs/METODOLOGIA.md` §6), cada uno con sus corridas en una copia propia y sus tests como parches:
+  1. **la réplica y el servidor:** INV-K1 ★, K2 ★, K3 ★, K4 ★, K5, K6 ★, K12 ★, K16 y K17, con INV-S7, S8, C1 ★, C3, E1 ★, E3, R6, Y4 a Y7 y W1 ★ en lo que tocó 4.1; el código de 4.1 y 4.2 y lo del núcleo que cambiaron 4.3 a 4.5;
+  2. **el worker, el transporte y la fachada:** INV-K7 (con lo que midió el paso S1), K8, K9, K10, K11, K15 y K18, y K2 ★ y K17 en el worker y la fachada; el código de 4.3 y 4.4;
+  3. **el navegador y el paquete:** INV-K13, K14, y K2 ★, K9, K10, K11 y K15 en el navegador; INV-S1 a S8 y L7 sobre el OPFS; el código de 4.5 y 4.6 (el Rust del navegador y el TypeScript del paquete), con las pruebas de `tools/browser` y de `packages/zemdb`.
+- **Lo que recibe cada uno:** `INVARIANTES.md`, `ARCHITECTURE.md`, `METODOLOGIA.md` §6, este plan y el de la fase, los planes de las sub-fases que le tocan (sus notas **Hecho** y sus revisiones de cierre, para no repetir lo ya probado, sino buscar lo que cae entre dos), `GEMINI.md` y el código con sus pruebas.
+- **El origen (a)** es un commit de la Fase 4; el (b), uno anterior que la fase expuso; el (c), un mecanismo que la fase no tocó (`INVARIANTES.md` §1.3).
+- **Las corridas** antes de la revisión, en la punta de `main`: los chequeos de §4 de `METODOLOGIA.md`; las versiones largas de `zemdb-client`, `zemdb-storage` y `zemdb-server` (`cargo test -p <crate> --release -- --ignored`); y la CI con los jobs del navegador y del paquete en Chromium y Firefox.
+- **El criterio:** las tres condiciones de `INVARIANTES.md` §1.4. Si no sale en verde, sus rupturas se arreglan en lotes nuevos de 4.7 (2b, 2c…), cada uno con su revisión de delta, antes del Lote 3.
+- **Alternativas descartadas:** una auditoría amplia por grupos (DC3 la descartó para 4.7); un solo revisor (el delta es demasiado grande para un contexto); un revisor por sub-fase (repetiría las revisiones de cierre de cada una y no miraría lo que cruza).
+
+### DC57 · Los documentos del cierre y el traspaso a la Fase 5
+
+- **`ARCHITECTURE.md`:**
+  - **§11, un mapa al principio:** las capas del cliente, de abajo arriba (el núcleo con su réplica por sala y el aplicador, el worker, el transporte nativo y el del navegador, la fachada, el despachador, las pestañas con su líder, el punto de entrada del Worker y el paquete), qué garantiza cada una y dónde vive, con un enlace a su apartado. §11 describe hoy cada mecanismo con detalle, pero no dice cómo se arman;
+  - **§9.2, el workspace:** `packages/zemdb` y `tools/` (`browser`, `perf`), que hoy no están;
+  - lo que la revisión de cierre encuentre desactualizado.
+- **`INVARIANTES.md`:** el estado final de cada invariante del SDK (K1 a K18) en el resumen de §3: ✅, ✅ con un límite aceptado (en §4) o ❌ con su backlog, con la versión y la nota de la revisión de cierre de la fase. La columna de estado se compacta a lo que vale al cerrar la fase: el detalle por lote ya está en los planes de las sub-fases.
+- **`ROADMAP.md`:** la Fase 4 como completada, con el enlace a cada plan y a la revisión de cierre; el punto 20 del backlog, actualizado; y §2, la Fase 5, con lo que deja el traspaso.
+- **`README.md`:** el estado de la Fase 4 (hoy dice *Planned*), el workspace con `packages/` y `tools/`, y cómo empezar con el SDK: el ejemplo nativo (`crates/client/examples/ranking/`) y el paquete de JavaScript (`packages/zemdb/README.md`).
+- **El traspaso a la Fase 5,** en una sección nueva del plan de la fase (§9), que el plan de la Fase 5 toma como punto de partida:
+  - **lo que hay:** la app de referencia nativa, con sus ocho escenarios por la fachada y el transporte HTTP contra un servidor local, en la suite; la app de referencia en TypeScript con Vite, con sus escenarios en el navegador (Chromium y Firefox en la CI, Safari con el paso S2 de 4.6); el arnés de simulación del cliente contra el servidor en proceso, con sus fallas; el arnés del navegador (`tools/browser`) y su servidor de pruebas; y el generador de carga de `tools/perf`;
+  - **lo que la Fase 5 agrega encima,** según `ROADMAP.md` §2: el servidor en otro proceso, por la red real, con particiones (un proxy que corta y demora), varios procesos de clientes nativos y navegadores a la vez, y estrés con frames al límite de 16 MB;
+  - **lo que queda abierto:** el backlog del SDK (`ROADMAP.md` §3, puntos 17 y 20), lo que el paso S1 deje como riesgo aceptado, y los riesgos aceptados del cliente en `INVARIANTES.md` §4.
+- **El plan de la fase:** la fila de 4.7 a ✅, su §8 y su *Estado*, como *Completada*.
+
+### 1.1. Lo que hereda
+
+- **De 4.3:** la nota de su revisión de cierre sobre el verificador de la plataforma (su Lote 11, *Indeterminada, para K7*), y el test del plazo de conexión en loopback (`a_tls_handshake_that_the_server_never_answers_is_cut_by_the_connect_timeout`, en `crates/client/tests/http_transport_tests.rs`, del Lote 11c), que es el control del paso S1 en Linux.
+- **De 4.6:** el workflow del paso S2 en los runners (`5c7e50d`, no mergeado), como modelo del workflow del paso S1.
+- **Del backlog:** el punto 20 de `ROADMAP.md` §3 (los tests intermitentes del SDK), que la revisión de cierre mira (DC56).
+
+### 1.2. El paso S1
+
+Las respuestas, cuando corra (DC55).
+
+---
+
+## 2. Lotes
+
+| Lote | Qué | Depende de | Estado |
+|---|---|---|---|
+| 0 | Este plan, con DC55 a DC57 | — | ✅ Escrito; DC55 a DC57 *Propuestas* |
+| S1 | La verificación del certificado en macOS y Windows, en los runners (DC55) | DC55 adoptada | ⬜ |
+| 1 | Lo que pida el paso S1, si se rompe (DC55, salida b) | S1 y la elección del dueño | ⬜ (condicional) |
+| 2 | La revisión de cierre de la fase (DC56) | S1, y el Lote 1 si lo hay | ⬜ |
+| 2b… | Las rupturas de la revisión, si las hay | 2 | ⬜ (condicional) |
+| 3 | Los documentos y el traspaso a la Fase 5 (DC57); la fase cierra | 2 y sus arreglos | ⬜ |
+
+**Orden.** El paso S1 va primero, porque su resultado es parte de lo que la revisión de cierre juzga para INV-K7. Si su salida es (a), el Lote 2 sigue enseguida; si es (b), el Lote 1 va antes del 2, para que la revisión vea el código que cierra la fase. El Lote 3 va al final, porque los documentos dicen el estado que deja la revisión.
+
+### Lote 0 · El plan · ✅ Escrito (20 de Diciembre de 2026)
+**Objetivo:** este plan y sus decisiones. Solo documentos.
+
+**Qué se hace:** este documento; en el plan de la fase, la fila de 4.7 en curso, con el enlace a este plan, y su §8; en `ROADMAP.md`, el estado de la fase.
+
+**Sin revisión cruzada:** 4.7 no agrega ni ajusta invariantes, así que no hay contrato que contrastar con el código (`docs/METODOLOGIA.md` §2). Las decisiones se confirman con el dueño del proyecto.
+
+**Entrega:** `docs: plan Fase 4.7, the close of the phase, with its decisions DC55 to DC57 (Fase 4.7, Lote 0)`.
+
+### Paso S1 · La verificación del certificado en macOS y Windows · ⬜
+**Objetivo:** responder la pregunta de DC55 en los runners.
+
+**Qué se hace:** el montaje de DC55 en la rama de la sesión (el test con `#[ignore]`, la CA y los certificados generados en el workflow, el servidor TLS de prueba y el workflow propio), corrido en `macos-latest`, `windows-latest` y `ubuntu-latest`. El código no se mergea: lo que queda es la respuesta, en §1.2, con su run de la CI.
+
+**Entrega:** `spike: the step S1 of Fase 4.7, on runners (not to be merged)` y, en `main`, `docs: the step S1 of Fase 4.7, the verification of the certificate on macOS and Windows (Fase 4.7)`.
+
+### Lote 1 · Lo que pida el paso S1 · ⬜ (condicional)
+**Objetivo:** si el paso S1 rompe INV-K7, la opción que elija el dueño del proyecto (DC55, salida b).
+
+**Tests exigidos** (con la opción 1): el test del paso S1, ahora en la suite, en un job de la CI de macOS y Windows con la CA instalada, que falla con el verificador del sistema y pasa con el nuevo; en Linux, que nada cambia (los tests de `http_transport_tests.rs`); un certificado de otra CA o vencido sigue fallando con su error de hoy (`Config` o el error de transporte que dé).
+
+**Interacciones a revisar:** el armado del cliente HTTP en el pool bloqueante (lee los certificados de la plataforma, ahora en las tres plataformas); el cliente HTTP nuevo después de un pedido que no avanza; el cliente de los streams, sobre HTTP/1.1; el proxy de las variables de entorno.
+
+### Lote 2 · La revisión de cierre de la fase · ⬜
+**Objetivo:** la revisión de DC56, con sus tres revisores, y sus corridas.
+
+**Qué se hace:** las corridas de DC56 en la punta de `main`; los tres revisores en paralelo; sus resultados en la nota **Hecho** y en `docs/audits/2026-12-fase4-cierre/` (un `README.md` con el resultado y los parches de los revisores, tal cual); los Bajos de documentos que encuentren, corregidos en el mismo lote; y sus tests, con otros nombres, en la suite, si el dueño del proyecto lo elige (como en 4.6).
+
+**Entrega:** `docs: the closing review of Fase 4, <resultado>, with its tests (Fase 4.7, Lote 2)`.
+
+### Lote 3 · Los documentos y el traspaso a la Fase 5 · ⬜
+**Objetivo:** lo de DC57, y el cierre de la fase.
+
+**Qué se hace:** `ARCHITECTURE.md` (§11 con su mapa, §9.2); `INVARIANTES.md` (el estado final del SDK, una versión nueva y §1.4 con el cierre de la fase); `ROADMAP.md`; `README.md`; el plan de la fase (§9, el traspaso; §4, la fila de 4.7; su *Estado* y §8); este plan, como cerrado.
+
+**La revisión de delta** de un lote de documentos mira si cada enunciado nuevo es verdad en el código (el mapa de §11, el estado de cada invariante, lo que dice el README de cómo empezar).
+
+**Entrega:** `docs: the documents of the close of Fase 4 and the handoff to Fase 5; Fase 4 closes (Fase 4.7, Lote 3)`.
+
+---
+
+## 3. Revisión de cierre
+
+La de DC56: tres revisores de contexto fresco y solo lectura (la réplica y el servidor; el worker, el transporte y la fachada; el navegador y el paquete), contra las tres condiciones de `INVARIANTES.md` §1.4, sobre el delta completo de la fase. Si no sale en verde, sus rupturas se arreglan en lotes nuevos de 4.7.
+
+---
+
+## 4. Seguimiento
+
+**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, *Propuestas*: las confirma el dueño del proyecto antes del paso S1.
+
+**Backlog abierto por 4.7:** ninguno todavía.
