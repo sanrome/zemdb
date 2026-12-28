@@ -1049,3 +1049,190 @@ async fn a_client_opened_again_after_a_failed_save_syncs_the_metadata_before_it_
     let written = (log.iter()).position(|logged| logged.starts_with("write_at room_room-a.wal"));
     assert!(read < written.expect("written"), "{log:#?}");
 }
+
+/// Sends `message` through `transport` with `token`, again while the room is busy, and decodes its
+/// reply.
+async fn send(transport: &TestTransport, token: &str, message: &ClientMessage) -> ServerMessage {
+    for _ in 0..200 {
+        let reply = transport.send(message, token).await.unwrap();
+        let reply = decode_message::<ServerMessage>(&reply).unwrap();
+        match reply {
+            ServerMessage::Error {
+                code: ErrorCode::Timeout | ErrorCode::Unavailable | ErrorCode::Internal,
+                ..
+            } => tokio::time::sleep(Duration::from_millis(5)).await,
+            reply => return reply,
+        }
+    }
+    panic!("The room did not answer {message:?}");
+}
+
+/// The schema `tasks` and its versions after each of `rounds` columns `c1`, `c2`... added.
+fn versions(rounds: usize) -> BTreeMap<u64, Schema> {
+    let mut schema = tasks_schema();
+    let mut versions = BTreeMap::from([(schema.version(), schema.clone())]);
+    for round in 1..=rounds {
+        let column = ColumnDef::new(format!("c{round}"), DataType::String).nullable(true);
+        (schema.add_column_with_constraints("tasks", column, vec![], vec![])).unwrap();
+        versions.insert(schema.version(), schema.clone());
+    }
+    versions
+}
+
+/// With the commits of several writers grouped by the room while the schema of the room evolves
+/// several times, each `CommitAck`, and a `SyncBatch` from the start, carry operations that
+/// validate under the version of the schema that they announce, and the version that each writer
+/// sees never goes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_replies_of_grouped_commits_announce_a_schema_that_their_operations_validate_under() {
+    const ROUNDS: usize = 6;
+    let server = TestServer::new();
+    let room_id = server.create_room("room-a").await;
+    let versions = Arc::new(versions(ROUNDS));
+    let registry = Arc::clone(&server.state.schema_registry);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let writer = |name: String, evolving: bool| {
+        let (transport, room_id) = (server.transport(), room_id.clone());
+        let (versions, stop) = (Arc::clone(&versions), Arc::clone(&stop));
+        let registry = Arc::clone(&registry);
+        async move {
+            let client_id = ClientId::new(format!("{name}#writer")).unwrap();
+            let token = token(&client_id, &room_id);
+            let register = ClientMessage::RegisterClient {
+                correlation_id: CorrelationId::new(1),
+                room_id: room_id.clone(),
+                client_id: client_id.clone(),
+                auth_token: token.clone(),
+                current_seq: None,
+                known_incarnation: None,
+            };
+            let registered = send(&transport, &token, &register).await;
+            assert!(
+                matches!(registered, ServerMessage::Registered { .. }),
+                "{registered:?}"
+            );
+            let (mut last, mut seen, mut id) = (0, 0_u64, 0_i64);
+            let mut checked = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) || checked < 5 {
+                id += 1;
+                // The evolving writer writes the newest column of the registry, which its room
+                // took before the reload returned.
+                let current = registry.get_schema(&tasks_id()).unwrap().version();
+                let schema = &versions[&current];
+                let mut row = RowBuilder::new()
+                    .set("id", id + if evolving { 1_000_000 } else { 0 })
+                    .set("title", name.as_str());
+                if evolving && current > versions.keys().next().copied().unwrap() {
+                    let newest = schema
+                        .get_table_by_name("tasks")
+                        .unwrap()
+                        .columns()
+                        .last()
+                        .unwrap();
+                    row = row.set(newest.name(), "x");
+                }
+                let op = schema
+                    .to_operation_insert("tasks", &row.build(), 1000)
+                    .unwrap();
+                let commit = ClientMessage::Commit {
+                    correlation_id: CorrelationId::new(2),
+                    room_id: room_id.clone(),
+                    client_id: client_id.clone(),
+                    mutation_id: MutationId::from(uuid::Uuid::new_v4().as_u128()),
+                    last_ack_seq: SequenceNumber::new(last),
+                    op,
+                };
+                let reply = send(&transport, &token, &commit).await;
+                let ServerMessage::CommitAck {
+                    assigned_seq,
+                    catchup_ops,
+                    schema_version,
+                    schema_id,
+                    ..
+                } = reply
+                else {
+                    panic!("{reply:?}");
+                };
+                assert_eq!(schema_id, tasks_id());
+                assert!(schema_version >= seen, "{schema_version} after {seen}");
+                seen = schema_version;
+                let announced = &versions[&schema_version];
+                for op in &catchup_ops {
+                    let valid = announced.validate_operation(&op.op);
+                    assert!(valid.is_ok(), "{op:?} under {schema_version}: {valid:?}");
+                }
+                // Half of the commits catch up from the start of the log.
+                last = if id % 2 == 0 { 0 } else { assigned_seq.get() };
+                checked += 1;
+            }
+            checked
+        }
+    };
+    let writers: Vec<_> = (0..4)
+        .map(|n| tokio::spawn(writer(format!("w{n}"), n == 0)))
+        .collect();
+    for round in 1..=ROUNDS {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let column = ColumnDef::new(format!("c{round}"), DataType::String).nullable(true);
+        let added =
+            registry.add_column_with_constraints(&tasks_id(), "tasks", column, vec![], vec![]);
+        added.unwrap();
+        let reloaded = server
+            .state
+            .room_manager
+            .reload_schema_for_rooms(&tasks_id())
+            .await;
+        assert_eq!(reloaded, std::slice::from_ref(&room_id));
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut total = 0;
+    for writer in writers {
+        total += writer.await.unwrap();
+    }
+    assert!(total > 40, "{total}");
+
+    // A sync from the start: its operations validate under the version it announces.
+    let transport = server.transport();
+    let client_id = ClientId::new("reader#device").unwrap();
+    let token = token(&client_id, &room_id);
+    let register = ClientMessage::RegisterClient {
+        correlation_id: CorrelationId::new(1),
+        room_id: room_id.clone(),
+        client_id: client_id.clone(),
+        auth_token: token.clone(),
+        current_seq: Some(SequenceNumber::new(0)),
+        known_incarnation: Some(server.incarnation(&room_id).await),
+    };
+    send(&transport, &token, &register).await;
+    let mut from = 0;
+    loop {
+        let sync = ClientMessage::Sync {
+            correlation_id: CorrelationId::new(3),
+            room_id: room_id.clone(),
+            client_id: client_id.clone(),
+            from_seq: SequenceNumber::new(from),
+            max_batch_size: u32::MAX,
+        };
+        let reply = send(&transport, &token, &sync).await;
+        let ServerMessage::SyncBatch {
+            ops,
+            has_more,
+            schema_version,
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(schema_version, *versions.keys().last().unwrap());
+        for op in &ops {
+            assert!(versions[&schema_version].validate_operation(&op.op).is_ok());
+        }
+        from = ops.last().map_or(from, |op| op.seq.get());
+        if !has_more {
+            break;
+        }
+    }
+    assert!(from as usize >= total, "{from} < {total}");
+}

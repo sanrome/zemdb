@@ -6,7 +6,12 @@ Son los tests que cada revisor de la revisión de cierre de la Fase 4 escribió 
 
 **El delta:** `9b90d1d..f4c139b`, sin los commits de la Fase 3.12. `f4c139b` tiene el mismo código que `3e1f9e9`, salvo un comentario de rustdoc. Sobre `3e1f9e9` pasaron la CI entera, en el run 50635638789 (las tres plataformas, con los jobs del navegador y del paquete en Chromium y Firefox), y las versiones largas, en los runs 52320548035 y 50813491624.
 
-**Todos los tests pasan en `f4c139b`:** documentan lo que el código hace, no una falla. Ninguno está todavía en la suite.
+**Todos los tests pasan en `f4c139b`:** documentan lo que el código hace, no una falla.
+
+**En la suite, desde el Lote 2b de 4.7, con otros nombres** (sin el prefijo de la revisión):
+- los tres de `replica.patch`, con el mismo nombre sin `review_a_`;
+- de `worker.patch`, el del `watch` retenido (`a_stream_ended_by_a_discard_or_a_close_and_held_leaves_the_room_opened_again_periodic`); el otro repite el caso raro del de la réplica, y no entró;
+- de `navegador.patch`, tres de los cuatro, en `packages/zemdb/test/restore.test.mjs`, con nombres en palabras; el del `removeKey` en vuelo documenta una observación del backlog (`ROADMAP.md` §3, punto 21), y no entró.
 
 Para usarlos, en una copia en `f4c139b`, de a un parche (`replica.patch` y `worker.patch` tocan los dos `facade_write_tests.rs`):
 

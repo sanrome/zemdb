@@ -862,3 +862,41 @@ async fn without_a_token_a_room_without_metadata_has_no_handle_nor_worker() {
         assert_eq!(transport.stream_opens().len(), 0, "{case}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_ended_by_a_discard_or_a_close_and_held_leaves_the_room_opened_again_periodic() {
+    let server = TestServer::new();
+    let room_id = server.create_room("room-a").await;
+    server.commit(&room_id, [1]).await;
+    let (transport, tokens) = (server.transport(), TestTokens::new());
+    let client = facade(&transport, config(Freshness::Periodic), &tokens).await;
+    for discards in [true, false] {
+        let room = client.room(room_id.clone()).await.unwrap();
+        let tasks = room.table("tasks").unwrap();
+        let mut held = tasks.watch(&task_key(1));
+        until(&room, live).await;
+        assert_eq!(held.next().await, Some(Ok(Some(task_row(1)))));
+        match discards {
+            true => room.discard().await.unwrap(),
+            false => room.close().await.unwrap(),
+        }
+        assert_eq!(held.next().await, None);
+        assert_eq!(transport.streams_open(), 0);
+
+        // Opened again with the ended stream still held: it is no subscription of the room.
+        let room = client.room(room_id.clone()).await.unwrap();
+        until(&room, closed_in(Freshness::Periodic)).await;
+        assert_eq!(room.status().await.unwrap().watches, 0);
+        let tasks = room.table("tasks").unwrap();
+        let mut fresh = tasks.watch(&task_key(1));
+        until(&room, live).await;
+        assert_eq!(fresh.next().await, Some(Ok(Some(task_row(1)))));
+        // Dropping the ended one leaves the live one.
+        drop(held);
+        assert!(live(&worker(&room).await));
+        drop(fresh);
+        until(&room, closed_in(Freshness::Periodic)).await;
+        assert_eq!(transport.streams_open(), 0);
+        room.close().await.unwrap();
+    }
+}

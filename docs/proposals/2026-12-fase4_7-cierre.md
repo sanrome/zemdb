@@ -136,7 +136,7 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 | S1 | La verificación del certificado en macOS y Windows, en los runners (DC55) | DC55 adoptada | ✅ Hecho (28 de Diciembre de 2026): se sostiene |
 | 1 | Lo que pida el paso S1, si se rompe (DC55, salida b) | S1 y la elección del dueño | — No hace falta: la salida del paso S1 es la (a) |
 | 2 | La revisión de cierre de la fase (DC56) | S1, y el Lote 1 si lo hay | ✅ Hecho (28 de Diciembre de 2026): en verde |
-| 2b… | Las rupturas de la revisión, si las hay | 2 | — No hacen falta: no hubo rupturas |
+| 2b | Los tests de la revisión, en la suite, y el test intermitente del backlog | 2 | ✅ Hecho (28 de Diciembre de 2026) |
 | 3 | Los documentos y el traspaso a la Fase 5 (DC57); la fase cierra | 2 y sus arreglos | ⬜ |
 
 **Orden.** El paso S1 va primero, porque su resultado es parte de lo que la revisión de cierre juzga para INV-K7. Si su salida es (a), el Lote 2 sigue enseguida; si es (b), el Lote 1 va antes del 2, para que la revisión vea el código que cierra la fase. El Lote 3 va al final, porque los documentos dicen el estado que deja la revisión.
@@ -174,7 +174,7 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 **Hecho** (28 de Diciembre de 2026).
 - **Qué entró.** Ningún cambio de producción: en el código, solo el rustdoc de `HttpTransportConfig::connect_timeout`.
   - **Los documentos:** este plan; `INVARIANTES.md`, versión 87; `ARCHITECTURE.md` §11; `ROADMAP.md` (los puntos 20 y 21 del backlog); el plan de la fase; y [`docs/audits/2026-12-fase4-cierre/`](../audits/2026-12-fase4-cierre/README.md), nuevo, con su `README.md` y los tres parches de los revisores, tal cual.
-  - **Los tests de la revisión** no entran a la suite en este lote: los nueve pasan en `f4c139b` y documentan lo que hace el código. Cuáles traer (en particular el de INV-E3, que la pasaría de 🆕 a ✅) lo elige el dueño del proyecto.
+  - **Los tests de la revisión** no entraron a la suite en este lote: los nueve pasan en `f4c139b` y documentan lo que hace el código. El dueño del proyecto eligió traerlos, y los trajo el Lote 2b.
 - **Las corridas de DC56,** sobre `3e1f9e9`, que tiene el mismo código que `f4c139b` salvo un comentario de rustdoc: la CI entera en el run 50635638789, en las tres plataformas, con los jobs `Browser` y `Package` en Chromium y Firefox; y las versiones largas de todo el workspace (`cargo test --workspace --release -- --ignored`) en los runs 50813491624 y 52320548035 de `randomized.yml`. No se repitieron.
 - **La revisión de cierre** (§3), sobre `f4c139b`, con el delta `9b90d1d..f4c139b` sin los 18 commits de la Fase 3.12, con tres revisores en paralelo, de contexto fresco y solo lectura, cada uno con sus corridas en una copia propia:
   - **Los revisores:**
@@ -205,6 +205,35 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 - **Las observaciones, sin un test que falle,** al punto 21 del backlog: un `removeKey` o un `setKey` en vuelo cuando la página se va, que la restauración deshace (paquete, del Lote 6a de 4.6); la cola de la restauración del paquete, con tope de llamadas y no de bytes; y el último `Ack` que se manda dos veces con un `Unauthorized`, dentro de sus 5 s.
 - **Desvíos respecto de lo planeado:** las corridas de DC56 no se repitieron en la sesión: las cubren la CI y las versiones largas sobre `3e1f9e9`, con el mismo código. El revisor del navegador no corrió nada en un navegador (arriba).
 
+### Lote 2b · Los tests de la revisión, en la suite, y el test intermitente · ✅ Hecho (28 de Diciembre de 2026)
+**Objetivo:** lo que eligió el dueño del proyecto después del Lote 2 (28 de Diciembre de 2026): traer a la suite los tests de la revisión de cierre, y arreglar el test intermitente del punto 20 del backlog. La revisión no tuvo rupturas, así que no hay lotes de arreglos.
+
+**Entrega:** `test(client, package): the tests of the closing review of Fase 4 in the suite, and the intermittent test of the backlog (Fase 4.7, Lote 2b)`.
+
+**Hecho** (28 de Diciembre de 2026).
+- **Qué entró.** Ningún cambio de producción: solo tests y documentos.
+  - **Los tests de la revisión, con otros nombres** (sin el prefijo `review_`), en la suite:
+    - `crates/client/tests/live_tests.rs`: `a_write_whose_reply_is_lost_and_whose_sequence_an_event_rejects_ends_with_the_rejection_after_its_retry` (INV-K2, entre 3.12, 4.3 y 4.2);
+    - `crates/client/tests/schema_tests.rs`: `the_replies_of_grouped_commits_announce_a_schema_that_their_operations_validate_under`, con sus ayudas `send` y `versions` (INV-E3, que pasa de 🆕 a ✅: la auditó la revisión y su test entra a la suite; cubre el grupo de commits con recargas sucesivas en una sala, no las evoluciones concurrentes sobre varias salas de DEF-186, ni el respawn ni la reapertura);
+    - `crates/client/tests/facade_write_tests.rs`: `the_first_heartbeat_of_the_worker_registers_the_replica_before_the_room_is_created_again` (el caso raro del test intermitente, cierto con un intervalo de 1 ms);
+    - `crates/client/tests/facade_worker_tests.rs`: `a_stream_ended_by_a_discard_or_a_close_and_held_leaves_the_room_opened_again_periodic` (INV-K18, K10 y K11, entre 4.3 y 4.4);
+    - `packages/zemdb/test/restore.test.mjs`, nuevo: tres de los cuatro tests del revisor del paquete, con nombres en palabras, como los demás de Node (INV-K10 y K2, entre 4.5 y 4.6).
+  - **Lo que no entró:**
+    - el test del revisor del worker sobre el mismo caso raro (`review_b_a_write_whose_worker_registered_before_the_room_was_created_again_is_refused_there`), que repite el del revisor de la réplica con otro intervalo;
+    - el del `removeKey` en vuelo (`review_c_a_remove_key_in_flight_...`): documenta la observación del punto 21 del backlog, y en la suite fijaría ese comportamiento como el esperado.
+  - **El test intermitente** (`a_write_planned_before_a_discard_is_not_sent_to_the_room_created_again`): corre con el reloj de Tokio pausado (`#[tokio::test(start_paused = true)]`), con sus controles estrictos de siempre (`RoomClosed`, dos registros y el estado entero). Con el reloj pausado, el primer heartbeat del worker no llega mientras el test corre, así que la réplica sigue sin registrar hasta la escritura. El camino raro, el commit que la sala recreada rechaza, lo prueba el test nuevo del caso raro, con un intervalo de 1 ms.
+    - **La primera versión del arreglo** aceptaba los dos caminos que había explicado el Lote 2 (`RoomClosed` o `Network`), porque el intervalo del heartbeat tiene que ser menor que 60 s y no se puede esquivar el primero. La revisión de delta mostró que seguía con carrera: el registro del heartbeat también puede caer mientras se borra la sala (el test cede por primera vez dentro de `delete_room`), recibe `RoomNotFound`, y la escritura termina `RoomClosed` sin mensajes, o la réplica queda con ese error en su estado. Con intervalos de 20 a 30 ms, falló 113 de 400 veces; con 30 s, del orden de 2 de cada 10.000. Es un tercer camino, más frecuente que el del commit rechazado, y también sin efecto. La explicación del Lote 2 estaba incompleta: `ROADMAP.md` §3, punto 20, la completa.
+  - **Un lint:** `clippy::cloned_ref_to_slice_refs`, en el test de INV-E3 (`std::slice::from_ref`).
+  - **Los documentos:** este plan; `INVARIANTES.md`, versión 88 (INV-E3 a ✅); `ROADMAP.md` (el punto 20, arreglado); y el README de [`docs/audits/2026-12-fase4-cierre/`](../audits/2026-12-fase4-cierre/README.md), con la lista *En la suite*.
+- **Las corridas:**
+  - `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets -- -D warnings`, limpios;
+  - los cuatro archivos de tests tocados: `facade_worker_tests` 17, `facade_write_tests` 10, `live_tests` 54 y `schema_tests` 18, todos pasan; el test intermitente, con el reloj pausado, 30 de 30 seguidas (en la primera ronda de la revisión de delta, que probó el arreglo que propuso, 40 de 40, y 200 de 200 con intervalos de 1 a 59 s; en la segunda, 300 de 300, de a 16 en paralelo, con el reloj de Tokio sin avanzar en ninguna: 0 ns);
+  - `cargo test -p zemdb-client`, entero: todos sus binarios de tests pasan, sin fallas;
+  - el paquete, armado en la sesión con `npm run build` (el target wasm32 y `wasm-bindgen-cli` 0.2.129 instalados, la versión de los locks): los tests de Node, 77 de 77, con los tres nuevos; y la suite del navegador (`node test/run.mjs --browser chromium`), 26 de 26 casos. Es la corrida en un navegador que el revisor del paquete no pudo hacer en el Lote 2.
+- **La mutación inversa** no aplica: los tests prueban comportamiento que ya existía, y todos pasaban en `f4c139b`. El reloj pausado del test intermitente se verificó en la revisión de delta: sin él, con intervalos cortos, el test falla por el camino de `RoomNotFound`; con él, 200 de 200 con intervalos de 1 a 59 s.
+- **La revisión de delta,** de contexto fresco y solo lectura: no salió en verde en su primera ronda. Un bloqueante (la carrera de `RoomNotFound`, arriba, arreglada con el reloj pausado), tres ajustes (la fila de INV-E3 decía que su test era el de DEF-186, con recargas concurrentes; su *Sostenida por* decía que el test no estaba en la suite; el índice de git tenía los parches con los nombres de la revisión) y menores (el intervalo es "menor que 60 s", no "a lo sumo"; una línea vieja en el punto 20; "lista" por "columna"; una ayuda y un import sin uso en `restore.test.mjs`), corregidos. Confirmó que los tests importados son los de los parches, salvo los nombres, el formato y el lint. La segunda ronda, sobre las correcciones, salió en verde: con el reloj pausado, toda la E/S del test pasa por `spawn_blocking` o es async en el proceso, así que Tokio nunca adelanta la hora, y ni el primer heartbeat ni los plazos de la escritura pueden vencer durante el test.
+- **Desvíos respecto de lo planeado:** ninguno; el plan dejaba la elección de los tests al dueño del proyecto.
+
 ### Lote 3 · Los documentos y el traspaso a la Fase 5 · ⬜
 **Objetivo:** lo de DC57, y el cierre de la fase.
 
@@ -226,6 +255,6 @@ La de DC56: tres revisores de contexto fresco y solo lectura (la réplica y el s
 
 ## 4. Seguimiento
 
-**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): en Windows, el primer handshake de un proceso con cada certificado cuyo OCSP y CRL no responden bloquea su hilo de 5 a 7,5 s, sin que lo corte el plazo de conexión, y abre la conexión; macOS no va a la red. INV-K7 se sostiene (salida (a) de DC55): no hay Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el 28 de Diciembre de 2026: en verde, con tres revisores, sin rupturas ni Bajos de código, y tres Bajos de documentos, corregidos. Sigue el Lote 3, los documentos y el traspaso a la Fase 5.
+**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): en Windows, el primer handshake de un proceso con cada certificado cuyo OCSP y CRL no responden bloquea su hilo de 5 a 7,5 s, sin que lo corte el plazo de conexión, y abre la conexión; macOS no va a la red. INV-K7 se sostiene (salida (a) de DC55): no hay Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el 28 de Diciembre de 2026: en verde, con tres revisores, sin rupturas ni Bajos de código, y tres Bajos de documentos, corregidos. El Lote 2b, hecho el mismo día: los tests de la revisión, en la suite (INV-E3 pasa a ✅), y el test intermitente del backlog, arreglado. Sigue el Lote 3, los documentos y el traspaso a la Fase 5.
 
-**Backlog abierto por 4.7:** el punto 21 de `ROADMAP.md` §3 (las observaciones de la revisión de cierre), y la causa del punto 20, ya abierto.
+**Backlog abierto por 4.7:** el punto 21 de `ROADMAP.md` §3 (las observaciones de la revisión de cierre). El punto 20, que estaba abierto, lo cerró el Lote 2b.
