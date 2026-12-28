@@ -33,7 +33,9 @@ pub struct HttpTransportConfig {
     /// system verifies the certificate within the handshake, with a check of its revocation that
     /// may go to the network: a timer cannot cut that call while it blocks. On Windows, against an
     /// OCSP responder and a CRL that do not answer, the first handshake of a process with each
-    /// certificate holds its thread for 5 to 7.5 s, and then opens the connection.
+    /// certificate holds its thread for 5 to 7.5 s, and then opens the connection. On macOS, with
+    /// a root added to the store of the system, it did not go to the network (a public CA was not
+    /// measured).
     pub connect_timeout: Duration,
     /// The longest a request may go without advancing (60 s), however long it takes in all.
     /// Above zero, and at most about thirty years: a longer one is thirty years.

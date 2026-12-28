@@ -2,7 +2,7 @@
 
 **Fecha:** 20 de Diciembre de 2026
 **Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
-**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): INV-K7 se sostiene en macOS y Windows, sin Lote 1. Sus decisiones, DC55 a DC57 (§1), las adoptó el dueño del proyecto el 28 de Diciembre de 2026, sin cambios.
+**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): INV-K7 se sostiene en macOS y Windows, sin Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el mismo día: en verde. Sus decisiones, DC55 a DC57 (§1), las adoptó el dueño del proyecto el 28 de Diciembre de 2026, sin cambios.
 **Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.7. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
 **Parte de:** las sub-fases 4.1 a 4.6, todas cerradas: la última, 4.6, el 20 de Diciembre de 2026 (`3e1f9e9`), con su Lote 8b.
@@ -135,8 +135,8 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 | 0 | Este plan, con DC55 a DC57 | — | ✅ Hecho; DC55 a DC57 adoptadas |
 | S1 | La verificación del certificado en macOS y Windows, en los runners (DC55) | DC55 adoptada | ✅ Hecho (28 de Diciembre de 2026): se sostiene |
 | 1 | Lo que pida el paso S1, si se rompe (DC55, salida b) | S1 y la elección del dueño | — No hace falta: la salida del paso S1 es la (a) |
-| 2 | La revisión de cierre de la fase (DC56) | S1, y el Lote 1 si lo hay | ⬜ |
-| 2b… | Las rupturas de la revisión, si las hay | 2 | ⬜ (condicional) |
+| 2 | La revisión de cierre de la fase (DC56) | S1, y el Lote 1 si lo hay | ✅ Hecho (28 de Diciembre de 2026): en verde |
+| 2b… | Las rupturas de la revisión, si las hay | 2 | — No hacen falta: no hubo rupturas |
 | 3 | Los documentos y el traspaso a la Fase 5 (DC57); la fase cierra | 2 y sus arreglos | ⬜ |
 
 **Orden.** El paso S1 va primero, porque su resultado es parte de lo que la revisión de cierre juzga para INV-K7. Si su salida es (a), el Lote 2 sigue enseguida; si es (b), el Lote 1 va antes del 2, para que la revisión vea el código que cierra la fase. El Lote 3 va al final, porque los documentos dicen el estado que deja la revisión.
@@ -164,12 +164,46 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 
 **Interacciones a revisar:** el armado del cliente HTTP en el pool bloqueante (lee los certificados de la plataforma, ahora en las tres plataformas); el cliente HTTP nuevo después de un pedido que no avanza; el cliente de los streams, sobre HTTP/1.1; el proxy de las variables de entorno.
 
-### Lote 2 · La revisión de cierre de la fase · ⬜
+### Lote 2 · La revisión de cierre de la fase · ✅ Hecho (28 de Diciembre de 2026; en verde)
 **Objetivo:** la revisión de DC56, con sus tres revisores, y sus corridas.
 
 **Qué se hace:** las corridas de DC56 en la punta de `main`; los tres revisores en paralelo; sus resultados en la nota **Hecho** y en `docs/audits/2026-12-fase4-cierre/` (un `README.md` con el resultado y los parches de los revisores, tal cual); los Bajos de documentos que encuentren, corregidos en el mismo lote; y sus tests, con otros nombres, en la suite, si el dueño del proyecto lo elige (como en 4.6).
 
 **Entrega:** `docs: the closing review of Fase 4, <resultado>, with its tests (Fase 4.7, Lote 2)`.
+
+**Hecho** (28 de Diciembre de 2026).
+- **Qué entró.** Ningún cambio de producción: en el código, solo el rustdoc de `HttpTransportConfig::connect_timeout`.
+  - **Los documentos:** este plan; `INVARIANTES.md`, versión 87; `ARCHITECTURE.md` §11; `ROADMAP.md` (los puntos 20 y 21 del backlog); el plan de la fase; y [`docs/audits/2026-12-fase4-cierre/`](../audits/2026-12-fase4-cierre/README.md), nuevo, con su `README.md` y los tres parches de los revisores, tal cual.
+  - **Los tests de la revisión** no entran a la suite en este lote: los nueve pasan en `f4c139b` y documentan lo que hace el código. Cuáles traer (en particular el de INV-E3, que la pasaría de 🆕 a ✅) lo elige el dueño del proyecto.
+- **Las corridas de DC56,** sobre `3e1f9e9`, que tiene el mismo código que `f4c139b` salvo un comentario de rustdoc: la CI entera en el run 50635638789, en las tres plataformas, con los jobs `Browser` y `Package` en Chromium y Firefox; y las versiones largas de todo el workspace (`cargo test --workspace --release -- --ignored`) en los runs 50813491624 y 52320548035 de `randomized.yml`. No se repitieron.
+- **La revisión de cierre** (§3), sobre `f4c139b`, con el delta `9b90d1d..f4c139b` sin los 18 commits de la Fase 3.12, con tres revisores en paralelo, de contexto fresco y solo lectura, cada uno con sus corridas en una copia propia:
+  - **Los revisores:**
+    1. la réplica y el servidor: INV-K1 ★, K2 ★, K3 ★, K4 ★, K5, K6 ★, K12 ★, K16 y K17, y en lo que tocó 4.1, S7, S8, C1 ★, C3, E1 ★, E3, R6, Y4 a Y7 y W1 ★;
+    2. el worker, el transporte y la fachada: INV-K7 (con el paso S1), K8, K9, K10, K11, K15 y K18, y K2 ★ y K17 en el worker y la fachada;
+    3. el navegador y el paquete: INV-K13, K14, y K2 ★, K9, K10, K11 y K15 en el navegador; S1 a S8 y L7 sobre el OPFS.
+  - **Lo que recibió cada uno:** lo de DC56.
+  - **El resultado: en verde** en los tres alcances. Ninguna ★ rota, ninguna ruptura Alta ni Media, ningún Bajo de código.
+- **Lo que se sostiene,** por revisor, con su evidencia:
+  - **La réplica y el servidor:** todas sus invariantes. R6 sigue ❌ Bajo por DEF-188, como estaba, y se sostiene en lo de 4.2.
+    - **Lo que cruza las sub-fases:** una escritura cuya respuesta se pierde, cuya secuencia rechazada aplica el evento `ops` de 3.12 y cuyo reintento deduplica el servidor termina una vez, con el rechazo de la réplica, sin nada retenido (K2, de 3.12, 4.3 y 4.2). Con el grupo de commits de 3.12, `commit_group` valida con el esquema actual, una recarga corta el grupo y cada respuesta anuncia un esquema bajo el que sus operaciones validan, y su versión no retrocede (C1, E1 y E3, sobre lo de 4.1).
+    - **Sus corridas,** con sus tests: en `zemdb-client`, `discard_tests` 17, `facade_write_tests` 10, `live_tests` 54, `metadata_tests` 29, `precheck_tests` 9, `room_tests` 21, `schema_tests` 18, `simulation_tests` 4 (2 ignorados), `snapshot_tests` 28, `sync_tests` 21 y `write_tests` 34; en `zemdb-storage`, `check_operation_tests` 8, `replica_convergence_tests` 2, `schema_evolution_tests` 1 y los de `delete` 9; en `zemdb-server`, `snapshot_relay_tests` 13, `commit_semantics_tests` 4 y `owner_commit_tests` 10. Todos pasan. El test de E3, 30 de 30.
+  - **El worker, el transporte y la fachada:** todas sus invariantes.
+    - **K7:** con el paso S1, y también con un `idle_timeout` menor que el bloqueo de Windows: ese pedido se corta como trabado, el transporte arma otro cliente y el siguiente handshake usa la caché del proceso.
+    - **Lo que cruza las sub-fases:** un `watch` que terminó por un cierre o un descarte, y que la aplicación sigue reteniendo, no cuenta para el modo de la sala reabierta (K18, K10 y K11, entre 4.3 y 4.4).
+    - **Sus corridas,** con sus tests: `worker_tests` 56, `live_tests` 53, `facade_worker_tests` 17, `facade_tests` 9, `facade_write_tests` 10, `watch_tests` 21 (2 ignorados), `token_tests` 22, `http_transport_tests` 37, `events_tests` 2 y `ranking_app_tests` 9. Todos pasan.
+  - **El navegador y el paquete:** todas sus invariantes.
+    - **Lo que cruza las sub-fases:** una sala que otra pestaña descarta durante la restauración de la página termina su `watch` y no se restaura otra vez, antes y después de que se suscriban sus `watch` (K10, entre 4.5 y 4.6); una página oculta más del plazo de 180 s durante una restauración restaura otra vez y manda una sola vez la escritura que esperaba (K2).
+    - **Las corridas de la CI que nombran sus filas** existen, son del commit del lote que dicen y salieron bien: 46076025984, 46164591630, 46492135492, 46586819438, 46784794187 y 50635638789. La 48584964550 salió `failure` en total por un job de macOS cancelado sin runner, con el job del navegador en verde, como ya dice el plan de 4.5.
+    - **Sus corridas:** los tests de Node del paquete, 76 de 76 con los suyos, y `cargo test -p zemdb-client --lib dispatch`, 48. **No corrió nada en wasm32 ni en un navegador:** en este entorno faltan el target y el CLI de `wasm-bindgen`. Lo del OPFS y del navegador lo sostiene con la lectura del código y con esas corridas de la CI.
+- **La verificación del coordinador:** los cinco tests nativos de la revisión pasan en `f4c139b`, con cada parche aplicado por separado.
+- **Los Bajos de documentos, tres, corregidos en este lote:**
+  - **INV-K7, en el resumen:** decía que en macOS la verificación no va a la red; se midió con una raíz agregada al almacén del sistema, no con una CA pública, cuya revocación macOS consulta en un servicio de Apple. Corregido también en `ARCHITECTURE.md` §11 y en el rustdoc de `connect_timeout` (del revisor del worker).
+  - **INV-K2, en su *Automatizable*:** la escritura planeada antes de un descarte por `RoomReset` no se manda a la sala recreada solo con la réplica sin registrar; si el worker ya la registró en la sala vieja, su commit llega a la sala recreada, que lo rechaza (`ClientNotRegistered`), y la escritura termina sin efecto (del revisor de la réplica).
+  - **`ROADMAP.md` §3, punto 20:** decía que faltaba ver qué otro mensaje salía a veces. Ahora dice la causa (del revisor del worker).
+- **El punto 20 del backlog, con su causa** (los revisores de la réplica y del worker, por separado). El primer heartbeat del worker cae en un momento al azar del intervalo, y registra la réplica antes de mandarse; el test cuelga los `Heartbeat`, pero no ese registro. Según dónde caiga, la escritura sale a la sala recreada y termina sin efecto con `[Commit, Register, Register]`, o sale un solo registro después de la foto de los mensajes. En ningún caso se aplica nada: es un Bajo de tests, de origen (a) (el Lote 6b de 4.6), y no toca INV-K2 ni K3. Lo muestran `review_a_the_first_heartbeat_of_the_worker_registers_the_replica_before_the_room_is_created_again` (intervalo de 1 ms) y `review_b_a_write_whose_worker_registered_before_the_room_was_created_again_is_refused_there` (20 ms). El test de la suite pasó 390 y 60 veces seguidas, con una carrera de alrededor del 0,3 %. El arreglo es del test.
+- **El punto 17 del backlog** no es más grave de lo que dice: la ventana es solo el pedido que ya está en el transporte, que se revisa antes de cada envío (del revisor de la réplica).
+- **Las observaciones, sin un test que falle,** al punto 21 del backlog: un `removeKey` o un `setKey` en vuelo cuando la página se va, que la restauración deshace (paquete, del Lote 6a de 4.6); la cola de la restauración del paquete, con tope de llamadas y no de bytes; y el último `Ack` que se manda dos veces con un `Unauthorized`, dentro de sus 5 s.
+- **Desvíos respecto de lo planeado:** las corridas de DC56 no se repitieron en la sesión: las cubren la CI y las versiones largas sobre `3e1f9e9`, con el mismo código. El revisor del navegador no corrió nada en un navegador (arriba).
 
 ### Lote 3 · Los documentos y el traspaso a la Fase 5 · ⬜
 **Objetivo:** lo de DC57, y el cierre de la fase.
@@ -186,10 +220,12 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 
 La de DC56: tres revisores de contexto fresco y solo lectura (la réplica y el servidor; el worker, el transporte y la fachada; el navegador y el paquete), contra las tres condiciones de `INVARIANTES.md` §1.4, sobre el delta completo de la fase. Si no sale en verde, sus rupturas se arreglan en lotes nuevos de 4.7.
 
+**El resultado** (Lote 2, sobre `f4c139b`): en verde. Ninguna ★ rota, ninguna ruptura Alta ni Media y ningún Bajo de código, con tres Bajos de documentos, corregidos en el Lote 2, la causa del test intermitente del punto 20 del backlog y observaciones al punto 21. El detalle, en la nota del Lote 2, y los tests de la revisión, en [`docs/audits/2026-12-fase4-cierre/`](../audits/2026-12-fase4-cierre/README.md).
+
 ---
 
 ## 4. Seguimiento
 
-**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): en Windows, el primer handshake de un proceso con cada certificado cuyo OCSP y CRL no responden bloquea su hilo de 5 a 7,5 s, sin que lo corte el plazo de conexión, y abre la conexión; macOS no va a la red. INV-K7 se sostiene (salida (a) de DC55): no hay Lote 1. Sigue el Lote 2, la revisión de cierre de la fase.
+**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): en Windows, el primer handshake de un proceso con cada certificado cuyo OCSP y CRL no responden bloquea su hilo de 5 a 7,5 s, sin que lo corte el plazo de conexión, y abre la conexión; macOS no va a la red. INV-K7 se sostiene (salida (a) de DC55): no hay Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el 28 de Diciembre de 2026: en verde, con tres revisores, sin rupturas ni Bajos de código, y tres Bajos de documentos, corregidos. Sigue el Lote 3, los documentos y el traspaso a la Fase 5.
 
-**Backlog abierto por 4.7:** ninguno todavía.
+**Backlog abierto por 4.7:** el punto 21 de `ROADMAP.md` §3 (las observaciones de la revisión de cierre), y la causa del punto 20, ya abierto.
