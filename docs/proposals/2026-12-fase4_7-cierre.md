@@ -2,7 +2,7 @@
 
 **Fecha:** 20 de Diciembre de 2026
 **Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
-**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. Sus decisiones, DC55 a DC57 (§1), están *Propuestas*: se confirman con el dueño del proyecto antes del paso S1 y de los lotes que dependen de ellas.
+**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. Sus decisiones, DC55 a DC57 (§1), las adoptó el dueño del proyecto el 28 de Diciembre de 2026, sin cambios.
 **Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.7. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
 **Parte de:** las sub-fases 4.1 a 4.6, todas cerradas: la última, 4.6, el 20 de Diciembre de 2026 (`3e1f9e9`), con su Lote 8b.
@@ -23,7 +23,7 @@
   - Arreglar lo que está en el backlog (`ROADMAP.md` §3, puntos 17, 19 y 20) salvo que la revisión de cierre lo encuentre roto en un nivel que bloquea (`INVARIANTES.md` §1.4).
   - El plan de la Fase 5: se escribe al terminar la Fase 4 (`ROADMAP.md` §2); 4.7 deja su traspaso, no su plan.
   - Publicar el paquete en npm (DC47).
-- **Decisiones nuevas:** DC55 a DC57 (§1), *Propuestas*.
+- **Decisiones nuevas:** DC55 a DC57 (§1), adoptadas el 28 de Diciembre de 2026.
 - **Cómo cierra:** con la revisión de cierre de la fase en verde (o con sus rupturas arregladas en lotes nuevos de 4.7), el estado de INV-K7 en macOS y Windows determinado, los documentos al día y la CI de `main` en verde en las tres plataformas. Con eso cierra la Fase 4.
 
 ---
@@ -34,9 +34,9 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 
 | ID | Decisión | Lotes | Estado |
 |---|---|---|---|
-| **DC55** | La verificación del certificado en macOS y Windows (INV-K7): el paso S1, en los runners, y la salida según lo que mida | S1, 1 | Propuesta |
-| **DC56** | La revisión de cierre de la fase: su delta, sus revisores y sus corridas | 2 | Propuesta |
-| **DC57** | Los documentos del cierre y el traspaso a la Fase 5 | 3 | Propuesta |
+| **DC55** | La verificación del certificado en macOS y Windows (INV-K7): el paso S1, en los runners, y la salida según lo que mida | S1, 1 | Adoptada (28 de Diciembre de 2026) |
+| **DC56** | La revisión de cierre de la fase: su delta, sus revisores y sus corridas | 2 | Adoptada (28 de Diciembre de 2026) |
+| **DC57** | Los documentos del cierre y el traspaso a la Fase 5 | 3 | Adoptada (28 de Diciembre de 2026) |
 
 ### DC55 · La verificación del certificado en macOS y Windows (INV-K7)
 
@@ -113,7 +113,7 @@ Las respuestas, cuando corra (DC55).
 
 | Lote | Qué | Depende de | Estado |
 |---|---|---|---|
-| 0 | Este plan, con DC55 a DC57 | — | ✅ Escrito; DC55 a DC57 *Propuestas* |
+| 0 | Este plan, con DC55 a DC57 | — | ✅ Hecho; DC55 a DC57 adoptadas |
 | S1 | La verificación del certificado en macOS y Windows, en los runners (DC55) | DC55 adoptada | ⬜ |
 | 1 | Lo que pida el paso S1, si se rompe (DC55, salida b) | S1 y la elección del dueño | ⬜ (condicional) |
 | 2 | La revisión de cierre de la fase (DC56) | S1, y el Lote 1 si lo hay | ⬜ |
@@ -122,7 +122,7 @@ Las respuestas, cuando corra (DC55).
 
 **Orden.** El paso S1 va primero, porque su resultado es parte de lo que la revisión de cierre juzga para INV-K7. Si su salida es (a), el Lote 2 sigue enseguida; si es (b), el Lote 1 va antes del 2, para que la revisión vea el código que cierra la fase. El Lote 3 va al final, porque los documentos dicen el estado que deja la revisión.
 
-### Lote 0 · El plan · ✅ Escrito (20 de Diciembre de 2026)
+### Lote 0 · El plan · ✅ Hecho (20 de Diciembre de 2026; decisiones adoptadas el 28)
 **Objetivo:** este plan y sus decisiones. Solo documentos.
 
 **Qué se hace:** este documento; en el plan de la fase, la fila de 4.7 en curso, con el enlace a este plan, y su §8; en `ROADMAP.md`, el estado de la fase.
@@ -171,6 +171,6 @@ La de DC56: tres revisores de contexto fresco y solo lectura (la réplica y el s
 
 ## 4. Seguimiento
 
-**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, *Propuestas*: las confirma el dueño del proyecto antes del paso S1.
+**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. Sigue el paso S1.
 
 **Backlog abierto por 4.7:** ninguno todavía.
