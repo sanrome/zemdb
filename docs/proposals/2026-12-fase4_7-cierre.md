@@ -2,7 +2,7 @@
 
 **Fecha:** 20 de Diciembre de 2026
 **Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
-**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. Sus decisiones, DC55 a DC57 (§1), las adoptó el dueño del proyecto el 28 de Diciembre de 2026, sin cambios.
+**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): INV-K7 se sostiene en macOS y Windows, sin Lote 1. Sus decisiones, DC55 a DC57 (§1), las adoptó el dueño del proyecto el 28 de Diciembre de 2026, sin cambios.
 **Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.7. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
 **Parte de:** las sub-fases 4.1 a 4.6, todas cerradas: la última, 4.6, el 20 de Diciembre de 2026 (`3e1f9e9`), con su Lote 8b.
@@ -105,7 +105,26 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 
 ### 1.2. El paso S1
 
-Las respuestas, cuando corra (DC55).
+**Hecho** el 28 de Diciembre de 2026, en la CI, el run [52391640364](https://github.com/sanrome/zemdb/actions/runs/52391640364), sobre el commit del spike en la rama de la sesión (`spikes/fase4_7-s1/` y `.github/workflows/spike-4-7-s1.yml`, que salen de la rama con el commit de estas respuestas).
+
+**El entorno:**
+- **macOS:** 26.7.3 (25G342), imagen `macos26` 20261215.0569.1;
+- **Windows:** Windows Server 2025 (10.0.26100.34034), imagen `win25-vs2026` 20261213.340.1;
+- **Linux (control):** Ubuntu 26.04, imagen `ubuntu26` 20261214.36.1, kernel 7.0.0.
+
+**El montaje,** el de DC55, con estas precisiones:
+- la CA y los certificados, con `rcgen` 0.14, generados en el runner antes de instalar la CA: un certificado por escenario, cada uno con sus propias URLs (`http://<host>/ocsp/<escenario>` y `http://<host>/crl/<escenario>.crl`), para que lo que el sistema recuerde de un escenario no cuente en otro;
+- el servidor TLS, `tokio-rustls` con `aws-lc-rs`, en un runtime y un hilo propios (un cliente bloqueado no lo bloquea), contesta cada pedido con un `200` vacío y cuenta los handshakes que terminaron;
+- cada escenario corre tres pedidos, cada uno con un `HttpTransport` nuevo, y después tres con el mismo; el `HttpTransport` se arma antes de medir, y un temporizador de 50 ms de otra tarea del mismo runtime mide su mayor atraso durante cada pedido;
+- once escenarios: sin OCSP ni CRL (el control); OCSP y CRL en el listener local que no contesta; los dos, solo el OCSP y solo la CRL, en `192.0.2.1`; y, con los dos en el listener y en `192.0.2.1`, TLS 1.2, un `connect_timeout` de 2 s y un runtime multihilo. Todo dos veces, en dos procesos seguidos.
+
+**Las respuestas:**
+- **Windows va a la red, una vez por proceso y por certificado.** El primer handshake con un certificado cuyo OCSP o CRL no responde tarda 5,0 s con una URL (solo el OCSP o solo la CRL) y 7,5 s con las dos, en el listener local y en `192.0.2.1` por igual, con TLS 1.3 y con TLS 1.2. Los siguientes, con un transporte nuevo o con el mismo, tardan de 3 a 23 ms, como el control: el sistema recuerda la cadena verificada en el proceso. El segundo proceso paga lo mismo que el primero: lo que recuerda no pasa de un proceso a otro.
+- **Bloquea el hilo, y el plazo no lo corta, pero la conexión abre.** En un runtime `current_thread`, el temporizador de la otra tarea se atrasa de 7,46 a 7,51 s (de 4,96 a 5,00 s con una URL): el cliente entero se detiene. En uno multihilo, el atraso es de 14 a 16 ms: se detiene un worker. Con un `connect_timeout` de 2 s, el handshake tarda 7,5 s igual y termina con la conexión abierta y el pedido respondido: el temporizador no se consulta mientras la llamada bloquea, y cuando vuelve, el handshake termina en el mismo `poll`.
+- **macOS no va a la red.** Con un certificado de una raíz agregada al almacén del sistema, todos los handshakes tardan de 2 a 12 ms, como el control, en todos los escenarios. No mide lo que macOS hace con un certificado de una CA pública, cuya revocación consulta en un servicio de Apple, no en las URLs del certificado; una CA pública no se puede simular en el runner.
+- **Linux,** el control: no va a la red, como se esperaba (`webpki`, sin revocación en línea).
+
+**La salida: (a), se sostiene.** La verificación termina siempre, antes del plazo de conexión por defecto (10 s), y el sistema no la repite en el mismo proceso, así que un cliente atrasado termina al día (INV-K7): a lo sumo paga 7,5 s una vez por proceso y por servidor. No hay Lote 1. Lo que bloquea el hilo queda documentado en `ARCHITECTURE.md` §11 (*Timeouts that do not cut a request that advances*) y en el rustdoc de `HttpTransportConfig::connect_timeout`, y el estado de INV-K7, en `INVARIANTES.md` (versión 86). Una aplicación que corre el cliente en un runtime `current_thread` en Windows ve el cliente detenido esos segundos: no cambia ningún resultado, y un `watch` o una escritura en vuelo siguen después.
 
 ---
 
@@ -114,8 +133,8 @@ Las respuestas, cuando corra (DC55).
 | Lote | Qué | Depende de | Estado |
 |---|---|---|---|
 | 0 | Este plan, con DC55 a DC57 | — | ✅ Hecho; DC55 a DC57 adoptadas |
-| S1 | La verificación del certificado en macOS y Windows, en los runners (DC55) | DC55 adoptada | ⬜ |
-| 1 | Lo que pida el paso S1, si se rompe (DC55, salida b) | S1 y la elección del dueño | ⬜ (condicional) |
+| S1 | La verificación del certificado en macOS y Windows, en los runners (DC55) | DC55 adoptada | ✅ Hecho (28 de Diciembre de 2026): se sostiene |
+| 1 | Lo que pida el paso S1, si se rompe (DC55, salida b) | S1 y la elección del dueño | — No hace falta: la salida del paso S1 es la (a) |
 | 2 | La revisión de cierre de la fase (DC56) | S1, y el Lote 1 si lo hay | ⬜ |
 | 2b… | Las rupturas de la revisión, si las hay | 2 | ⬜ (condicional) |
 | 3 | Los documentos y el traspaso a la Fase 5 (DC57); la fase cierra | 2 y sus arreglos | ⬜ |
@@ -131,14 +150,14 @@ Las respuestas, cuando corra (DC55).
 
 **Entrega:** `docs: plan Fase 4.7, the close of the phase, with its decisions DC55 to DC57 (Fase 4.7, Lote 0)`.
 
-### Paso S1 · La verificación del certificado en macOS y Windows · ⬜
+### Paso S1 · La verificación del certificado en macOS y Windows · ✅ Hecho (28 de Diciembre de 2026)
 **Objetivo:** responder la pregunta de DC55 en los runners.
 
 **Qué se hace:** el montaje de DC55 en la rama de la sesión (el test con `#[ignore]`, la CA y los certificados generados en el workflow, el servidor TLS de prueba y el workflow propio), corrido en `macos-latest`, `windows-latest` y `ubuntu-latest`. El código no se mergea: lo que queda es la respuesta, en §1.2, con su run de la CI.
 
 **Entrega:** `spike: the step S1 of Fase 4.7, on runners (not to be merged)` y, en `main`, `docs: the step S1 of Fase 4.7, the verification of the certificate on macOS and Windows (Fase 4.7)`.
 
-### Lote 1 · Lo que pida el paso S1 · ⬜ (condicional)
+### Lote 1 · Lo que pida el paso S1 · No hace falta (la salida del paso S1 es la (a), §1.2)
 **Objetivo:** si el paso S1 rompe INV-K7, la opción que elija el dueño del proyecto (DC55, salida b).
 
 **Tests exigidos** (con la opción 1): el test del paso S1, ahora en la suite, en un job de la CI de macOS y Windows con la CA instalada, que falla con el verificador del sistema y pasa con el nuevo; en Linux, que nada cambia (los tests de `http_transport_tests.rs`); un certificado de otra CA o vencido sigue fallando con su error de hoy (`Config` o el error de transporte que dé).
@@ -171,6 +190,6 @@ La de DC56: tres revisores de contexto fresco y solo lectura (la réplica y el s
 
 ## 4. Seguimiento
 
-**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. Sigue el paso S1.
+**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): en Windows, el primer handshake de un proceso con cada certificado cuyo OCSP y CRL no responden bloquea su hilo de 5 a 7,5 s, sin que lo corte el plazo de conexión, y abre la conexión; macOS no va a la red. INV-K7 se sostiene (salida (a) de DC55): no hay Lote 1. Sigue el Lote 2, la revisión de cierre de la fase.
 
 **Backlog abierto por 4.7:** ninguno todavía.

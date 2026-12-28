@@ -31,7 +31,9 @@ pub struct HttpTransportConfig {
     /// The longest a connection may take to open, with its TLS handshake (10 s). Above zero,
     /// and at most about thirty years: a longer one is thirty years. On macOS and Windows the
     /// system verifies the certificate within the handshake, with a check of its revocation that
-    /// may go to the network: a timer cannot cut that call while it blocks.
+    /// may go to the network: a timer cannot cut that call while it blocks. On Windows, against an
+    /// OCSP responder and a CRL that do not answer, the first handshake of a process with each
+    /// certificate holds its thread for 5 to 7.5 s, and then opens the connection.
     pub connect_timeout: Duration,
     /// The longest a request may go without advancing (60 s), however long it takes in all.
     /// Above zero, and at most about thirty years: a longer one is thirty years.
