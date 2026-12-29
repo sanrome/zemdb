@@ -1,0 +1,318 @@
+diff --git a/crates/client/tests/facade_write_tests.rs b/crates/client/tests/facade_write_tests.rs
+index c3e6985..bbbd462 100644
+--- a/crates/client/tests/facade_write_tests.rs
++++ b/crates/client/tests/facade_write_tests.rs
+@@ -765,3 +765,70 @@ async fn a_write_to_a_room_that_fails_closed_is_failed_closed() {
+     assert_eq!(tags.delete(&red).await.err(), failed_closed);
+     assert_eq!(transport.sent().len(), sent);
+ }
++
++/// What makes `a_write_planned_before_a_discard_is_not_sent_to_the_room_created_again` fail at
++/// times: the worker sends its first heartbeat at a random moment of its first interval, and a
++/// heartbeat of a replica that is not registered registers it first. With a short interval it
++/// registers the replica in the room before it is created again, so the insert, planned in that
++/// epoch and with the replica registered, sends its commit, which the room created again refuses
++/// (`ClientNotRegistered`): the replica is discarded for `RoomReset`, and the write ends without
++/// effect (`Network`) instead of `RoomClosed`, after one more message than two registrations.
++#[tokio::test]
++async fn review_a_the_first_heartbeat_of_the_worker_registers_the_replica_before_the_room_is_created_again(
++) {
++    let (server, room_id) = league().await;
++    let dir = tempdir().unwrap();
++    let transport = server.transport();
++    let config = ClientConfig {
++        precheck: false,
++        heartbeat_interval: Duration::from_millis(1),
++        ..manual("ana")
++    };
++    let (metadata, tokens) = (FileMetadata::new(dir.path()), TestTokens::new());
++    let opened = ZemdbClient::open(
++        config,
++        engine(dir.path()),
++        metadata,
++        transport.clone(),
++        tokens,
++        None,
++    );
++    let client = opened.await.unwrap();
++    transport.hush(&client.client_id());
++    let room = open(&client, &room_id).await.unwrap();
++    let rankings = room.table("rankings").unwrap();
++    room.close().await.unwrap();
++    answer_next(
++        &transport,
++        ClientMessageKind::RegisterClient,
++        |correlation_id, room_id| error_reply(correlation_id, room_id, ErrorCode::RateLimited),
++    );
++    open(&client, &room_id).await.unwrap();
++    // The first heartbeat of the worker registers the replica, and then waits.
++    tokio::time::sleep(Duration::from_millis(200)).await;
++    assert_eq!(
++        room.status().await.map(|status| status.registered),
++        Ok(true)
++    );
++    let rooms = &server.state.room_manager;
++    rooms.delete_room(&room_id).await.unwrap();
++    server
++        .create_room_with(room_id.as_str(), "notes", notes_schema())
++        .await;
++    let sent = transport.sent().len();
++
++    let ranking = Row::new().with("ranking_id", 7).with("name", "Ana's");
++    let inserted = rankings.insert(&ranking).await;
++    assert!(
++        matches!(inserted, Err(ClientError::Network(_))),
++        "{inserted:?}"
++    );
++    let kinds: Vec<_> = (transport.sent().iter().skip(sent))
++        .map(ClientMessage::kind)
++        .collect();
++    let register = ClientMessageKind::RegisterClient;
++    assert_eq!(kinds, [ClientMessageKind::Commit, register, register]);
++    // The room created again holds nothing of it.
++    assert_eq!(head(&server, &room_id).await, 0);
++    assert_eq!(room.status().await.map(|status| status.epoch), Ok(2));
++}
+diff --git a/crates/client/tests/live_tests.rs b/crates/client/tests/live_tests.rs
+index 835341b..aba9413 100644
+--- a/crates/client/tests/live_tests.rs
++++ b/crates/client/tests/live_tests.rs
+@@ -2081,3 +2081,38 @@ async fn a_write_that_waits_for_the_applier_when_an_event_comes_saw_the_head_of_
+     commit.release();
+     assert_eq!(writing.await.unwrap(), Ok(()));
+ }
++
++#[tokio::test(start_paused = true)]
++async fn review_a_a_write_whose_reply_is_lost_and_whose_sequence_an_event_rejects_ends_with_the_rejection_after_its_retry(
++) {
++    let Live {
++        server,
++        room_id,
++        transport,
++        client,
++        ..
++    } = started(TestServer::new(), live()).await;
++    after_a_heartbeat(&transport).await;
++    // The reply of the first attempt is lost, so the write is uncertain until a `CommitAck`; the
++    // reply of the second one, which the server deduplicates, waits until the event of the first
++    // one applied its sequence, rejected: the row it updates does not exist.
++    transport.lose_next_reply(Commit);
++    let mut held = transport.hold_next_reply(Commit);
++    let writing = {
++        let (client, room_id) = (Arc::clone(&client), room_id.clone());
++        tokio::spawn(async move { client.write(room_id, update_task(1)).await })
++    };
++    held.replied().await;
++    reaches(&client, &room_id, 1).await;
++    held.release();
++    assert_eq!(writing.await.unwrap(), Err(ClientError::RowMissing));
++    // Two attempts with one mutation id, sequenced once.
++    let commits = commits(&transport);
++    assert_eq!(commits.len(), 2);
++    assert_eq!(commits[0].0, commits[1].0);
++    assert_eq!(head(&client, &room_id).await, 1);
++    let mut synced = server.commit(&room_id, [9]).await;
++    assert_eq!(synced.pop().map(|op| op.seq.get()), Some(2));
++    let status = client.status(room_id.clone()).await.unwrap();
++    assert_eq!((status.writes_in_flight, status.retained), (0, 0));
++}
+diff --git a/crates/client/tests/schema_tests.rs b/crates/client/tests/schema_tests.rs
+index 2d5cada..20480f3 100644
+--- a/crates/client/tests/schema_tests.rs
++++ b/crates/client/tests/schema_tests.rs
+@@ -1049,3 +1049,195 @@ async fn a_client_opened_again_after_a_failed_save_syncs_the_metadata_before_it_
+     let written = (log.iter()).position(|logged| logged.starts_with("write_at room_room-a.wal"));
+     assert!(read < written.expect("written"), "{log:#?}");
+ }
++
++/// Sends `message` through `transport` with `token`, again while the room is busy, and decodes its
++/// reply.
++async fn review_a_send(
++    transport: &TestTransport,
++    token: &str,
++    message: &ClientMessage,
++) -> ServerMessage {
++    for _ in 0..200 {
++        let reply = transport.send(message, token).await.unwrap();
++        let reply = decode_message::<ServerMessage>(&reply).unwrap();
++        match reply {
++            ServerMessage::Error {
++                code: ErrorCode::Timeout | ErrorCode::Unavailable | ErrorCode::Internal,
++                ..
++            } => tokio::time::sleep(Duration::from_millis(5)).await,
++            reply => return reply,
++        }
++    }
++    panic!("The room did not answer {message:?}");
++}
++
++/// The schema `tasks` and its versions after each of `rounds` columns `c1`, `c2`... added.
++fn review_a_versions(rounds: usize) -> BTreeMap<u64, Schema> {
++    let mut schema = tasks_schema();
++    let mut versions = BTreeMap::from([(schema.version(), schema.clone())]);
++    for round in 1..=rounds {
++        let column = ColumnDef::new(format!("c{round}"), DataType::String).nullable(true);
++        (schema.add_column_with_constraints("tasks", column, vec![], vec![])).unwrap();
++        versions.insert(schema.version(), schema.clone());
++    }
++    versions
++}
++
++/// With the commits of several writers grouped by the room while the schema of the room evolves
++/// several times, each `CommitAck`, and a `SyncBatch` from the start, carry operations that
++/// validate under the version of the schema that they announce, and the version that each writer
++/// sees never goes back.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn review_a_the_replies_of_grouped_commits_announce_a_schema_that_their_operations_validate_under(
++) {
++    const ROUNDS: usize = 6;
++    let server = TestServer::new();
++    let room_id = server.create_room("room-a").await;
++    let versions = Arc::new(review_a_versions(ROUNDS));
++    let registry = Arc::clone(&server.state.schema_registry);
++    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++
++    let writer = |name: String, evolving: bool| {
++        let (transport, room_id) = (server.transport(), room_id.clone());
++        let (versions, stop) = (Arc::clone(&versions), Arc::clone(&stop));
++        let registry = Arc::clone(&registry);
++        async move {
++            let client_id = ClientId::new(format!("{name}#writer")).unwrap();
++            let token = token(&client_id, &room_id);
++            let register = ClientMessage::RegisterClient {
++                correlation_id: CorrelationId::new(1),
++                room_id: room_id.clone(),
++                client_id: client_id.clone(),
++                auth_token: token.clone(),
++                current_seq: None,
++                known_incarnation: None,
++            };
++            let registered = review_a_send(&transport, &token, &register).await;
++            assert!(
++                matches!(registered, ServerMessage::Registered { .. }),
++                "{registered:?}"
++            );
++            let (mut last, mut seen, mut id) = (0, 0_u64, 0_i64);
++            let mut checked = 0;
++            while !stop.load(std::sync::atomic::Ordering::SeqCst) || checked < 5 {
++                id += 1;
++                // The evolving writer writes the newest column of the registry, which its room
++                // took before the reload returned.
++                let current = registry.get_schema(&tasks_id()).unwrap().version();
++                let schema = &versions[&current];
++                let mut row = RowBuilder::new()
++                    .set("id", id + if evolving { 1_000_000 } else { 0 })
++                    .set("title", name.as_str());
++                if evolving && current > versions.keys().next().copied().unwrap() {
++                    let newest = schema
++                        .get_table_by_name("tasks")
++                        .unwrap()
++                        .columns()
++                        .last()
++                        .unwrap();
++                    row = row.set(newest.name(), "x");
++                }
++                let op = schema
++                    .to_operation_insert("tasks", &row.build(), 1000)
++                    .unwrap();
++                let commit = ClientMessage::Commit {
++                    correlation_id: CorrelationId::new(2),
++                    room_id: room_id.clone(),
++                    client_id: client_id.clone(),
++                    mutation_id: MutationId::from(uuid::Uuid::new_v4().as_u128()),
++                    last_ack_seq: SequenceNumber::new(last),
++                    op,
++                };
++                let reply = review_a_send(&transport, &token, &commit).await;
++                let ServerMessage::CommitAck {
++                    assigned_seq,
++                    catchup_ops,
++                    schema_version,
++                    schema_id,
++                    ..
++                } = reply
++                else {
++                    panic!("{reply:?}");
++                };
++                assert_eq!(schema_id, tasks_id());
++                assert!(schema_version >= seen, "{schema_version} after {seen}");
++                seen = schema_version;
++                let announced = &versions[&schema_version];
++                for op in &catchup_ops {
++                    let valid = announced.validate_operation(&op.op);
++                    assert!(valid.is_ok(), "{op:?} under {schema_version}: {valid:?}");
++                }
++                // Half of the commits catch up from the start of the log.
++                last = if id % 2 == 0 { 0 } else { assigned_seq.get() };
++                checked += 1;
++            }
++            checked
++        }
++    };
++    let writers: Vec<_> = (0..4)
++        .map(|n| tokio::spawn(writer(format!("w{n}"), n == 0)))
++        .collect();
++    for round in 1..=ROUNDS {
++        tokio::time::sleep(Duration::from_millis(30)).await;
++        let column = ColumnDef::new(format!("c{round}"), DataType::String).nullable(true);
++        let added =
++            registry.add_column_with_constraints(&tasks_id(), "tasks", column, vec![], vec![]);
++        added.unwrap();
++        let reloaded = server
++            .state
++            .room_manager
++            .reload_schema_for_rooms(&tasks_id())
++            .await;
++        assert_eq!(reloaded, [room_id.clone()]);
++    }
++    tokio::time::sleep(Duration::from_millis(30)).await;
++    stop.store(true, std::sync::atomic::Ordering::SeqCst);
++    let mut total = 0;
++    for writer in writers {
++        total += writer.await.unwrap();
++    }
++    assert!(total > 40, "{total}");
++
++    // A sync from the start: its operations validate under the version it announces.
++    let transport = server.transport();
++    let client_id = ClientId::new("reader#device").unwrap();
++    let token = token(&client_id, &room_id);
++    let register = ClientMessage::RegisterClient {
++        correlation_id: CorrelationId::new(1),
++        room_id: room_id.clone(),
++        client_id: client_id.clone(),
++        auth_token: token.clone(),
++        current_seq: Some(SequenceNumber::new(0)),
++        known_incarnation: Some(server.incarnation(&room_id).await),
++    };
++    review_a_send(&transport, &token, &register).await;
++    let mut from = 0;
++    loop {
++        let sync = ClientMessage::Sync {
++            correlation_id: CorrelationId::new(3),
++            room_id: room_id.clone(),
++            client_id: client_id.clone(),
++            from_seq: SequenceNumber::new(from),
++            max_batch_size: u32::MAX,
++        };
++        let reply = review_a_send(&transport, &token, &sync).await;
++        let ServerMessage::SyncBatch {
++            ops,
++            has_more,
++            schema_version,
++            ..
++        } = reply
++        else {
++            panic!("{reply:?}");
++        };
++        assert_eq!(schema_version, *versions.keys().last().unwrap());
++        for op in &ops {
++            assert!(versions[&schema_version].validate_operation(&op.op).is_ok());
++        }
++        from = ops.last().map_or(from, |op| op.seq.get());
++        if !has_more {
++            break;
++        }
++    }
++    assert!(from as usize >= total, "{from} < {total}");
++}

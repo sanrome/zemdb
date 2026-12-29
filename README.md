@@ -16,7 +16,7 @@ It is designed for small-to-medium collaborative groups (2 to 50 clients per roo
 | **Phase 3: Coordination Server** | ✅ **Completed** | Tokio room actor model (`RoomActor` with bounded channels), single atomic WAL with Exactly-Once idempotency, 4-tier immutable log (Hot RAM -> Warm Disk -> Cold Disk), and Axum binary HTTP endpoints (HTTP/1.1 and HTTP/2 without TLS, behind a TLS-terminating reverse proxy) with an SSE stream that carries the operations of each commit. |
 | **Phase 3.5: Hardening, Resiliencia y Contratos** | ✅ **Completed** | Framing de wire protocol (`ZM`, ver `0x01`), snapshots universales `ZMSN` con CRC32, concurrencia CoW sin bloqueos, Snapshot Isolation, relay multipart con BLAKE3, consultas directas `get_by_id`/`scan_by_id`, validación en almacenamiento, LWW estricto, encapsulación de modelos centrales y desregistro binario `DeregisterAck`. |
 | **Phase 3.11: Integrity Constraints** | ✅ **Completed** | `UNIQUE` constraints, foreign keys with `ON DELETE RESTRICT`, row owners and immutable tables declared in the schema, with no state on the server: it checks only the declared owner and immutability at commit, and every replica decides the rest while applying the log, in sequence order, rejecting the same operations with the same reason (`ApplyReport`). In-memory constraint indexes, snapshots checked before they are installed or opened, and a reference model that checks both engines without sharing code with them. |
-| **Phase 4: Client SDK & 1-RTT Sync** | ⏳ **Planned** | Ergonomic public facade (`ZemdbClient` -> `RoomHandle` -> `TableHandle`), server-authoritative 1-RTT commit-and-sync, strictly canonical storage via `zemdb-storage`, dual transport (native Reqwest / browser WebFetch), a JavaScript API with TypeScript types for the browser over the same SDK compiled to WebAssembly, and real-time live queries (`watch`). No outbox: offline writes are deferred to post-v0.1, so a client without network is read-only. |
+| **Phase 4: Client SDK & 1-RTT Sync** | ✅ **Completed** | A full local replica of each room, with server-authoritative writes that end once (the decision of the replica at its sequence, or an explicit uncertain outcome), local reads without network, snapshots downloaded and uploaded by the designated client, and a worker per room that keeps it fresh (`Periodic`, `Live` over the SSE `ops` event, or `Manual`). A Rust facade (`ZemdbClient` -> `RoomHandle` -> `TableHandle`) with the row owner filled in, a local precheck, end-to-end encrypted columns and live queries (`watch`), over HTTP (`reqwest` with `rustls`). In the browser, the same SDK in WebAssembly in a dedicated Worker over the Origin Private File System, with one tab of each directory leading the others, and a JavaScript package with TypeScript types. No outbox: offline writes are deferred to post-v0.1, so a client without network is read-only. |
 | **Phase 5: E2E Verification & Universality** | ⏳ **Planned** | End-to-end integration test suites with network partition simulation and stress testing. Core, storage and client already build for WebAssembly (`wasm32-unknown-unknown`) in CI. |
 
 ---
@@ -31,7 +31,13 @@ zemdb/
 │   ├── core/           # [zemdb-core] Pure algebraic domain, schemas, types, squashing, and protocol (Zero I/O, WASM)
 │   ├── storage/        # [zemdb-storage] Tabular storage engine, ZEM1 on-disk format, WAL, and Zstd snapshots
 │   ├── server/         # [zemdb-server] Coordination server, Tokio room actors, tiered room log, and HTTP API (Phase 3)
-│   └── client/         # [zemdb-client] Local-First client SDK, reactive synchronization, and dual transport (Phase 4)
+│   └── client/         # [zemdb-client] Local-First client SDK: replica per room, worker, native and browser transports, facade (Phase 4)
+│
+├── packages/
+│   └── zemdb/          # The JavaScript package: TypeScript API over the client in a dedicated Worker (Phase 4)
+├── tools/
+│   ├── browser/        # Harness of the tests in a browser (Chromium and Firefox in CI; Safari by hand)
+│   └── perf/           # Load generator and measurements of the server
 │
 ├── ARCHITECTURE.md     # Living architectural specification: topology, models, protocol, and ADRs
 ├── ROADMAP.md          # Phase index (linking each phase plan) and post-v0.1 backlog
@@ -95,6 +101,14 @@ The rooms' file I/O (every commit ends in an `fsync`) runs off the async workers
 A room whose clients' cursors change writes its client roster at most once every `ZEMDB_ROSTER_PERSIST_SECS` seconds (default 10, accepted 1 – 300), with two `fsync`; a crash loses at most about that much of its changes, which only makes the room keep more of its log, a client register again, or a client need a snapshot it would not have needed (see [`ARCHITECTURE.md` §5.2](ARCHITECTURE.md#52-four-tier-storage-architecture--mutation-lifecycle), *Client Roster Persistence*). On a disk with a limit of operations per second, a longer period leaves more of them for the commits.
 
 Each connection takes a file descriptor. Raise the open files limit of the server process above `ZEMDB_MAX_CONNECTIONS` (it is often 1,024 by default on Linux), for example with `ulimit -n 65536` or `LimitNOFILE=65536` in a systemd unit.
+
+### Using the Client SDK
+* **From Rust:** the facade of `zemdb-client` (`ZemdbClient::open`, then `room`, `table`, reads, writes and `watch`; see [`ARCHITECTURE.md` §11](ARCHITECTURE.md#11-client-sdk-core-zemdb-client)). The reference app, a ranking by votes, runs its scenarios against a server in process:
+  ```bash
+  cargo run -p zemdb-client --example ranking
+  ```
+* **From a web page:** the package in [`packages/zemdb`](packages/zemdb/README.md), with its API, how to build it (`npm run build`, which needs the `wasm32-unknown-unknown` target and the `wasm-bindgen` CLI of the version in its lock) and its reference app built with Vite (`packages/zemdb/example`). It is not published on npm in the v0.1.
+* **Tokens:** the application's backend issues a token per device and room (`generate_client_token`, with the server's `ZEMDB_AUTH_SECRET`), and creates schemas and rooms through the Control Plane (`/admin/...`, Section 7.1 of `ARCHITECTURE.md`).
 
 ### Building and Testing
 ```bash

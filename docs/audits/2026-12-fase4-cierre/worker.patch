@@ -1,0 +1,127 @@
+diff --git a/crates/client/tests/facade_worker_tests.rs b/crates/client/tests/facade_worker_tests.rs
+index 9c2e7ff..33ac515 100644
+--- a/crates/client/tests/facade_worker_tests.rs
++++ b/crates/client/tests/facade_worker_tests.rs
+@@ -862,3 +862,42 @@ async fn without_a_token_a_room_without_metadata_has_no_handle_nor_worker() {
+         assert_eq!(transport.stream_opens().len(), 0, "{case}");
+     }
+ }
++
++#[tokio::test(start_paused = true)]
++async fn review_b_a_stream_ended_by_a_discard_or_a_close_and_held_leaves_the_room_opened_again_periodic(
++) {
++    let server = TestServer::new();
++    let room_id = server.create_room("room-a").await;
++    server.commit(&room_id, [1]).await;
++    let (transport, tokens) = (server.transport(), TestTokens::new());
++    let client = facade(&transport, config(Freshness::Periodic), &tokens).await;
++    for discards in [true, false] {
++        let room = client.room(room_id.clone()).await.unwrap();
++        let tasks = room.table("tasks").unwrap();
++        let mut held = tasks.watch(&task_key(1));
++        until(&room, live).await;
++        assert_eq!(held.next().await, Some(Ok(Some(task_row(1)))));
++        match discards {
++            true => room.discard().await.unwrap(),
++            false => room.close().await.unwrap(),
++        }
++        assert_eq!(held.next().await, None);
++        assert_eq!(transport.streams_open(), 0);
++
++        // Opened again with the ended stream still held: it is no subscription of the room.
++        let room = client.room(room_id.clone()).await.unwrap();
++        until(&room, closed_in(Freshness::Periodic)).await;
++        assert_eq!(room.status().await.unwrap().watches, 0);
++        let tasks = room.table("tasks").unwrap();
++        let mut fresh = tasks.watch(&task_key(1));
++        until(&room, live).await;
++        assert_eq!(fresh.next().await, Some(Ok(Some(task_row(1)))));
++        // Dropping the ended one leaves the live one.
++        drop(held);
++        assert!(live(&worker(&room).await));
++        drop(fresh);
++        until(&room, closed_in(Freshness::Periodic)).await;
++        assert_eq!(transport.streams_open(), 0);
++        room.close().await.unwrap();
++    }
++}
+diff --git a/crates/client/tests/facade_write_tests.rs b/crates/client/tests/facade_write_tests.rs
+index c3e6985..214fe7e 100644
+--- a/crates/client/tests/facade_write_tests.rs
++++ b/crates/client/tests/facade_write_tests.rs
+@@ -765,3 +765,75 @@ async fn a_write_to_a_room_that_fails_closed_is_failed_closed() {
+     assert_eq!(tags.delete(&red).await.err(), failed_closed);
+     assert_eq!(transport.sent().len(), sent);
+ }
++
++/// The intermittent failure of `a_write_planned_before_a_discard_is_not_sent_to_the_room_created_again`,
++/// made deterministic: the first heartbeat of the worker, at a random moment within its interval,
++/// registers the replica before the room is created again. Then the write goes out as a commit to
++/// the room created again, which refuses it, since the client is not in its roster; it registers
++/// again, is discarded for `RoomReset`, and ends with `Network`, without effect.
++#[tokio::test]
++async fn review_b_a_write_whose_worker_registered_before_the_room_was_created_again_is_refused_there(
++) {
++    let (server, room_id) = league().await;
++    let dir = tempdir().unwrap();
++    let transport = server.transport();
++    let metadata = FileMetadata::new(dir.path());
++    let config = ClientConfig {
++        precheck: false,
++        heartbeat_interval: Duration::from_millis(20),
++        ..manual("ana")
++    };
++    let client = ZemdbClient::open(
++        config,
++        engine(dir.path()),
++        metadata,
++        transport.clone(),
++        TestTokens::new(),
++        None,
++    )
++    .await
++    .unwrap();
++    transport.hush(&client.client_id());
++    let room = open(&client, &room_id).await.unwrap();
++    let rankings = room.table("rankings").unwrap();
++    room.close().await.unwrap();
++    answer_next(
++        &transport,
++        ClientMessageKind::RegisterClient,
++        |correlation_id, room_id| error_reply(correlation_id, room_id, ErrorCode::RateLimited),
++    );
++    let before = transport.registrations().len();
++    open(&client, &room_id).await.unwrap();
++    // The worker registers the replica with its first heartbeat, which then waits forever.
++    let registered = async {
++        while !room.status().await.unwrap().registered {
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    };
++    tokio::time::timeout(Duration::from_secs(10), registered)
++        .await
++        .unwrap();
++    assert_eq!(transport.registrations().len(), before + 2);
++    let rooms = &server.state.room_manager;
++    rooms.delete_room(&room_id).await.unwrap();
++    server
++        .create_room_with(room_id.as_str(), "notes", notes_schema())
++        .await;
++    let sent = transport.sent().len();
++
++    let ranking = Row::new().with("ranking_id", 7).with("name", "Ana's");
++    let inserted = rankings.insert(&ranking).await;
++    // In flight once it was sent, the discard for `RoomReset` ends it without effect.
++    let discarded = "The room closed, was discarded or failed closed".to_string();
++    assert_eq!(inserted, Err(ClientError::Network(discarded)));
++    let kinds: Vec<_> = (transport.sent().iter().skip(sent))
++        .map(ClientMessage::kind)
++        .collect();
++    let register = ClientMessageKind::RegisterClient;
++    // The message that the test of the suite sometimes sees: the commit, sent to the room
++    // created again.
++    assert_eq!(kinds, [ClientMessageKind::Commit, register, register]);
++    assert_eq!(head(&server, &room_id).await, 0);
++    let notes = room.table("notes").unwrap();
++    assert_eq!(notes.scan(&Scan::new()).await, Ok(vec![]));
++}

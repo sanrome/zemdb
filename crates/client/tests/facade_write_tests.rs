@@ -677,7 +677,12 @@ async fn a_write_to_a_replica_that_is_not_open_is_room_closed() {
     writes_closed().await;
 }
 
-#[tokio::test]
+// With the clock paused, the first heartbeat of the worker, at a random moment of its interval,
+// does not come while the test runs, so the replica stays unregistered until the insert: a
+// heartbeat that registered it before the room is created again, or against the deleted room,
+// would take the write by another path, without effect too (the rare one is
+// `the_first_heartbeat_of_the_worker_registers_the_replica_before_the_room_is_created_again`).
+#[tokio::test(start_paused = true)]
 async fn a_write_planned_before_a_discard_is_not_sent_to_the_room_created_again() {
     let (server, room_id) = league().await;
     let dir = tempdir().unwrap();
@@ -764,4 +769,71 @@ async fn a_write_to_a_room_that_fails_closed_is_failed_closed() {
     let red = Key::new().with("tag", "red");
     assert_eq!(tags.delete(&red).await.err(), failed_closed);
     assert_eq!(transport.sent().len(), sent);
+}
+
+/// The rare case of `a_write_planned_before_a_discard_is_not_sent_to_the_room_created_again`, made
+/// certain: the worker sends its first heartbeat at a random moment of its first interval, and a
+/// heartbeat of a replica that is not registered registers it first. With a short interval it
+/// registers the replica in the room before it is created again, so the insert, planned in that
+/// epoch and with the replica registered, sends its commit, which the room created again refuses
+/// (`ClientNotRegistered`): the replica is discarded for `RoomReset`, and the write ends without
+/// effect (`Network`) instead of `RoomClosed`, after one more message than two registrations.
+#[tokio::test]
+async fn the_first_heartbeat_of_the_worker_registers_the_replica_before_the_room_is_created_again()
+{
+    let (server, room_id) = league().await;
+    let dir = tempdir().unwrap();
+    let transport = server.transport();
+    let config = ClientConfig {
+        precheck: false,
+        heartbeat_interval: Duration::from_millis(1),
+        ..manual("ana")
+    };
+    let (metadata, tokens) = (FileMetadata::new(dir.path()), TestTokens::new());
+    let opened = ZemdbClient::open(
+        config,
+        engine(dir.path()),
+        metadata,
+        transport.clone(),
+        tokens,
+        None,
+    );
+    let client = opened.await.unwrap();
+    transport.hush(&client.client_id());
+    let room = open(&client, &room_id).await.unwrap();
+    let rankings = room.table("rankings").unwrap();
+    room.close().await.unwrap();
+    answer_next(
+        &transport,
+        ClientMessageKind::RegisterClient,
+        |correlation_id, room_id| error_reply(correlation_id, room_id, ErrorCode::RateLimited),
+    );
+    open(&client, &room_id).await.unwrap();
+    // The first heartbeat of the worker registers the replica, and then waits.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        room.status().await.map(|status| status.registered),
+        Ok(true)
+    );
+    let rooms = &server.state.room_manager;
+    rooms.delete_room(&room_id).await.unwrap();
+    server
+        .create_room_with(room_id.as_str(), "notes", notes_schema())
+        .await;
+    let sent = transport.sent().len();
+
+    let ranking = Row::new().with("ranking_id", 7).with("name", "Ana's");
+    let inserted = rankings.insert(&ranking).await;
+    assert!(
+        matches!(inserted, Err(ClientError::Network(_))),
+        "{inserted:?}"
+    );
+    let kinds: Vec<_> = (transport.sent().iter().skip(sent))
+        .map(ClientMessage::kind)
+        .collect();
+    let register = ClientMessageKind::RegisterClient;
+    assert_eq!(kinds, [ClientMessageKind::Commit, register, register]);
+    // The room created again holds nothing of it.
+    assert_eq!(head(&server, &room_id).await, 0);
+    assert_eq!(room.status().await.map(|status| status.epoch), Ok(2));
 }

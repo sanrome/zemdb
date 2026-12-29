@@ -2081,3 +2081,38 @@ async fn a_write_that_waits_for_the_applier_when_an_event_comes_saw_the_head_of_
     commit.release();
     assert_eq!(writing.await.unwrap(), Ok(()));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_write_whose_reply_is_lost_and_whose_sequence_an_event_rejects_ends_with_the_rejection_after_its_retry(
+) {
+    let Live {
+        server,
+        room_id,
+        transport,
+        client,
+        ..
+    } = started(TestServer::new(), live()).await;
+    after_a_heartbeat(&transport).await;
+    // The reply of the first attempt is lost, so the write is uncertain until a `CommitAck`; the
+    // reply of the second one, which the server deduplicates, waits until the event of the first
+    // one applied its sequence, rejected: the row it updates does not exist.
+    transport.lose_next_reply(Commit);
+    let mut held = transport.hold_next_reply(Commit);
+    let writing = {
+        let (client, room_id) = (Arc::clone(&client), room_id.clone());
+        tokio::spawn(async move { client.write(room_id, update_task(1)).await })
+    };
+    held.replied().await;
+    reaches(&client, &room_id, 1).await;
+    held.release();
+    assert_eq!(writing.await.unwrap(), Err(ClientError::RowMissing));
+    // Two attempts with one mutation id, sequenced once.
+    let commits = commits(&transport);
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].0, commits[1].0);
+    assert_eq!(head(&client, &room_id).await, 1);
+    let mut synced = server.commit(&room_id, [9]).await;
+    assert_eq!(synced.pop().map(|op| op.seq.get()), Some(2));
+    let status = client.status(room_id.clone()).await.unwrap();
+    assert_eq!((status.writes_in_flight, status.retained), (0, 0));
+}
