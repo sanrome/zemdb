@@ -17,7 +17,7 @@ It is designed for small-to-medium collaborative groups (2 to 50 clients per roo
 | **Phase 3.5: Hardening, Resiliencia y Contratos** | ✅ **Completed** | Framing de wire protocol (`ZM`, ver `0x01`), snapshots universales `ZMSN` con CRC32, concurrencia CoW sin bloqueos, Snapshot Isolation, relay multipart con BLAKE3, consultas directas `get_by_id`/`scan_by_id`, validación en almacenamiento, LWW estricto, encapsulación de modelos centrales y desregistro binario `DeregisterAck`. |
 | **Phase 3.11: Integrity Constraints** | ✅ **Completed** | `UNIQUE` constraints, foreign keys with `ON DELETE RESTRICT`, row owners and immutable tables declared in the schema, with no state on the server: it checks only the declared owner and immutability at commit, and every replica decides the rest while applying the log, in sequence order, rejecting the same operations with the same reason (`ApplyReport`). In-memory constraint indexes, snapshots checked before they are installed or opened, and a reference model that checks both engines without sharing code with them. |
 | **Phase 4: Client SDK & 1-RTT Sync** | ✅ **Completed** | A full local replica of each room, with server-authoritative writes that end once (the decision of the replica at its sequence, or an explicit uncertain outcome), local reads without network, snapshots downloaded and uploaded by the designated client, and a worker per room that keeps it fresh (`Periodic`, `Live` over the SSE `ops` event, or `Manual`). A Rust facade (`ZemdbClient` -> `RoomHandle` -> `TableHandle`) with the row owner filled in, a local precheck, end-to-end encrypted columns and live queries (`watch`), over HTTP (`reqwest` with `rustls`). In the browser, the same SDK in WebAssembly in a dedicated Worker over the Origin Private File System, with one tab of each directory leading the others, and a JavaScript package with TypeScript types. No outbox: offline writes are deferred to post-v0.1, so a client without network is read-only. |
-| **Phase 5: E2E Verification & Universality** | ⏳ **Planned** | End-to-end integration test suites with network partition simulation and stress testing. Core, storage and client already build for WebAssembly (`wasm32-unknown-unknown`) in CI. |
+| **Phase 5: E2E Verification & Universality** | 🚧 **In progress** | End-to-end integration test suites with network partition simulation and stress testing. Core, storage and client already build for WebAssembly (`wasm32-unknown-unknown`) in CI. |
 
 ---
 
@@ -132,7 +132,7 @@ Quick navigation depending on your goal:
   👉 See **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for room topology, server total-order authority, on-disk file formats, and Architectural Decision Records (ADRs).
 
 * **Current Implementation Progress & Checklists:**  
-  👉 See **[`ROADMAP.md`](ROADMAP.md)** for the phase index, with a link to each phase plan (Phase 4: [`docs/proposals/2026-10-fase4-plan.md`](docs/proposals/2026-10-fase4-plan.md)), and the post-v0.1 backlog. How phases are planned, reviewed and audited: [`docs/METODOLOGIA.md`](docs/METODOLOGIA.md).
+  👉 See **[`ROADMAP.md`](ROADMAP.md)** for the phase index, with a link to each phase plan (Phase 5: [`docs/proposals/2026-12-fase5-plan.md`](docs/proposals/2026-12-fase5-plan.md)), and the post-v0.1 backlog. How phases are planned, reviewed and audited: [`docs/METODOLOGIA.md`](docs/METODOLOGIA.md).
 
 * **Technical Audits & In-Depth Proposals:**  
   👉 Explore the **[`docs/`](docs/)** directory:

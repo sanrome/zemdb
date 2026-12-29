@@ -1,0 +1,218 @@
+# Pruebas de extremo a extremo — Plan de la Fase 5
+
+**Fecha:** 29 de Diciembre de 2026
+**Tipo:** Plan de fase que baja directamente a lotes, sin sub-fases, como el de la Fase 3.12 (DE1). Documento vivo: decisiones, lotes y seguimiento.
+**Estado:** En curso desde el 29 de Diciembre de 2026: el Lote 0 (este plan), escrito. Sus decisiones, DE1 a DE9 (§3), están *Propuestas*: se confirman con el dueño del proyecto antes del código que depende de ellas (`docs/METODOLOGIA.md` §2).
+**Parte de:** el traspaso de la Fase 4 (§9 de su [plan](2026-10-fase4-plan.md)) y lo que espera de esta fase `ROADMAP.md` §2.
+**Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md). **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
+
+---
+
+## 0. Resumen
+
+- **Qué.** Probar ZemDB como se despliega: el binario de `zemdb-server` detrás de un proxy TLS, con clientes nativos y navegadores en procesos distintos, en las mismas salas, por sockets que se cortan y se demoran, con procesos que mueren sin aviso, y en los límites de tamaño y de carga.
+- **Por qué.** Las garantías ya están probadas pieza por pieza, casi siempre con el servidor en el mismo proceso que los clientes (§1). Lo que nadie ejercitó es el conjunto: el binario con sus límites HTTP, el proxy que el `README.md` recomienda, los plazos con el reloj real y un `kill -9`.
+- **Dónde.** Un workspace nuevo, `tools/e2e/`, con su job en la CI (DE2). El código de producción cambia solo si una prueba encuentra un defecto (DE9).
+- **Qué no.** Funciones nuevas del SDK o del servidor, medir rendimiento (es de `tools/perf`) ni otra auditoría amplia (§2.2).
+- **El modelo de amenaza** no cambia, y no hay invariantes nuevas ni ajustadas: la fase busca romper las que hay. Por eso el Lote 0 no lleva revisión cruzada, como el de la [sub-fase 4.7](2026-12-fase4_7-cierre.md).
+- **Cómo cierra:** con los escenarios de §4 en verde en la CI, las versiones largas en `randomized.yml`, y la revisión de cierre de la fase en verde (`INVARIANTES.md` §1.4).
+
+---
+
+## 1. Punto de partida
+
+Lo que ya prueba cada arnés, contrastado con el código de `a603018`, y lo que deja afuera:
+
+| Arnés | Servidor | Red | Lo que no ejercita |
+|---|---|---|---|
+| Simulación del cliente (`crates/client/tests/simulation_tests.rs`) | En proceso, sin sockets, con reinicios | Un transporte de prueba que pierde, demora, corta y repite, con el reloj pausado | HTTP, los plazos reales, otro proceso |
+| App de referencia nativa (`crates/client/examples/ranking/`) | En proceso, con `serve_until_shutdown`, en un socket local | Un frente TCP por dispositivo que solo corta (`Network`) | TLS, demoras, un corte mudo, otro proceso |
+| Navegador (`tools/browser`) y paquete (`packages/zemdb`) | El router en proceso, con un bucle propio **sin** lo que agrega `serve_until_shutdown`: los límites de conexiones, los plazos de headers y de respuesta trabada, h2c | Las *vias*, fallas por pedido | Los límites del borde HTTP con un navegador, TLS, HTTP/2. Los clientes nativos corren dentro del mismo servidor, sin red |
+| Binario del servidor (`crates/server/tests/server_binary_tests.rs`) | El binario | Local, directa | Una sola prueba, del lock de `data_dir` en un apagado ordenado (`SIGTERM`). Ningún `SIGKILL`, ningún cliente del SDK |
+| Generador de carga (`tools/perf`) | El binario | Local, directa | Habla el protocolo a mano, no usa el SDK, y no verifica convergencia. No corre en la CI |
+
+**Dos precisiones al traspaso de la Fase 4:**
+- **«Reordenar conexiones».** Un proxy TCP no puede reordenar los bytes de una conexión sin romperla. Lo que sí reordena es el orden en que llegan pedidos que van por conexiones distintas, demorando unas y otras no. Es lo que hace DE4.
+- **La página y el servidor van en el mismo origen.** El servidor no manda headers de CORS, así que el proxy sirve la página y el servidor bajo un mismo origen `https://`.
+
+---
+
+## 2. Alcance
+
+### 2.1. Entra
+Lo de `ROADMAP.md` §2, sobre el despliegue real:
+- **Suite cliente-servidor:** varios procesos de clientes contra el binario, con la app de referencia como carga.
+- **Particiones y modo offline:** lectura sin red, `ClientError::Offline`, reconexión y recepción de lo acumulado.
+- **Caídas:** `SIGKILL` del servidor y de los clientes, y reapertura sobre el mismo directorio.
+- **Estrés y límites:** frames en el borde de `MAX_FRAME_SIZE` (16 MiB más el header), bytes hostiles, deltas masivos con paginación y retención bajo saturación.
+
+### 2.2. No entra
+- **Los puntos 17 y 21 del backlog** (`ROADMAP.md` §3), salvo que una prueba los muestre más graves de lo que dicen.
+- **Cortes de energía.** `SIGKILL` no pierde lo que ya está en el page cache: no prueba el `fsync`. Eso lo cubren las imágenes de crash del servidor y del storage.
+- **Medir rendimiento.** Una prueba falla porque algo se rompe o no termina, nunca porque tarda.
+- **Safari.** Playwright no trae Safari, y su WebKit no reemplaza las aceptaciones a mano de 4.5 y 4.6, que siguen valiendo.
+- **Redes entre máquinas.** Todo corre en una, con sockets locales y procesos separados.
+
+---
+
+## 3. Decisiones
+
+Prefijo **DE**.
+
+| ID | Decisión | Lotes | Estado |
+|---|---|---|---|
+| **DE1** | Un solo plan que baja a lotes, sin sub-fases | — | Propuesta |
+| **DE2** | El arnés, en un workspace propio: `tools/e2e/` | 1 | Propuesta |
+| **DE3** | El proxy TLS es Caddy, con la configuración del `README.md` | S1, 1 | Propuesta, sujeta al paso S1 |
+| **DE4** | Las particiones, con un proxy TCP propio a los dos lados del TLS | 2 | Propuesta |
+| **DE5** | Cada cliente nativo es un proceso, y se mata con `SIGKILL` | 3 | Propuesta |
+| **DE6** | Qué se verifica: el registro de cada escritura, el oráculo sobre el log y la convergencia | 3 | Propuesta |
+| **DE7** | Reloj real, sin esperas fijas y sin reintentar pruebas | 1 | Propuesta |
+| **DE8** | Qué corre en cada push y qué corre cada semana | 1, 7 | Propuesta |
+| **DE9** | Qué se hace con un defecto encontrado | todos | Propuesta |
+
+### DE1 · Un solo plan, sin sub-fases
+La fase casi no toca producción y sus partes comparten el arnés. Un plan por sub-fase repetiría el contrato seis veces. Es lo que hizo la Fase 3.12. **Alternativa:** plan maestro y sub-fases, como la Fase 4; conviene si se quiere sumar trabajo de producción a la fase.
+
+### DE2 · El arnés, en `tools/e2e/`
+Un workspace fuera del de la raíz (`exclude`), con su `Cargo.lock`, como `tools/browser` y `tools/perf`. Usa el binario ya compilado de `zemdb-server` y `zemdb-client` por ruta. Así sus dependencias (TLS de prueba, certificados) no entran al lock de la raíz, y `cargo test --workspace` no necesita Caddy ni navegadores.
+**Alternativa descartada:** un crate `crates/e2e` en la raíz, que obligaría a cada desarrollador y a las tres plataformas a tener el proxy instalado.
+
+### DE3 · El proxy TLS es Caddy
+- **Por qué.** Es el que documenta el `README.md`, así que las pruebas verifican también esa receta: que el evento SSE no quede retenido en un buffer, que `keepalive 5s` evite los 502, y que una respuesta de 16 MiB pase.
+- **Cómo.** Un binario de versión fija y con su hash verificado en la CI, un `Caddyfile` del arnés con una CA de prueba, y un solo origen para la página y el servidor (§1).
+- **Alternativa descartada:** un terminador propio con `tokio-rustls`. No necesita instalar nada, pero prueba nuestro proxy y no el que va a usar alguien. Queda como plan B si el paso S1 falla.
+
+### DE4 · Las particiones, con un proxy TCP propio
+Una pieza chica en Rust, sin conocer el protocolo, que reenvía bytes y recibe órdenes del test. Va en dos lugares: entre cada cliente y Caddy (cae la red de un dispositivo) y entre Caddy y el servidor (el proxy sigue vivo y contesta 502). Fallas:
+- **cortar:** cierra las conexiones y rechaza las nuevas;
+- **enmudecer:** las conexiones siguen abiertas y no pasa ningún byte, en un sentido o en los dos. Es el caso que `Network` no tiene, y el que ejercita los plazos del cliente. Si se traga solo las respuestas, deja escrituras inciertas (INV-K2);
+- **demorar y limitar** el ritmo, por conexión, lo que cambia el orden de llegada entre conexiones;
+- **cortar a mitad:** cierra después de *n* bytes, para partir un frame.
+
+**Alternativas descartadas:** `tc netem` o `iptables` (piden root y no distinguen clientes) y Toxiproxy (otra dependencia para unas doscientas líneas).
+
+### DE5 · Cada cliente nativo es un proceso
+Un binario del arnés abre la fachada sobre un `DiskStorageEngine` y un `HttpTransport`, lee órdenes por la entrada estándar y contesta por la salida, una línea JSON por mensaje. Permite matarlo con `SIGKILL` en cualquier momento y reabrirlo sobre el mismo directorio, y darle a cada uno su entorno (la CA de prueba).
+
+### DE6 · Qué se verifica
+- **El registro de escrituras.** Cada cliente anota cada escritura antes de mandarla y su resultado al terminar, en un archivo que sobrevive a su muerte. Al final:
+  - una confirmada está en el log exactamente una vez (INV-D1, INV-K2);
+  - una rechazada por la réplica también está en el log, y sin efecto;
+  - una que terminó sin mandar nada (`Offline`, `PrecheckFailed`) no está;
+  - una incierta, o cortada por la muerte del proceso, está a lo sumo una vez.
+- **El oráculo.** Un archivista, fuera de las particiones, recibe el log entero antes de que se pode, como en la simulación (§5.3 del plan de la Fase 4). El modelo de referencia del storage (`crates/storage/tests/common/oracle.rs`), aplicado a ese log, da el estado y las decisiones esperadas.
+- **La convergencia.** Curada la red, toda réplica llega al head y tiene las mismas filas que el oráculo (INV-K4, INV-K7).
+- **El servidor,** por fuera: `head_seq` y `tail_seq` de `GET /admin/rooms/{id}`, su código de salida, y ningún pánico en su log.
+
+### DE7 · Reloj real, sin esperas fijas
+Un proceso externo no se puede pausar, así que los plazos se acortan por configuración. Toda espera es por una condición, con un plazo largo que solo corta una prueba colgada. La semilla se imprime siempre y se puede fijar; repite la carga y las fallas elegidas, no el entrelazado de los procesos. Una prueba que falla no se reintenta en la CI: se guardan los registros, los logs y los `data_dir` como artefacto del job.
+
+### DE8 · Qué corre y cuándo
+| | En cada push | Cada semana y al cerrar un lote |
+|---|---|---|
+| **Linux** | Todos los escenarios, con Caddy, Chromium y Firefox; carga corta | Las versiones largas, con más semillas |
+| **macOS y Windows** | Nada nuevo | Los escenarios nativos, sin TLS (la CA de prueba tendría que entrar al almacén del sistema) |
+
+Meta: el job de cada push, por debajo de 10 minutos, menos que el más largo de hoy. En Windows, matar un proceso es `TerminateProcess`, sin señales.
+**Alternativa:** las tres plataformas en cada push. Más cobertura, a cambio de una CI más lenta.
+
+### DE9 · Un defecto encontrado
+Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
+- **una ★ rota o una ruptura Alta** se arregla en un lote propio de esta fase, antes de seguir con el siguiente;
+- **una Media o una Baja** va al backlog, o a un lote si el arreglo es chico, a elección del dueño del proyecto;
+- en los dos casos, el arreglo trae un test en la suite de su crate que falla sin él (`GEMINI.md`, principio 6): la prueba E2E lo encuentra, pero no es la que lo fija.
+
+---
+
+## 4. Lotes
+
+| Lote | Qué | Depende de | Estado |
+|---|---|---|---|
+| 0 | Este plan, con DE1 a DE9 | — | ✅ Escrito; decisiones por confirmar |
+| S1 | Spike: Caddy con el SSE, los dos navegadores y la CA de prueba | DE3 | ⏳ |
+| 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ⏳ |
+| 2 | El proxy de las particiones | 1, DE4 | ⏳ |
+| 3 | El cliente como proceso, el registro de escrituras y el oráculo | 1, DE5, DE6 | ⏳ |
+| 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ⏳ |
+| 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
+| 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ⏳ |
+| 7 | Saturación: deltas masivos y retención; las versiones largas | 4 | ⏳ |
+| 8 | La revisión de cierre y los documentos; la fase cierra | todos | ⏳ |
+
+Los Lotes 5, 6 y 7 no dependen entre sí.
+
+### Paso S1 · El proxy, los navegadores y la CA
+El código no se mergea (`docs/METODOLOGIA.md` §3). Preguntas, en Linux:
+1. Con la receta del `README.md`, ¿un evento `ops` llega al cliente apenas sale del servidor, por HTTP/1.1 y por HTTP/2, o el proxy lo retiene?
+2. ¿Qué ve el cliente cuando el servidor muere detrás del proxy: un 502, un corte, un stream que sigue abierto y mudo?
+3. ¿Alcanza `SSL_CERT_FILE` en el entorno del proceso para que el `HttpTransport` acepte la CA de prueba, sin tocar el almacén del sistema?
+4. Con `ignoreHTTPSErrors` de Playwright, ¿funcionan en Chromium y en Firefox el `fetch` desde el Worker del SDK, el OPFS y los Web Locks bajo ese origen? Si no, ¿se puede instalar la CA en el perfil?
+5. ¿Pasa por el proxy un frame de `MAX_FRAME_SIZE` exacto, de ida y de vuelta?
+
+**Salida:** DE3 se adopta como está o con el plan B.
+
+### Lote 1 · El arnés
+**Qué se hace:** compilar y arrancar el binario en un puerto libre, esperarlo, apagarlo, matarlo y arrancarlo otra vez sobre el mismo `data_dir`; Caddy igual; el backend que crea esquemas y salas por el Control Plane y emite tokens; el job `E2E` con sus artefactos.
+**Escenario:** el de *mismas posiciones* de la app de referencia, a través de Caddy.
+**La app de referencia:** hoy su `Server` corre en proceso y lee del estado interno del servidor. Necesita poder apuntar a uno externo sin perder su forma actual, que la suite del cliente usa.
+**Tests exigidos:** un servidor que no arranca o que sale con error hace fallar la prueba y lo dice; ningún proceso queda vivo después de una prueba que falla.
+
+### Lote 2 · El proxy de las particiones
+**Tests exigidos:** uno por cada falla de DE4, contra un servidor de eco; curar la red después de cada una; una conexión enmudecida no retiene memoria sin tope en el proxy.
+
+### Lote 3 · El cliente como proceso y las verificaciones
+**Tests exigidos** (el verificador, contra registros fabricados): detecta una confirmada que falta, una duplicada, una rechazada que tuvo efecto, una sin mandar que aparece y dos réplicas distintas. Un verificador que nunca falló no prueba nada.
+
+### Lote 4 · Particiones, offline y caídas
+1. **Un dispositivo sin red** lee su tabla de posiciones, su voto termina `Offline` sin mandar nada, y al volver recibe en orden lo que votaron los demás.
+2. **Una sala partida:** la mitad de los clientes sigue escribiendo; al curar, todas las réplicas son iguales.
+3. **Las respuestas que se tragan:** la escritura que se secuenció y cuya confirmación se perdió termina confirmada, si la red vuelve dentro de `write_timeout`, o incierta; nunca dos veces.
+4. **`SIGKILL` del servidor** con escrituras en vuelo: al reabrir, nada confirmado falta, y los clientes siguen solos.
+5. **`SIGKILL` de un cliente** mientras escribe, y mientras instala un snapshot: reabre sobre su directorio y converge.
+6. **El servidor caído y Caddy vivo:** los 502 se tratan como fallas de red, no como una respuesta del servidor (INV-K17).
+
+### Lote 5 · Navegadores y nativos a la vez
+Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y procesos nativos, en una misma sala. Votan todos a la vez; una página se recarga; una pestaña líder se cierra con escrituras de otra en vuelo; un nativo sube el snapshot que instala un navegador, y al revés. Las filas se comparan entre lenguajes.
+**Interacción a revisar:** los scripts de hoy de la app en TypeScript usan las rutas `/harness/...` de `tools/browser`; acá las contesta el arnés, detrás del mismo origen.
+
+### Lote 6 · Los límites y los bytes hostiles
+- **El borde:** un frame de exactamente `MAX_FRAME_SIZE` pasa y uno con un byte más recibe 413, por HTTP/1.1 y HTTP/2, directo y a través de Caddy.
+- **Largos mentirosos:** un `Content-Length` mayor o menor que el cuerpo, un header de frame que declara más de lo que trae, cuerpos cortados y goteados.
+- **Fuzzing** de cada ruta del Data Plane con un token válido y sin él, y de la ruta del SSE.
+- **Mientras tanto,** los clientes honestos de otra sala siguen escribiendo y convergen (INV-A3, INV-B5, INV-W1 ★). Al final, el servidor responde, no entró en pánico, y su memoria volvió a una cota escrita de antemano, a partir de los presupuestos de `ARCHITECTURE.md` §7.3.
+
+### Lote 7 · Saturación
+- **Deltas masivos:** un cliente vuelve con decenas de miles de operaciones de atraso y se pone al día por páginas (`has_more`), sin hueco ni repetición, mientras otros siguen escribiendo.
+- **Retención bajo saturación:** una cuota de disco chica y escritores sin pausa podan lo que un cliente atrasado necesita: recibe `BehindCompaction`, baja el snapshot de otro miembro y converge (INV-R4, INV-Y3 ★).
+- **Los topes:** más streams que `max_sse_streams` y más conexiones que `max_connections`. Lo que se rechaza es reintentable, y termina al soltar la carga.
+- **Las versiones largas** de los Lotes 4 a 7, con semillas al azar, en `randomized.yml`.
+
+### Lote 8 · La revisión de cierre y los documentos
+- **La revisión** (`docs/METODOLOGIA.md` §6), de contexto fresco y solo lectura, sobre el delta de la fase. Además del criterio de `INVARIANTES.md` §1.4, responde si cada escenario falla cuando se rompe a propósito lo que dice probar.
+- **Los documentos:** la receta de despliegue del `README.md`, con lo que mostraron las pruebas; `ARCHITECTURE.md` §9.2 con `tools/e2e`; `ROADMAP.md`; y qué falta para publicar la v0.1.
+
+---
+
+## 5. Cómo se audita y cómo se prueba
+
+- **Por lote:** el procedimiento de `docs/METODOLOGIA.md` §5, con su revisión de delta.
+- **Los chequeos** son los de su §4, más `cargo fmt`, `clippy` y los tests del workspace `tools/e2e`, que los comandos de la raíz no cubren.
+- **La mutación inversa, adaptada.** En esta fase el código nuevo es el que prueba. Cada escenario se corre una vez contra un sistema roto a propósito (un verificador que recibe un registro alterado, un cliente que repite un commit con otro id, una red que no se cura) y tiene que fallar. Queda anotado en la nota **Hecho** del lote.
+
+---
+
+## 6. Riesgos
+
+| Riesgo | Qué se hace |
+|---|---|
+| Pruebas intermitentes, por el reloj real y varios procesos | DE7: condiciones y no esperas, semilla impresa, artefactos. Una intermitente se investiga como un defecto; no se reintenta ni se ignora |
+| La CI se alarga | DE8: un job aparte y en paralelo, con su meta de tiempo |
+| Los navegadores no aceptan la CA de prueba dentro del Worker | Lo responde el paso S1 antes de construir encima |
+| Un corredor de la CI con poca memoria en el Lote 6 | Los presupuestos del servidor se achican por configuración; la cota se escribe para ellos |
+
+---
+
+## 7. Seguimiento
+
+**Avance:** el Lote 0 (este plan), escrito el 29 de Diciembre de 2026. **Lo que sigue:** la confirmación de DE1 a DE9 por el dueño del proyecto, y el paso S1.
