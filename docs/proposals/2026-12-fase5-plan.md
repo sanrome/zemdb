@@ -2,7 +2,7 @@
 
 **Fecha:** 29 de Diciembre de 2026
 **Tipo:** Plan de fase que baja directamente a lotes, sin sub-fases, como el de la Fase 3.12 (DE1). Documento vivo: decisiones, lotes y seguimiento.
-**Estado:** En curso desde el 29 de Diciembre de 2026: el Lote 0 (este plan), escrito. Sus decisiones, DE1 a DE9 (§3), están *Propuestas*: se confirman con el dueño del proyecto antes del código que depende de ellas (`docs/METODOLOGIA.md` §2).
+**Estado:** En curso desde el 29 de Diciembre de 2026: el Lote 0 (este plan), cerrado. Sus decisiones, DE1 a DE9 (§3), las adoptó el dueño del proyecto el mismo día; DE3, sujeta al paso S1.
 **Parte de:** el traspaso de la Fase 4 (§9 de su [plan](2026-10-fase4-plan.md)) y lo que espera de esta fase `ROADMAP.md` §2.
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md). **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 
@@ -61,15 +61,15 @@ Prefijo **DE**.
 
 | ID | Decisión | Lotes | Estado |
 |---|---|---|---|
-| **DE1** | Un solo plan que baja a lotes, sin sub-fases | — | Propuesta |
-| **DE2** | El arnés, en un workspace propio: `tools/e2e/` | 1 | Propuesta |
-| **DE3** | El proxy TLS es Caddy, con la configuración del `README.md` | S1, 1 | Propuesta, sujeta al paso S1 |
-| **DE4** | Las particiones, con un proxy TCP propio a los dos lados del TLS | 2 | Propuesta |
-| **DE5** | Cada cliente nativo es un proceso, y se mata con `SIGKILL` | 3 | Propuesta |
-| **DE6** | Qué se verifica: el registro de cada escritura, el oráculo sobre el log y la convergencia | 3 | Propuesta |
-| **DE7** | Reloj real, sin esperas fijas y sin reintentar pruebas | 1 | Propuesta |
-| **DE8** | Qué corre en cada push y qué corre cada semana | 1, 7 | Propuesta |
-| **DE9** | Qué se hace con un defecto encontrado | todos | Propuesta |
+| **DE1** | Un solo plan que baja a lotes, sin sub-fases | — | Adoptada |
+| **DE2** | El arnés, en un workspace propio: `tools/e2e/` | 1 | Adoptada |
+| **DE3** | El proxy TLS es Caddy, con la configuración del `README.md` | S1, 1 | Adoptada, sujeta al paso S1 |
+| **DE4** | Las particiones, con un proxy TCP propio a los dos lados del TLS | 2 | Adoptada |
+| **DE5** | Cada cliente nativo es un proceso, y se mata con `SIGKILL` | 3 | Adoptada |
+| **DE6** | Qué se verifica: el registro de cada escritura, el oráculo sobre el log y la convergencia | 3 | Adoptada |
+| **DE7** | Reloj real, sin esperas fijas y sin reintentar pruebas | 1 | Adoptada |
+| **DE8** | Qué corre en cada push y qué corre cada semana | 1, 7 | Adoptada |
+| **DE9** | Qué se hace con un defecto encontrado | todos | Adoptada |
 
 ### DE1 · Un solo plan, sin sub-fases
 La fase casi no toca producción y sus partes comparten el arnés. Un plan por sub-fase repetiría el contrato seis veces. Es lo que hizo la Fase 3.12. **Alternativa:** plan maestro y sub-fases, como la Fase 4; conviene si se quiere sumar trabajo de producción a la fase.
@@ -129,7 +129,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 
 | Lote | Qué | Depende de | Estado |
 |---|---|---|---|
-| 0 | Este plan, con DE1 a DE9 | — | ✅ Escrito; decisiones por confirmar |
+| 0 | Este plan, con DE1 a DE9 | — | ✅ |
 | S1 | Spike: Caddy con el SSE, los dos navegadores y la CA de prueba | DE3 | ⏳ |
 | 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ⏳ |
 | 2 | El proxy de las particiones | 1, DE4 | ⏳ |
@@ -150,7 +150,7 @@ El código no se mergea (`docs/METODOLOGIA.md` §3). Preguntas, en Linux:
 4. Con `ignoreHTTPSErrors` de Playwright, ¿funcionan en Chromium y en Firefox el `fetch` desde el Worker del SDK, el OPFS y los Web Locks bajo ese origen? Si no, ¿se puede instalar la CA en el perfil?
 5. ¿Pasa por el proxy un frame de `MAX_FRAME_SIZE` exacto, de ida y de vuelta?
 
-**Salida:** DE3 se adopta como está o con el plan B.
+**Salida:** DE3 queda como está o pasa al plan B.
 
 ### Lote 1 · El arnés
 **Qué se hace:** compilar y arrancar el binario en un puerto libre, esperarlo, apagarlo, matarlo y arrancarlo otra vez sobre el mismo `data_dir`; Caddy igual; el backend que crea esquemas y salas por el Control Plane y emite tokens; el job `E2E` con sus artefactos.
@@ -215,4 +215,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan), escrito el 29 de Diciembre de 2026. **Lo que sigue:** la confirmación de DE1 a DE9 por el dueño del proyecto, y el paso S1.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. **Lo que sigue:** el paso S1.
