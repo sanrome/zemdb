@@ -2,7 +2,7 @@
 
 **Fecha:** 20 de Diciembre de 2026
 **Tipo:** Plan de sub-fase (`docs/METODOLOGIA.md` §1). Documento vivo: lotes y seguimiento.
-**Estado:** En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): INV-K7 se sostiene en macOS y Windows, sin Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el mismo día: en verde. Sus decisiones, DC55 a DC57 (§1), las adoptó el dueño del proyecto el 28 de Diciembre de 2026, sin cambios.
+**Estado:** Cerrada el 28 de Diciembre de 2026, con el Lote 3, que cierra la Fase 4. En curso desde el 20 de Diciembre de 2026: el Lote 0 (este plan), escrito. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): INV-K7 se sostiene en macOS y Windows, sin Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el mismo día: en verde. Sus decisiones, DC55 a DC57 (§1), las adoptó el dueño del proyecto el 28 de Diciembre de 2026, sin cambios.
 **Plan de la fase:** [`2026-10-fase4-plan.md`](2026-10-fase4-plan.md), §4.7. **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md).
 **Parte de:** las sub-fases 4.1 a 4.6, todas cerradas: la última, 4.6, el 20 de Diciembre de 2026 (`3e1f9e9`), con su Lote 8b.
@@ -137,7 +137,7 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 | 1 | Lo que pida el paso S1, si se rompe (DC55, salida b) | S1 y la elección del dueño | — No hace falta: la salida del paso S1 es la (a) |
 | 2 | La revisión de cierre de la fase (DC56) | S1, y el Lote 1 si lo hay | ✅ Hecho (28 de Diciembre de 2026): en verde |
 | 2b | Los tests de la revisión, en la suite, y el test intermitente del backlog | 2 | ✅ Hecho (28 de Diciembre de 2026) |
-| 3 | Los documentos y el traspaso a la Fase 5 (DC57); la fase cierra | 2 y sus arreglos | ⬜ |
+| 3 | Los documentos y el traspaso a la Fase 5 (DC57); la fase cierra | 2 y sus arreglos | ✅ Hecho (28 de Diciembre de 2026) |
 
 **Orden.** El paso S1 va primero, porque su resultado es parte de lo que la revisión de cierre juzga para INV-K7. Si su salida es (a), el Lote 2 sigue enseguida; si es (b), el Lote 1 va antes del 2, para que la revisión vea el código que cierra la fase. El Lote 3 va al final, porque los documentos dicen el estado que deja la revisión.
 
@@ -234,7 +234,7 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 - **La revisión de delta,** de contexto fresco y solo lectura: no salió en verde en su primera ronda. Un bloqueante (la carrera de `RoomNotFound`, arriba, arreglada con el reloj pausado), tres ajustes (la fila de INV-E3 decía que su test era el de DEF-186, con recargas concurrentes; su *Sostenida por* decía que el test no estaba en la suite; el índice de git tenía los parches con los nombres de la revisión) y menores (el intervalo es "menor que 60 s", no "a lo sumo"; una línea vieja en el punto 20; "lista" por "columna"; una ayuda y un import sin uso en `restore.test.mjs`), corregidos. Confirmó que los tests importados son los de los parches, salvo los nombres, el formato y el lint. La segunda ronda, sobre las correcciones, salió en verde: con el reloj pausado, toda la E/S del test pasa por `spawn_blocking` o es async en el proceso, así que Tokio nunca adelanta la hora, y ni el primer heartbeat ni los plazos de la escritura pueden vencer durante el test.
 - **Desvíos respecto de lo planeado:** ninguno; el plan dejaba la elección de los tests al dueño del proyecto.
 
-### Lote 3 · Los documentos y el traspaso a la Fase 5 · ⬜
+### Lote 3 · Los documentos y el traspaso a la Fase 5 · ✅ Hecho (28 de Diciembre de 2026)
 **Objetivo:** lo de DC57, y el cierre de la fase.
 
 **Qué se hace:** `ARCHITECTURE.md` (§11 con su mapa, §9.2); `INVARIANTES.md` (el estado final del SDK, una versión nueva y §1.4 con el cierre de la fase); `ROADMAP.md`; `README.md`; el plan de la fase (§9, el traspaso; §4, la fila de 4.7; su *Estado* y §8); este plan, como cerrado.
@@ -242,6 +242,20 @@ Las de la fase que implementa esta sub-fase: DC3 (la revisión de cierre del del
 **La revisión de delta** de un lote de documentos mira si cada enunciado nuevo es verdad en el código (el mapa de §11, el estado de cada invariante, lo que dice el README de cómo empezar).
 
 **Entrega:** `docs: the documents of the close of Fase 4 and the handoff to Fase 5; Fase 4 closes (Fase 4.7, Lote 3)`.
+
+**Hecho** (28 de Diciembre de 2026).
+- **Qué entró.** Solo documentos.
+  - **`ARCHITECTURE.md`:** en §11, después de su introducción (que ahora nombra 4.6 y 4.7), *The layers, bottom up*: las ocho capas del cliente (el storage, el núcleo, el transporte, el worker, la fachada, el despachador, el runtime del navegador y el paquete), qué hace cada una, dónde vive y en qué apartado de §11 está su detalle, y cuáles usa una aplicación nativa y cuáles una página. En §9.2, `packages/zemdb` y `tools/` (`browser` y `perf`).
+  - **`INVARIANTES.md`, versión 89:** la fila de cada invariante del cliente (INV-K1 a K18) en el resumen de §3, compactada a su estado al cerrar la fase (✅ en todas), con lo que la sostiene por sub-fase y sus límites (los *Límite aceptado* de K2 y K5, con el punto 17 del backlog; los riesgos aceptados de §4 para K12, K13 y K15; lo medido de K7 en macOS y Windows). El detalle por lote y las corridas de la CI quedan en los planes de las sub-fases y en la versión 88. La introducción del resumen suma el cierre de la fase.
+  - **`ROADMAP.md`:** la Fase 4 como completada, con el enlace a la revisión de cierre; *Lo que sigue*, la Fase 5; y §2, con el traspaso.
+  - **`README.md`:** la fila de la Fase 4 (decía *Planned*), el workspace con `packages/` y `tools/`, y *Using the Client SDK*: la fachada y el ejemplo nativo, el paquete de JavaScript y los tokens.
+  - **El plan de la fase:** §9, *Traspaso a la Fase 5* (lo que hay, lo que la Fase 5 agrega encima y lo que queda abierto); la fila de 4.7 a ✅; su *Estado*, como completada; y su §8.
+  - **Este plan,** como cerrado.
+- **La revisión de delta,** de contexto fresco y solo lectura, que contrastó cada enunciado nuevo con el código: no salió en verde en su primera ronda, con dos ajustes y menores, todos corregidos:
+  - **Ajustes:** el mapa de §11 decía que cada capa usa solo las de abajo, y no es así (el núcleo arranca el worker, que usa partes internas del núcleo; el runtime del cliente, `rt`, es de todas las capas, y lo del navegador es `rt::browser`; el lock del directorio lo toma `metadata.rs`): ahora dice que el orden es el que ve una aplicación, no uno estricto de dependencias. La introducción de §3.11 de `INVARIANTES.md` todavía decía que lo de 4.6 seguía 🆕.
+  - **Menores:** en el resumen de `INVARIANTES.md`, K4 atribuía a 4.5 una app de referencia en el navegador (era la suite `converge`); K6 perdía el evento `ops` y el navegador; K8, las pestañas; K12, el texto descifrado (4.4); K18 sumaba la restauración del paquete, que ninguna revisión de cierre auditó para K18, y se sacó. En el README, el paquete no explica cómo usarlo con Vite (lo muestra su app de referencia), y Safari no corre en la CI. La fecha del `ROADMAP.md`. Y `ranking-back`, solo en Chromium, en §9 del plan de la fase.
+  - Lo demás lo verificó contra el repo: los tipos, módulos y apartados del mapa; los límites de cada fila de las K; el ejemplo, `generate_client_token`, los requisitos del armado del paquete y el ancla del README; y cada artefacto de §9 del plan de la fase.
+  - **La segunda ronda,** sobre las correcciones, salió en verde.
 
 ---
 
@@ -255,6 +269,6 @@ La de DC56: tres revisores de contexto fresco y solo lectura (la réplica y el s
 
 ## 4. Seguimiento
 
-**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): en Windows, el primer handshake de un proceso con cada certificado cuyo OCSP y CRL no responden bloquea su hilo de 5 a 7,5 s, sin que lo corte el plazo de conexión, y abre la conexión; macOS no va a la red. INV-K7 se sostiene (salida (a) de DC55): no hay Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el 28 de Diciembre de 2026: en verde, con tres revisores, sin rupturas ni Bajos de código, y tres Bajos de documentos, corregidos. El Lote 2b, hecho el mismo día: los tests de la revisión, en la suite (INV-E3 pasa a ✅), y el test intermitente del backlog, arreglado. Sigue el Lote 3, los documentos y el traspaso a la Fase 5.
+**Avance:** el Lote 0 (este plan), escrito el 20 de Diciembre de 2026. DC55 a DC57, adoptadas por el dueño del proyecto el 28 de Diciembre de 2026, sin cambios. El paso S1, hecho el 28 de Diciembre de 2026 (§1.2): en Windows, el primer handshake de un proceso con cada certificado cuyo OCSP y CRL no responden bloquea su hilo de 5 a 7,5 s, sin que lo corte el plazo de conexión, y abre la conexión; macOS no va a la red. INV-K7 se sostiene (salida (a) de DC55): no hay Lote 1. El Lote 2, la revisión de cierre de la fase, hecho el 28 de Diciembre de 2026: en verde, con tres revisores, sin rupturas ni Bajos de código, y tres Bajos de documentos, corregidos. El Lote 2b, hecho el mismo día: los tests de la revisión, en la suite (INV-E3 pasa a ✅), y el test intermitente del backlog, arreglado. El Lote 3, hecho el mismo día: los documentos del cierre y el traspaso a la Fase 5; con él cierran 4.7 y la Fase 4.
 
 **Backlog abierto por 4.7:** el punto 21 de `ROADMAP.md` §3 (las observaciones de la revisión de cierre). El punto 20, que estaba abierto, lo cerró el Lote 2b.
