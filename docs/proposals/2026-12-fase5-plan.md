@@ -2,7 +2,7 @@
 
 **Fecha:** 29 de Diciembre de 2026
 **Tipo:** Plan de fase que baja directamente a lotes, sin sub-fases, como el de la Fase 3.12 (DE1). Documento vivo: decisiones, lotes y seguimiento.
-**Estado:** En curso desde el 29 de Diciembre de 2026: el Lote 0 (este plan), cerrado. Sus decisiones, DE1 a DE9 (§3), las adoptó el dueño del proyecto el mismo día; DE3, sujeta al paso S1.
+**Estado:** En curso desde el 29 de Diciembre de 2026: el Lote 0 (este plan), cerrado. Sus decisiones, DE1 a DE9 (§3), las adoptó el dueño del proyecto el mismo día. El paso S1, hecho el mismo día (§4): DE3 queda como está, con Caddy.
 **Parte de:** el traspaso de la Fase 4 (§9 de su [plan](2026-10-fase4-plan.md)) y lo que espera de esta fase `ROADMAP.md` §2.
 **Contrato:** [`docs/INVARIANTES.md`](../INVARIANTES.md) y [`ARCHITECTURE.md`](../../ARCHITECTURE.md). Reglas de código: [`GEMINI.md`](../../GEMINI.md). **Metodología:** [`docs/METODOLOGIA.md`](../METODOLOGIA.md).
 
@@ -63,7 +63,7 @@ Prefijo **DE**.
 |---|---|---|---|
 | **DE1** | Un solo plan que baja a lotes, sin sub-fases | — | Adoptada |
 | **DE2** | El arnés, en un workspace propio: `tools/e2e/` | 1 | Adoptada |
-| **DE3** | El proxy TLS es Caddy, con la configuración del `README.md` | S1, 1 | Adoptada, sujeta al paso S1 |
+| **DE3** | El proxy TLS es Caddy, con la configuración del `README.md` | S1, 1 | Adoptada; el paso S1 la confirma |
 | **DE4** | Las particiones, con un proxy TCP propio a los dos lados del TLS | 2 | Adoptada |
 | **DE5** | Cada cliente nativo es un proceso, y se mata con `SIGKILL` | 3 | Adoptada |
 | **DE6** | Qué se verifica: el registro de cada escritura, el oráculo sobre el log y la convergencia | 3 | Adoptada |
@@ -81,7 +81,7 @@ Un workspace fuera del de la raíz (`exclude`), con su `Cargo.lock`, como `tools
 ### DE3 · El proxy TLS es Caddy
 - **Por qué.** Es el que documenta el `README.md`, así que las pruebas verifican también esa receta: que el evento SSE no quede retenido en un buffer, que `keepalive 5s` evite los 502, y que una respuesta de 16 MiB pase.
 - **Cómo.** Un binario de versión fija y con su hash verificado en la CI, un `Caddyfile` del arnés con una CA de prueba, y un solo origen para la página y el servidor (§1).
-- **Alternativa descartada:** un terminador propio con `tokio-rustls`. No necesita instalar nada, pero prueba nuestro proxy y no el que va a usar alguien. Queda como plan B si el paso S1 falla.
+- **Alternativa descartada:** un terminador propio con `tokio-rustls`. No necesita instalar nada, pero prueba nuestro proxy y no el que va a usar alguien. Era el plan B si el paso S1 fallaba, y no hizo falta.
 
 ### DE4 · Las particiones, con un proxy TCP propio
 Una pieza chica en Rust, sin conocer el protocolo, que reenvía bytes y recibe órdenes del test. Va en dos lugares: entre cada cliente y Caddy (cae la red de un dispositivo) y entre Caddy y el servidor (el proxy sigue vivo y contesta 502). Fallas:
@@ -130,7 +130,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | Lote | Qué | Depende de | Estado |
 |---|---|---|---|
 | 0 | Este plan, con DE1 a DE9 | — | ✅ |
-| S1 | Spike: Caddy con el SSE, los dos navegadores y la CA de prueba | DE3 | ⏳ |
+| S1 | Spike: Caddy con el SSE, los dos navegadores y la CA de prueba | DE3 | ✅ |
 | 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ⏳ |
 | 2 | El proxy de las particiones | 1, DE4 | ⏳ |
 | 3 | El cliente como proceso, el registro de escrituras y el oráculo | 1, DE5, DE6 | ⏳ |
@@ -151,6 +151,36 @@ El código no se mergea (`docs/METODOLOGIA.md` §3). Preguntas, en Linux:
 5. ¿Pasa por el proxy un frame de `MAX_FRAME_SIZE` exacto, de ida y de vuelta?
 
 **Salida:** DE3 queda como está o pasa al plan B.
+
+**Hecho** (29 de Diciembre de 2026). **DE3 queda como está:** las cinco respuestas son favorables.
+
+*Entorno:* Linux x86_64 (Ubuntu 24.04, 4 núcleos), Rust 1.100.1, el binario de `zemdb-server` de `7ec7a7e` en debug, Caddy 2.11.9 (el binario de su release, tomado de la imagen oficial de Docker), y el Chromium 159 y el Firefox 155 de Playwright 1.63.0. El bloque del sitio es el del `README.md`, con otro nombre y otro puerto, y la CA es la interna de Caddy. Todo en una máquina, por sockets locales.
+
+1. **El SSE no queda retenido.** Un commit por vez, y el siguiente recién cuando el evento anterior llegó a los tres streams, así que nada empuja a un evento retenido. Del commit al evento, en ms:
+
+   | Evento | n | Directo, HTTP/1.1 | Caddy, HTTP/1.1 | Caddy, HTTP/2 |
+   |---|---|---|---|---|
+   | `ops`, texto de 100 B: p50 / máx. | 300 | 2,00 / 4,56 | 2,12 / 34,85 | 2,15 / 4,40 |
+   | `ops`, texto de 3 KiB: p50 / máx. | 100 | 2,33 / 3,43 | 2,43 / 4,10 | 2,50 / 3,78 |
+   | `head_advanced`, texto de 40 KiB: p50 / máx. | 50 | 2,48 / 4,18 | 2,55 / 4,31 | 2,61 / 4,12 |
+   | `ops`, después de 17 s de silencio: máx. | 2 | 5,73 | 5,85 | 5,69 |
+
+   El `: open` del comienzo llega con los headers. El máximo de 34,85 ms es un solo caso en 300 (el p99 es 4,09) y no se investigó.
+2. **Lo que ve el cliente depende de cómo muere el servidor.** Los streams ven lo mismo por HTTP/1.1 y por HTTP/2:
+   - **`SIGKILL`:** cada stream termina con un error a los 2 o 3 ms, no con un fin limpio. El commit en vuelo recibe un **502 con el cuerpo vacío**, y también todo pedido mientras el servidor no está. Una respuesta de 12 MiB cortada a la mitad da un error: nunca parece completa.
+   - **`SIGTERM`:** cada stream termina limpio, en unos 4 ms.
+   - **Congelado (`SIGSTOP`):** el stream sigue abierto y mudo (20 s medidos), y el pedido espera hasta que lo corta `idle_timeout`.
+   - **De vuelta:** en 30 muertes y arranques seguidos, el primer registro y el primer commit después de cada uno salieron bien, sin un 502. Una escritura del SDK hecha con el servidor caído salió bien al volver, y otro cliente en `live` la tuvo a los 503 ms.
+3. **`SSL_CERT_FILE` alcanza,** para los pedidos y para el stream, sin tocar el almacén del sistema. Los controles fallan como tienen que fallar: sin la variable, o con otra CA, `UnknownIssuer`; con un archivo que no existe, el transporte no arranca (`Config`). `SSL_CERT_DIR` también sirve.
+4. **`ignoreHTTPSErrors` alcanza en los dos navegadores,** en `localhost` y en otro nombre (`app.zemdb.test`): contexto seguro, y en un Worker dedicado, `fetch` por HTTP/2, OPFS con acceso síncrono, Web Locks, WebCrypto y WebAssembly. Sin la opción, los dos rechazan la página. Con el paquete real y el binario detrás de Caddy pasan los casos `open`, `api`, `watch` y `react`; y con el router de `tools/browser` detrás de Caddy, los escenarios de la app con clientes nativos (`standings`, `watch` y `snapshot`). No hace falta instalar la CA en el perfil.
+5. **Pasa un frame de `MAX_FRAME_SIZE` exacto.** De ida, por HTTP/1.1 y HTTP/2, con `Content-Length` y sin él, el servidor lo lee y lo decodifica (lo rechaza después, porque su registro no entra en el log), y uno con un byte más recibe 413 con su frame de error. De vuelta, la respuesta real más grande que se logró, de 194 bytes menos, llega igual a la directa; el tamaño exacto se midió con un servidor de prueba detrás de la misma receta, y el `HttpTransport` lo acepta y rechaza el de un byte más.
+
+*Para los lotes que siguen:*
+- **Lote 1:** Caddy escucha entre 16 y 28 ms antes de tener su certificado, y mientras tanto el handshake falla: se lo espera con un pedido, no con una conexión TCP. Su CA interna (`local_certs`, `skip_install_trust` y un `storage` propio) evita generar certificados. Los procesos y los navegadores no tienen que heredar el proxy del entorno. El sha512 de `caddy_2.11.9_linux_amd64.tar.gz`, el que verifica la imagen oficial, es `0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75`.
+- **Lote 4:** un cliente que se registró justo antes de un `SIGKILL` puede tener que registrarse otra vez (`ZEMDB_ROSTER_PERSIST_SECS`, ya documentado); el SDK lo hace solo.
+- **Lotes 4 y 5:** cortar la red entre Caddy y el servidor no deja a un cliente `Offline`; para eso hay que cortarla entre el cliente y Caddy. Por eso, detrás de Caddy, `offline` y `reload` de la app en TypeScript no pasaron con el corte de `tools/browser` (corridos en Firefox).
+
+*Una observación, para decidir (DE9).* Con el servidor caído y Caddy vivo, el SDK toma el 502 vacío como una respuesta: `WorkerStatus::connected` queda en `Some(true)`, y una escritura no termina `Offline` en el momento, sino después de `write_timeout` (30 s por defecto), como `OutcomeUnknown` si llegó a mandarse. Con Caddy caído, la misma escritura terminó `Offline` en 0,15 ms. No rompe INV-K2 (el 502 cuenta como un intento incierto) ni INV-K17 (el worker sigue y se recupera). `ARCHITECTURE.md` §11, *Offline*, habla de un pedido que «got no reply» y no dice qué pasa con una respuesta que no es un frame. Severidad propuesta: Baja, preexistente. La ejercita el escenario 6 del Lote 4.
 
 ### Lote 1 · El arnés
 **Qué se hace:** compilar y arrancar el binario en un puerto libre, esperarlo, apagarlo, matarlo y arrancarlo otra vez sobre el mismo `data_dir`; Caddy igual; el backend que crea esquemas y salas por el Control Plane y emite tokens; el job `E2E` con sus artefactos.
@@ -215,4 +245,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. **Lo que sigue:** el paso S1.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. **Lo que sigue:** el Lote 1.
