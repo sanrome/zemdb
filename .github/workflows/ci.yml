@@ -181,6 +181,47 @@ jobs:
       - run: node test/run.mjs
       - run: node test/run.mjs --browser firefox
 
+  e2e:
+    name: E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tools/e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tools/e2e
+      # The harness only: with --all it would also check the crates of the root, as the job fmt.
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - name: Install Caddy
+        env:
+          VERSION: 2.11.9
+          SHA512: 0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/caddy.tar.gz" "https://github.com/caddyserver/caddy/releases/download/v$VERSION/caddy_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA512  $RUNNER_TEMP/caddy.tar.gz" | sha512sum --check --strict
+          tar -xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP" caddy
+          echo "CADDY_BIN=$RUNNER_TEMP/caddy" >> "$GITHUB_ENV"
+      # The binary that the tests deploy.
+      - run: cargo build -p zemdb-server
+        working-directory: .
+      - run: cargo test --no-fail-fast
+      # The logs and the data of the servers of the tests that failed, or of a job that hung.
+      - uses: actions/upload-artifact@v4
+        if: failure() || cancelled()
+        with:
+          name: e2e
+          path: tools/e2e/target/e2e
+          if-no-files-found: ignore
+
   docs:
     name: Docs
     runs-on: ubuntu-latest

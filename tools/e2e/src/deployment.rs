@@ -1,0 +1,218 @@
+//! The deployment of a test: a server and its proxy, on ports and in a directory of their own.
+
+use crate::process::{command, Process, DEADLINE};
+use crate::Result;
+use reqwest::{Certificate, Client};
+use std::ffi::OsString;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// The secret of the client tokens. The server only listens on `127.0.0.1`, for the tests.
+const AUTH_SECRET: &str = "end-to-end tests of zemdb: client tokens";
+/// The secret of the Control Plane.
+pub const ADMIN_SECRET: &str = "end-to-end tests of zemdb: control plane";
+
+/// The directory of the harness.
+const HERE: &str = env!("CARGO_MANIFEST_DIR");
+
+/// The ports of the tests: below those that the systems give to outgoing connections, so that no
+/// connection takes the port of a server while it is down.
+const PORTS: std::ops::Range<u32> = 20_000..32_000;
+
+/// The binary of `zemdb-server` behind Caddy, with TLS from a CA of its own.
+///
+/// [`finish`](Self::finish) ends a test that passes. Dropped before, as a test that fails does,
+/// it kills both processes, and leaves its directory, with their logs and the data of the server.
+#[derive(Debug)]
+pub struct Deployment {
+    pub server: Process,
+    pub caddy: Process,
+    /// The settings of the server that the test chose, also when it starts again.
+    settings: Vec<(OsString, OsString)>,
+    site: Site,
+}
+
+/// The directory and the ports of a deployment, which its processes keep when they start again.
+#[derive(Debug)]
+struct Site {
+    dir: PathBuf,
+    server_port: u16,
+    port: u16,
+    /// How many processes started, which number their logs.
+    started: AtomicU32,
+}
+
+impl Deployment {
+    /// Starts a server, with `settings` in its environment, and its proxy, and waits until the
+    /// proxy answers. `name` names its directory, `target/e2e/<name>-<pid>-<n>`.
+    pub async fn start(name: &str, settings: &[(&str, &str)]) -> Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = format!("target/e2e/{name}-{}-{n}", std::process::id());
+        let site = Site {
+            dir: Path::new(HERE).join(dir),
+            server_port: free_port()?,
+            port: free_port()?,
+            started: AtomicU32::new(0),
+        };
+        std::fs::create_dir_all(&site.dir)?;
+        let settings: Vec<_> = (settings.iter())
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+        Ok(Self {
+            server: site.start_server(&settings).await?,
+            caddy: site.start_caddy().await?,
+            settings,
+            site,
+        })
+    }
+
+    /// The directory with the logs and the data of the server.
+    pub fn dir(&self) -> &Path {
+        &self.site.dir
+    }
+
+    /// The URL of the server for the clients, that of the proxy.
+    pub fn url(&self) -> String {
+        self.site.url()
+    }
+
+    /// An HTTP client that trusts the CA of the proxy.
+    pub fn client(&self) -> Result<Client> {
+        self.site.client()
+    }
+
+    /// Starts the server again, once it was killed or stopped, on the same data and port.
+    pub async fn start_server(&mut self) -> Result<()> {
+        if self.server.running().is_ok() {
+            return Err("The server still runs".into());
+        }
+        self.server = self.site.start_server(&self.settings).await?;
+        Ok(())
+    }
+
+    /// Starts the proxy again, once it was killed or stopped, with the same CA and port.
+    pub async fn start_caddy(&mut self) -> Result<()> {
+        if self.caddy.running().is_ok() {
+            return Err("The proxy still runs".into());
+        }
+        self.caddy = self.site.start_caddy().await?;
+        Ok(())
+    }
+
+    /// Starts `program`, a client, with the URL of the server as its argument, and the secrets of
+    /// the server and the CA of the proxy in its environment.
+    pub fn client_process(&self, program: &str) -> Result<Process> {
+        let mut command = command(program);
+        command.arg(self.url()).env("SSL_CERT_FILE", self.site.ca());
+        with_secrets(&mut command);
+        self.site.process("client", command)
+    }
+
+    /// Ends a test that passes: stops the proxy and the server, which have to run and to end with
+    /// success and without a panic, and deletes the directory.
+    pub async fn finish(mut self) -> Result<()> {
+        self.caddy.stop().await?;
+        self.server.stop().await?;
+        std::fs::remove_dir_all(&self.site.dir)?;
+        Ok(())
+    }
+}
+
+impl Site {
+    fn url(&self) -> String {
+        format!("https://localhost:{}", self.port)
+    }
+
+    /// The certificate of the CA of the proxy, in its directory.
+    fn ca(&self) -> PathBuf {
+        self.dir.join("caddy/pki/authorities/local/root.crt")
+    }
+
+    fn client(&self) -> Result<Client> {
+        let ca = Certificate::from_pem(&std::fs::read(self.ca())?)?;
+        let client = Client::builder()
+            .no_proxy()
+            .tls_certs_only([ca])
+            .timeout(DEADLINE);
+        Ok(client.build()?)
+    }
+
+    fn process(&self, name: &str, command: std::process::Command) -> Result<Process> {
+        let n = self.started.fetch_add(1, Ordering::Relaxed) + 1;
+        Process::start(name, command, self.dir.join(format!("{n}-{name}.log")))
+    }
+
+    async fn start_server(&self, settings: &[(OsString, OsString)]) -> Result<Process> {
+        let built = Path::new(HERE).join("../../target/debug/zemdb-server");
+        let mut command = command(binary("ZEMDB_SERVER_BIN", built));
+        with_secrets(&mut command);
+        command
+            .env("ZEMDB_HOST", "127.0.0.1")
+            .env("ZEMDB_PORT", self.server_port.to_string())
+            .env("ZEMDB_DATA_DIR", self.dir.join("data"))
+            .env("RUST_LOG", "info")
+            .envs(settings.iter().map(|(name, value)| (name, value)));
+        let mut server = self.process("server", command)?;
+        // Its own line, and not that the port answers: another process could have it.
+        let line = format!("listening on http://127.0.0.1:{}", self.server_port);
+        let log = server.log_path();
+        let listens = || {
+            let log = std::fs::read_to_string(&log);
+            let listens = log.is_ok_and(|log| log.contains(&line));
+            async move { listens }
+        };
+        server.until("it listens", listens).await?;
+        Ok(server)
+    }
+
+    async fn start_caddy(&self) -> Result<Process> {
+        let mut command = command(binary("CADDY_BIN", "caddy".into()));
+        command
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(Path::new(HERE).join("Caddyfile"))
+            // Where it keeps what does not go in its `storage`.
+            .env("HOME", &self.dir)
+            .env("E2E_CADDY_DIR", self.dir.join("caddy"))
+            .env("E2E_PORT", self.port.to_string())
+            .env("E2E_SERVER_PORT", self.server_port.to_string());
+        let mut caddy = self.process("caddy", command)?;
+        // It listens before it has its certificate, so only an answer over TLS says it is ready.
+        let answers = || async {
+            match self.client() {
+                Ok(client) => client.get(self.url()).send().await.is_ok(),
+                Err(_) => false,
+            }
+        };
+        caddy.until("it answers", answers).await?;
+        Ok(caddy)
+    }
+}
+
+/// The binary that the variable `name` gives, or `default`.
+fn binary(name: &str, default: PathBuf) -> PathBuf {
+    std::env::var_os(name).map_or(default, PathBuf::from)
+}
+
+fn with_secrets(command: &mut std::process::Command) {
+    command
+        .env("ZEMDB_AUTH_SECRET", AUTH_SECRET)
+        .env("ZEMDB_ADMIN_SECRET", ADMIN_SECRET);
+}
+
+/// A port that nothing listens on, which this process gives once. Two runs of the tests at once
+/// start at different ones.
+fn free_port() -> Result<u16> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let ports = PORTS.end - PORTS.start;
+    for _ in 0..ports {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = PORTS.start + (std::process::id().wrapping_mul(97).wrapping_add(n)) % ports;
+        let port = u16::try_from(port)?;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err("No free port for the tests".into())
+}

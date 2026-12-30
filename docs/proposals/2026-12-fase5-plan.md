@@ -131,7 +131,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 |---|---|---|---|
 | 0 | Este plan, con DE1 a DE9 | — | ✅ |
 | S1 | Spike: Caddy con el SSE, los dos navegadores y la CA de prueba | DE3 | ✅ |
-| 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ⏳ |
+| 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ✅ |
 | 2 | El proxy de las particiones | 1, DE4 | ⏳ |
 | 3 | El cliente como proceso, el registro de escrituras y el oráculo | 1, DE5, DE6 | ⏳ |
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ⏳ |
@@ -187,6 +187,32 @@ El código no se mergea (`docs/METODOLOGIA.md` §3). Preguntas, en Linux:
 **Escenario:** el de *mismas posiciones* de la app de referencia, a través de Caddy.
 **La app de referencia:** hoy su `Server` corre en proceso y lee del estado interno del servidor. Necesita poder apuntar a uno externo sin perder su forma actual, que la suite del cliente usa.
 **Tests exigidos:** un servidor que no arranca o que sale con error hace fallar la prueba y lo dice; ningún proceso queda vivo después de una prueba que falla.
+
+**Hecho** (29 de Diciembre de 2026).
+
+*Qué hay.* `tools/e2e/`, con su `README.md`: `Process` (un proceso con su registro en un archivo, que muere con la prueba) y `Deployment` (el binario y Caddy, en puertos y un directorio propios, que se matan, se apagan y se vuelven a arrancar sobre los mismos datos). La app de referencia corre en un proceso propio (`src/bin/ranking.rs`), con la CA de Caddy en `SSL_CERT_FILE`. En la app, `Site` es dónde está el servidor y con qué secretos: `Server` tiene uno, y todo lo que no lee el estado interno lo recibe a él. El backend es el de la app, sin cambios. El job `E2E` corre fmt, clippy y los tests, con Caddy 2.11.9 y su sha512, y sube los registros y los `data_dir` si algo falla.
+
+*Tests agregados:* 8 de `Process`, 8 de `Deployment` y 2 del escenario. Los primeros 15 se vieron fallar contra un esqueleto que arranca los procesos y no comprueba nada (14 de 15; el escenario mismo pasa, porque el sistema anda); los que agregó la revisión, con su mutación.
+
+*Mutaciones:* 20 del arnés y del escenario, una por vez, cada una detectada, con un control sin mutar en verde. Y dos del sistema: un servidor que no entrega los eventos de la sala, y Caddy reteniendo las respuestas (`response_buffers`).
+
+*Lo que encontró la mutación del sistema.* Con la configuración de la app, el escenario **pasaba** con las dos roturas: sus dispositivos se ponen al día con un heartbeat cada 200 ms y no abren el stream de eventos. En `tools/e2e` corren en `Live`, y además una escritura tiene que llegar a un stream de eventos crudo, donde ningún heartbeat la suple. Con esa comprobación las dos roturas fallan siempre, también con el heartbeat de 200 ms. **Para los Lotes 3 a 7:** un heartbeat esconde un evento perdido o retenido, y alargarlo no alcanza, porque el primero sale en un momento al azar entre cero y el intervalo.
+
+*La revisión de delta* no encontró nada Alto. Encontró que alargar el heartbeat, el primer arreglo de lo anterior, solo detectaba las roturas a veces. También que el plazo no cortaba una condición colgada, que los procesos heredaban los `ZEMDB_*` del entorno, y que la CI no subía los artefactos de un job cortado por tiempo. Todo corregido.
+
+*Interacciones revisadas:*
+- **La suite de la app en proceso** (`ranking_app_tests.rs`) y el ejemplo: sin cambios en sus tests ni en su configuración, en verde.
+- **`Network`, el frente que corta,** ahora conserva el nombre de la URL y solo cambia el puerto: el TLS lo atraviesa. El nombre tiene que ser de esta máquina, como `localhost`. Lo ejercita el escenario; el corte, `offline`, en proceso.
+- **`server.lock`:** un servidor que se mata y se arranca otra vez sobre su `data_dir` lo toma; arrancar uno mientras el otro corre es un error del arnés.
+- **El apagado ordenado:** `finish` exige que Caddy y el servidor sigan vivos y terminen con éxito y sin un pánico en su registro.
+- **El entorno:** los procesos arrancan sin él, salvo `PATH`, `TMPDIR` y `RUST_BACKTRACE`.
+- **La CA por plataforma:** `SSL_CERT_FILE` solo sirve en Linux; en macOS y Windows van sin TLS, como dice DE8.
+- **El workspace de la raíz:** `tools/e2e` está en su `exclude`; sus chequeos son los del job `E2E`.
+
+*Desvíos:*
+- El arnés no compila el servidor: usa el binario ya compilado, como dice DE2, y la CI lo compila antes.
+- Los puertos salen de un rango fuera del que el sistema da a las conexiones salientes, y no del puerto 0: así ninguna conexión ocupa el de un servidor mientras está caído.
+- No hay semilla que imprimir: nada de este lote es al azar.
 
 ### Lote 2 · El proxy de las particiones
 **Tests exigidos:** uno por cada falla de DE4, contra un servidor de eco; curar la red después de cada una; una conexión enmudecida no retiene memoria sin tope en el proxy.
@@ -245,4 +271,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. **Lo que sigue:** el Lote 1.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, está hecho. **Lo que sigue:** el Lote 2.

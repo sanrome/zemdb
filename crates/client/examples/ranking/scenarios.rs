@@ -61,13 +61,13 @@ struct Member {
 impl Member {
     /// A new device of `person` in `room_id`, whose worker catches the replica up with each
     /// heartbeat.
-    async fn open(server: &Server, room_id: &RoomId, person: &str) -> Result<Self> {
+    async fn open(server: &Site, room_id: &RoomId, person: &str) -> Result<Self> {
         Self::with(server, room_id, person, |_| {}).await
     }
 
     /// A new device of `person` in `room_id` that catches up only when its app asks it to, or
     /// writes.
-    async fn manual(server: &Server, room_id: &RoomId, person: &str) -> Result<Self> {
+    async fn manual(server: &Site, room_id: &RoomId, person: &str) -> Result<Self> {
         let manual = |config: &mut ClientConfig| config.freshness = Freshness::Manual;
         Self::with(server, room_id, person, manual).await
     }
@@ -75,7 +75,7 @@ impl Member {
     /// A new device of `person` in `room_id`, with the configuration of a device that `change`
     /// changes.
     async fn with(
-        server: &Server,
+        server: &Site,
         room_id: &RoomId,
         person: &str,
         change: impl FnOnce(&mut ClientConfig),
@@ -108,10 +108,15 @@ impl Member {
 /// `retention` says.
 async fn friends(retention: Retention) -> Result<(Server, RoomId)> {
     let server = Server::start().await?;
+    let room_id = provision(&server, retention).await?;
+    Ok((server, room_id))
+}
+
+/// Registers the schema of the app in `server`, and creates the room of the friends.
+async fn provision(server: &Site, retention: Retention) -> Result<RoomId> {
     let backend = server.backend();
     backend.register_schema().await?;
-    let room_id = backend.create_room("friends", retention).await?;
-    Ok((server, room_id))
+    backend.create_room("friends", retention).await
 }
 
 /// A wait for something that the workers do on their own, of at most 30 s.
@@ -178,11 +183,17 @@ fn foreign_key(constraint: &str) -> Violation {
 
 /// Several members vote in a round, and the workers bring every replica to the same standings.
 pub async fn same_standings() -> Result<()> {
-    let (server, room_id) = friends(Retention::Default).await?;
-    let ana = Member::open(&server, &room_id, "ana").await?;
-    let bob = Member::open(&server, &room_id, "bob").await?;
-    let carla = Member::open(&server, &room_id, "carla").await?;
-    let dani = Member::open(&server, &room_id, "dani").await?;
+    same_standings_at(&*Server::start().await?, |_| {}).await
+}
+
+/// [`same_standings`] against `server`, which does not have the room of the friends yet, with the
+/// configuration of the devices that `change` changes.
+pub async fn same_standings_at(server: &Site, change: fn(&mut ClientConfig)) -> Result<()> {
+    let room_id = provision(server, Retention::Default).await?;
+    let ana = Member::with(server, &room_id, "ana", change).await?;
+    let bob = Member::with(server, &room_id, "bob", change).await?;
+    let carla = Member::with(server, &room_id, "carla", change).await?;
+    let dani = Member::with(server, &room_id, "dani", change).await?;
     let ranking = create_ranking(&ana.room, "The Thursday barbecue").await?;
     ana.join(ranking, "Ana").await?;
     bob.join(ranking, "Bob").await?;
@@ -194,7 +205,7 @@ pub async fn same_standings() -> Result<()> {
     carla.vote(ranking, round, "bob").await?;
     dani.vote(ranking, round, "bob").await?;
 
-    // Without asking: each worker catches its replica up with the heartbeats.
+    // Without asking: each worker catches its replica up, by default with the heartbeats.
     let expected = standings_of([("bob", 3), ("carla", 1)]);
     reach(&[&ana, &bob, &carla, &dani], ranking, &expected).await?;
     println!("  every replica: {expected:?}");

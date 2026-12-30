@@ -1,0 +1,18 @@
+# The proxy of the tests: the site of the README of the repository, on a local port and with a
+# certificate of a CA that Caddy makes in its own directory, without touching the store of the system.
+{
+	admin off
+	auto_https disable_redirects
+	local_certs
+	skip_install_trust
+	storage file_system {$E2E_CADDY_DIR}
+}
+
+https://localhost:{$E2E_PORT} {
+	bind 127.0.0.1
+	reverse_proxy 127.0.0.1:{$E2E_SERVER_PORT} {
+		transport http {
+			keepalive 5s
+		}
+	}
+}

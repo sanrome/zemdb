@@ -1,18 +1,18 @@
 //! The ranking by votes, the reference app: friends share rankings, open rounds in them, and in
 //! each round each member votes for another, and each vote is a point.
 //!
-//! Here are its schema; the server it runs against, in process on a local socket; its backend,
-//! which provisions the rooms and issues the tokens; the key with which the members encrypt the
-//! notes of the rounds; the devices of the members, each a client of the facade over a replica on
-//! disk, which reaches the server through a network that can be cut; and what the app does, over
-//! the facade.
+//! Here are its schema; the server it runs against, in process on a local socket or elsewhere; its
+//! backend, which provisions the rooms and issues the tokens; the key with which the members
+//! encrypt the notes of the rounds; the devices of the members, each a client of the facade over a
+//! replica on disk, which reaches the server through a network that can be cut; and what the app
+//! does, over the facade.
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use reqwest::header::CONTENT_TYPE;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -102,6 +102,42 @@ pub fn schema() -> Schema {
 // ---------------------------------------------------------------------------------------------
 // The server and the backend
 
+/// Where the app reaches a ZemDB server, and the secrets that its backend shares with it: that of
+/// a [`Server`] in process, or of one that runs elsewhere, also behind a proxy with TLS.
+pub struct Site {
+    url: reqwest::Url,
+    auth_secret: Arc<str>,
+    admin_secret: Arc<str>,
+}
+
+impl Site {
+    /// The server at `url`, `http://` or `https://`, with its secrets. The [`Network`] of a device
+    /// listens on this machine under the name of the URL, so it has to be one of this machine, such
+    /// as `localhost`.
+    pub fn new(url: &str, auth_secret: &str, admin_secret: &str) -> Result<Self> {
+        Ok(Self {
+            url: reqwest::Url::parse(url)?,
+            auth_secret: auth_secret.into(),
+            admin_secret: admin_secret.into(),
+        })
+    }
+
+    /// The URL of the server.
+    pub fn url(&self) -> String {
+        self.url.as_str().trim_end_matches('/').to_string()
+    }
+
+    /// The backend of the app, which knows the secrets of the server.
+    pub fn backend(&self) -> Backend {
+        Backend {
+            url: self.url(),
+            auth_secret: Arc::clone(&self.auth_secret),
+            admin_secret: Arc::clone(&self.admin_secret),
+            http: reqwest::Client::new(),
+        }
+    }
+}
+
 /// The ZemDB server, in process, with the pieces that its binary builds and its default
 /// configuration, on a socket of `127.0.0.1` with a port that the system chooses, and with its
 /// data in a temporary directory, without the lock of the binary on it.
@@ -110,7 +146,7 @@ pub fn schema() -> Schema {
 /// to stop: the example drops it once done with it, and its runtime then stops its tasks. An
 /// error that stops it is printed.
 pub struct Server {
-    addr: SocketAddr,
+    site: Site,
     state: AppState,
     _stop: oneshot::Sender<()>,
     _dir: TempDir,
@@ -143,9 +179,10 @@ impl Server {
             Arc::clone(&relay),
             IoThreads::new(config.io_threads),
         ));
-        let state = AppState::new(config, registry, manager, relay);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let site = Site::new(&url, &config.auth_secret, &config.admin_secret)?;
+        let state = AppState::new(config, registry, manager, relay);
         let (stop, stopped) = oneshot::channel::<()>();
         let stopped = async move {
             let _ = stopped.await;
@@ -157,27 +194,11 @@ impl Server {
             }
         });
         Ok(Self {
-            addr,
+            site,
             state,
             _stop: stop,
             _dir: dir,
         })
-    }
-
-    /// The URL of the server.
-    pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    /// The backend of the app, which knows the secrets of the server.
-    pub fn backend(&self) -> Backend {
-        let config = &self.state.config;
-        Backend {
-            url: self.url(),
-            auth_secret: config.auth_secret.as_str().into(),
-            admin_secret: config.admin_secret.as_str().into(),
-            http: reqwest::Client::new(),
-        }
     }
 
     /// The oldest sequence that the log of `room_id` retains, and its head, as the operator of
@@ -191,6 +212,14 @@ impl Server {
     pub fn snapshot(&self, room_id: &RoomId) -> Option<u64> {
         let relay = &self.state.snapshot_relay;
         relay.active_snapshot_seq(room_id).map(|seq| seq.get())
+    }
+}
+
+impl Deref for Server {
+    type Target = Site;
+
+    fn deref(&self) -> &Site {
+        &self.site
     }
 }
 
@@ -398,12 +427,12 @@ impl Device {
     /// A new device of `person`, with the configuration of the example (a heartbeat every
     /// 200 ms, and retries within a second, for a local server) that `change` changes.
     pub async fn with(
-        server: &Server,
+        site: &Site,
         person: &str,
         change: impl FnOnce(&mut ClientConfig),
     ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let network = Network::to(server.addr).await?;
+        let network = Network::to(&site.url).await?;
         let replica = DiskStorageOptions::new(dir.path().join("replica"));
         let storage = DiskStorageEngine::new(replica)?;
         let metadata = FileMetadata::new(dir.path().join("metadata"));
@@ -421,7 +450,7 @@ impl Device {
             storage,
             metadata,
             transport,
-            server.backend(),
+            site.backend(),
             Some(key),
         );
         Ok(Self {
@@ -453,7 +482,8 @@ impl Device {
 /// each request fails at once, instead of waiting for a reply that never comes, as on a network
 /// that drops what it is sent.
 pub struct Network {
-    addr: SocketAddr,
+    /// The URL of the server with the port of the front: the name stays, so TLS goes through.
+    url: reqwest::Url,
     /// Whether it is cut, and the connections it forwards, under one lock.
     state: Arc<Mutex<Links>>,
     accepting: JoinHandle<()>,
@@ -466,9 +496,14 @@ struct Links {
 }
 
 impl Network {
-    async fn to(server: SocketAddr) -> Result<Self> {
+    async fn to(server: &reqwest::Url) -> Result<Self> {
+        let host = server.host_str().ok_or("The URL has no host")?;
+        let port = (server.port_or_known_default()).ok_or("The URL has no port")?;
+        let to = (host.to_string(), port);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
+        let mut url = server.clone();
+        url.set_port(Some(listener.local_addr()?.port()))
+            .map_err(|()| "The URL takes no port")?;
         let state: Arc<Mutex<Links>> = Arc::default();
         let links = Arc::clone(&state);
         let accepting = tokio::spawn(async move {
@@ -478,8 +513,9 @@ impl Network {
                     // Closed at once.
                     continue;
                 }
+                let to = to.clone();
                 let forward = tokio::spawn(async move {
-                    if let Ok(mut server) = TcpStream::connect(server).await {
+                    if let Ok(mut server) = TcpStream::connect(to).await {
                         let _ = tokio::io::copy_bidirectional(&mut device, &mut server).await;
                     }
                 });
@@ -488,14 +524,14 @@ impl Network {
             }
         });
         Ok(Self {
-            addr,
+            url,
             state,
             accepting,
         })
     }
 
     fn url(&self) -> String {
-        format!("http://{}", self.addr)
+        self.url.as_str().trim_end_matches('/').to_string()
     }
 
     /// Cuts the network.

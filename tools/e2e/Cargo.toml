@@ -1,0 +1,38 @@
+# The end-to-end tests (README.md). A workspace of its own, outside the root workspace: neither
+# `cargo test --workspace` nor the CI jobs of the workspace build it; the `e2e` job of the CI does.
+[workspace]
+resolver = "3"
+
+[package]
+name = "zemdb-e2e"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+clone_on_ref_ptr = "warn"
+inefficient_to_string = "warn"
+large_types_passed_by_value = "warn"
+
+[dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+tokio = { version = "1.49", features = ["full"] }
+# Of the reference app (`crates/client/examples/ranking`), which `src/bin/ranking.rs` runs.
+async-trait = "0.1"
+blake3 = "1.5"
+futures = "0.3"
+serde_json = "1.0"
+tempfile = "3.10"
+uuid = { version = "1.8", features = ["v4"] }
+zemdb-client = { path = "../../crates/client" }
+zemdb-core = { path = "../../crates/core" }
+zemdb-server = { path = "../../crates/server" }
+zemdb-storage = { path = "../../crates/storage" }
+
+[dev-dependencies]
+tokio = { version = "1.49", features = ["test-util"] }
