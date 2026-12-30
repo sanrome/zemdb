@@ -1,17 +1,21 @@
 //! The deployment of a test: a server and its proxy, on ports and in a directory of their own.
 
 use crate::process::{command, Process, DEADLINE};
-use crate::{Link, Result};
+use crate::{board, Device, Link, Result, Setup};
 use reqwest::{Certificate, Client};
 use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use zemdb_client::ClientConfig;
 
 /// The secret of the client tokens. The server only listens on `127.0.0.1`, for the tests.
-const AUTH_SECRET: &str = "end-to-end tests of zemdb: client tokens";
+pub(crate) const AUTH_SECRET: &str = "end-to-end tests of zemdb: client tokens";
 /// The secret of the Control Plane.
 pub const ADMIN_SECRET: &str = "end-to-end tests of zemdb: control plane";
+
+/// The room of a scenario.
+pub const ROOM: &str = "room";
 
 /// The directory of the harness.
 const HERE: &str = env!("CARGO_MANIFEST_DIR");
@@ -142,6 +146,63 @@ impl Deployment {
         self.site.process("client", command)
     }
 
+    /// Creates the room [`ROOM`] of the scenarios, with the schema [`board`], and `lifecycle`,
+    /// the settings in which it differs from those of the server.
+    pub async fn create_room(&self, lifecycle: serde_json::Value) -> Result<()> {
+        let schema = serde_json::json!({ "schema_id": "board", "schema": board() });
+        self.admin("schemas", Some(schema)).await?;
+        let room = serde_json::json!({
+            "room_id": ROOM,
+            "schema_id": "board",
+            "lifecycle": lifecycle,
+        });
+        self.admin("rooms", Some(room)).await?;
+        Ok(())
+    }
+
+    /// A request to the Control Plane, straight to the server, whatever happens to the proxy: a
+    /// post, if it has a `body`. Its response, in JSON.
+    async fn admin(
+        &self,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}/admin/{path}", self.site.server_url());
+        let client = self.client()?;
+        let request = match body {
+            Some(body) => client.post(url).body(body.to_string()),
+            None => client.get(url),
+        };
+        let request = request.header("content-type", "application/json");
+        let response = request.bearer_auth(ADMIN_SECRET).send().await?;
+        let (status, text) = (response.status(), response.text().await?);
+        match status.is_success() {
+            true => Ok(serde_json::from_str(&text)?),
+            false => Err(format!("/admin/{path}: {status}: {text}").into()),
+        }
+    }
+
+    /// Starts a client of the room, `program`, that reaches the server at `url`: [`url`](
+    /// Self::url), or that of a network of its own ([`url_through`](Self::url_through)). `name` is
+    /// its own in the deployment, that of its directory and of its writes.
+    pub async fn device(
+        &self,
+        program: &str,
+        name: &str,
+        url: &str,
+        config: ClientConfig,
+    ) -> Result<Device> {
+        let setup = Setup {
+            url: url.to_string(),
+            dir: self.site.dir.join("devices").join(name),
+            writes: PathBuf::new(),
+            config,
+        };
+        let mut device = Device::new(name, program, self.site.ca(), setup);
+        device.open().await?;
+        Ok(device)
+    }
+
     /// Ends a test that passes: stops the proxy and the server, which have to run and to end with
     /// success and without a panic, and deletes the directory.
     pub async fn finish(mut self) -> Result<()> {
@@ -155,6 +216,11 @@ impl Deployment {
 impl Site {
     fn url(&self) -> String {
         format!("https://localhost:{}", self.port)
+    }
+
+    /// The URL of the server itself, without the proxy.
+    fn server_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.server_port)
     }
 
     /// The certificate of the CA of the proxy, in its directory.
@@ -227,7 +293,7 @@ fn binary(name: &str, default: PathBuf) -> PathBuf {
     std::env::var_os(name).map_or(default, PathBuf::from)
 }
 
-fn with_secrets(command: &mut std::process::Command) {
+pub(crate) fn with_secrets(command: &mut std::process::Command) {
     command
         .env("ZEMDB_AUTH_SECRET", AUTH_SECRET)
         .env("ZEMDB_ADMIN_SECRET", ADMIN_SECRET);

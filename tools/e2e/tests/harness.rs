@@ -3,32 +3,14 @@
 
 use std::path::Path;
 use std::process::Command;
-use zemdb_e2e::{alive, Deployment, ADMIN_SECRET};
+use zemdb_e2e::{alive, Deployment, ADMIN_SECRET, ROOM};
 
-/// A request to the Control Plane through the proxy, with the CA of `deployment`: its status.
-async fn admin(deployment: &Deployment, path: &str, body: Option<&str>) -> u16 {
-    let url = format!("{}/admin/{path}", deployment.url());
-    let client = deployment.client().unwrap();
-    let request = match body {
-        Some(body) => client.post(url).body(body.to_string()),
-        None => client.get(url),
-    };
-    let request = request
-        .bearer_auth(ADMIN_SECRET)
-        .header("content-type", "application/json");
-    request.send().await.unwrap().status().as_u16()
-}
-
-/// Creates the room `room`, of a schema with a table.
-async fn create_room(deployment: &Deployment) {
-    let table = zemdb_core::TableSchema::builder("items")
-        .primary_key("id", zemdb_core::DataType::Int)
-        .column("text", zemdb_core::DataType::String);
-    let schema = zemdb_core::Schema::builder().table(table).build();
-    let schema = serde_json::json!({ "schema_id": "s", "schema": schema }).to_string();
-    let room = r#"{"room_id":"room","schema_id":"s"}"#;
-    assert_eq!(admin(deployment, "schemas", Some(&schema)).await, 201);
-    assert_eq!(admin(deployment, "rooms", Some(room)).await, 201);
+/// The status of the room in the Control Plane, through the proxy, with the CA of `deployment`.
+async fn room(deployment: &Deployment) -> u16 {
+    let url = format!("{}/admin/rooms/{ROOM}", deployment.url());
+    let request = deployment.client().unwrap().get(url);
+    let response = request.bearer_auth(ADMIN_SECRET).send().await;
+    response.unwrap().status().as_u16()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -89,7 +71,7 @@ async fn nothing_is_left_of_a_test_that_passes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_killed_or_stopped_starts_again_on_its_data_and_its_port() {
     let mut deployment = Deployment::start("again", &[]).await.unwrap();
-    create_room(&deployment).await;
+    deployment.create_room(serde_json::json!({})).await.unwrap();
     for kill in [true, false] {
         let pid = deployment.server.pid();
         match kill {
@@ -98,9 +80,9 @@ async fn a_server_killed_or_stopped_starts_again_on_its_data_and_its_port() {
         }
         assert!(!alive(pid));
         // The proxy goes on, and answers for the server.
-        assert_eq!(admin(&deployment, "rooms/room", None).await, 502);
+        assert_eq!(room(&deployment).await, 502);
         deployment.start_server().await.unwrap();
-        assert_eq!(admin(&deployment, "rooms/room", None).await, 200);
+        assert_eq!(room(&deployment).await, 200);
     }
     deployment.finish().await.unwrap();
 }

@@ -134,7 +134,8 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ✅ |
 | 2 | El proxy de las particiones | 1, DE4 | ✅ |
 | 3a | El registro de escrituras, el oráculo y el verificador | 1, DE6 | ✅ |
-| 3b | El cliente como proceso y el archivista | 3a, DE5, DE6 | ⏳ |
+| 3b | El cliente como proceso | 3a, DE5 | ✅ |
+| 3c | El archivista y la verificación del final | 3b, DE6 | ⏳ |
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ⏳ |
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
 | 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ⏳ |
@@ -254,7 +255,7 @@ De las Bajas se corrigió, entre otras, que una conexión nueva con la red muda 
 ### Lote 3 · El cliente como proceso y las verificaciones
 **Tests exigidos** (el verificador, contra registros fabricados): detecta una confirmada que falta, una duplicada, una rechazada que tuvo efecto, una sin mandar que aparece y dos réplicas distintas. Un verificador que nunca falló no prueba nada.
 
-**Partido en dos** por su tamaño: **3a**, el registro de escrituras, el oráculo y el verificador, con los tests exigidos; **3b**, el cliente como proceso y el archivista que baja el log.
+**Partido en tres** por su tamaño: **3a**, el registro de escrituras, el oráculo y el verificador, con los tests exigidos; **3b**, el cliente como proceso; **3c**, el archivista que baja el log y la verificación del final de un escenario.
 
 **3a, hecho** (30 de Diciembre de 2026).
 
@@ -281,6 +282,22 @@ De las Bajas se corrigió, entre otras, que una conexión nueva con la red muda 
 - **Lote 4 en adelante:** si todas las escrituras terminan inciertas, `verify` pasa sin probar casi nada: cada escenario tiene que exigir sus confirmadas.
 - **Lote 7:** el modelo recorre la tabla entera por cada `UNIQUE`; 8.000 inserts en `teams` tardaron 26 s en debug, y en `players`, 0,14 s. Y un reintento fuera de la ventana de deduplicación se secuencia dos veces, un límite aceptado de INV-K2: si el escenario junta saturación con respuestas perdidas, tiene que dimensionarla.
 - **El registro es JSON,** que no conserva todos los `Float`: el esquema no tiene ninguno.
+
+**3b, hecho** (30 de Diciembre de 2026).
+
+*Qué hay,* en `tools/e2e/src/`:
+- `bin/client.rs`: la fachada sobre un `DiskStorageEngine` y un `HttpTransport`. La primera línea de la entrada estándar es su configuración; las demás, órdenes, que atiende a la vez: escribir, `sync`, el estado o las filas de la réplica. Contesta una línea JSON por orden. Anota cada escritura antes de hacerla, y su final antes de contestar.
+- `device.rs`: el `Device` del test. Da órdenes sin esperar la respuesta anterior, mata el proceso con `SIGKILL` y lo reabre sobre el mismo directorio, con un registro nuevo por corrida. Recibe su URL, que puede ser la de una red propia (`Deployment::url_through`).
+- `Deployment::{create_room, device}`: la sala con el esquema de los escenarios, y un cliente en ella.
+
+*Tests agregados:* 8 (`tests/clients.rs`). Se vieron fallar contra un esqueleto que no abre nada, o contra el código anterior a cada arreglo, salvo el de las órdenes a la vez y el del cierre, que se probaron con mutaciones.
+
+*Tamaño:* unas 450 líneas, por encima de las 300. El proceso y quien le habla no se prueban por separado.
+
+*Interacciones revisadas:*
+- **La muerte del proceso:** toda orden sin contestar es un error, con el log del cliente. Una respuesta a medias no cuenta. La revisión mató 50 veces a un cliente con 60 escrituras y 20 lecturas en vuelo, sin un cuelgue.
+- **Una orden que falla o entra en pánico dentro del cliente** termina el proceso y dice por qué. Antes nadie se enteraba y el test esperaba para siempre: lo encontró la revisión, y es justo lo que los lotes que siguen buscan. Un cliente que no contesta falla a los 60 s, más que `write_timeout`.
+- **Una reapertura que falla** no impide la siguiente.
 
 ### Lote 4 · Particiones, offline y caídas
 1. **Un dispositivo sin red** lee su tabla de posiciones, su voto termina `Offline` sin mandar nada, y al volver recibe en orden lo que votaron los demás.
@@ -333,4 +350,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, y el Lote 2, el proxy de las particiones, están hechos; del Lote 3, partido en dos, la primera mitad. **Lo que sigue:** el Lote 3b.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, y el Lote 2, el proxy de las particiones, están hechos; del Lote 3, partido en tres, el 3a y el 3b. **Lo que sigue:** el Lote 3c.

@@ -5,6 +5,7 @@
 
 mod board;
 mod deployment;
+mod device;
 mod link;
 // The reference model of a replica, which shares no code with the storage.
 #[allow(dead_code)]
@@ -18,7 +19,8 @@ mod verify;
 mod writes;
 
 pub use board::board;
-pub use deployment::{Deployment, ADMIN_SECRET};
+pub use deployment::{Deployment, ADMIN_SECRET, ROOM};
+pub use device::{Answer, Ask, Device, Ends, Order, Reply, Setup, Tokens};
 pub use link::{Link, Rule, Way};
 pub use process::{alive, Process};
 pub use verify::{verify, Replica, Tables};

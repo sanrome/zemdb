@@ -5,8 +5,8 @@ use crate::Result;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::future::Future;
-use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
 
@@ -41,6 +41,23 @@ pub fn alive(pid: u32) -> bool {
     kill.status().is_ok_and(|status| status.success())
 }
 
+/// Asks until there is an answer, or fails if there is none after a long time.
+pub(crate) async fn eventually<T, F: Future<Output = Result<Option<T>>>>(
+    what: &str,
+    mut ask: impl FnMut() -> F,
+) -> Result<T> {
+    let asking = async {
+        loop {
+            if let Some(answer) = ask().await? {
+                return Ok(answer);
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    };
+    let answered = tokio::time::timeout(DEADLINE, asking).await;
+    answered.map_err(|_| format!("Not {what} in {DEADLINE:?}"))?
+}
+
 /// A process with its output in a log. Dropped, it is killed, and gone once the drop returns.
 #[derive(Debug)]
 pub struct Process {
@@ -53,10 +70,27 @@ impl Process {
     /// Starts `command`, called `name` in the errors, with its output in a new file at `log`.
     pub(crate) fn start(name: &str, mut command: Command, log: PathBuf) -> Result<Self> {
         let output = File::create(&log)?;
-        command
-            .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output);
+        command.stdin(Stdio::null()).stdout(output.try_clone()?);
+        Self::spawn(name, command, log, output)
+    }
+
+    /// Starts `command` as [`start`](Self::start), with only its errors in the log, and gives its
+    /// input and its output.
+    pub(crate) fn start_talking(
+        name: &str,
+        mut command: Command,
+        log: PathBuf,
+    ) -> Result<(Self, ChildStdin, ChildStdout)> {
+        let errors = File::create(&log)?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut process = Self::spawn(name, command, log, errors)?;
+        let (input, output) = (process.child.stdin.take(), process.child.stdout.take());
+        let (input, output) = input.zip(output).ok_or("A process without its pipes")?;
+        Ok((process, input, output))
+    }
+
+    fn spawn(name: &str, mut command: Command, log: PathBuf, errors: File) -> Result<Self> {
+        command.stderr(errors);
         let child = (command.spawn()).map_err(|err| {
             let program = command.get_program().to_string_lossy().into_owned();
             format!("{name} did not start: {program}: {err}")
@@ -133,6 +167,14 @@ impl Process {
         }
     }
 
+    /// The error of one that closed its output, and so ends, before `what`.
+    pub(crate) async fn ended_before(&mut self, what: &str) -> crate::Error {
+        match self.exit().await {
+            Ok(status) => self.failed(&format!("ended ({status}) before {what}")),
+            Err(err) => err,
+        }
+    }
+
     async fn ends(&mut self) -> Result<()> {
         let status = self.exit().await?;
         if !status.success() {
@@ -161,14 +203,19 @@ impl Process {
         }
     }
 
-    /// The error that it `did`, with the end of its log.
     fn failed(&self, did: &str) -> crate::Error {
-        let log = (self.log()).unwrap_or_else(|err| format!("not read: {err}"));
-        let skipped = log.chars().count().saturating_sub(SHOWN);
-        let end: String = log.chars().skip(skipped).collect();
-        let (name, path) = (&self.name, self.log.display());
-        format!("{name} {did}. Its log, {path}:\n{end}").into()
+        failed(&self.name, &self.log, did)
     }
+}
+
+/// The error that the process `name` `did`, with the end of its log, at `path`.
+pub(crate) fn failed(name: &str, path: &Path, did: &str) -> crate::Error {
+    let log = std::fs::read(path).map(|log| String::from_utf8_lossy(&log).into_owned());
+    let log = log.unwrap_or_else(|err| format!("not read: {err}"));
+    let skipped = log.chars().count().saturating_sub(SHOWN);
+    let end: String = log.chars().skip(skipped).collect();
+    let path = path.display();
+    format!("{name} {did}. Its log, {path}:\n{end}").into()
 }
 
 impl Drop for Process {

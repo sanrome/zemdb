@@ -5,6 +5,7 @@
 use crate::oracle::{Oracle, Reason};
 use crate::writes::{Change, Write, Written, MARK};
 use crate::Result;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use zemdb_client::{ClientError, Key, Row, Violation};
 use zemdb_core::{
@@ -16,7 +17,7 @@ use zemdb_core::{
 pub type Tables = BTreeMap<String, Vec<Row>>;
 
 /// A replica at the end of the scenario.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Replica {
     pub name: String,
     /// The sequence of the last operation that it applied.
