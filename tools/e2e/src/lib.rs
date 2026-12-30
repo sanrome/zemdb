@@ -4,9 +4,11 @@
 //! Every wait is for a condition, with a long deadline that only cuts a test that hangs.
 
 mod deployment;
+mod link;
 mod process;
 
 pub use deployment::{Deployment, ADMIN_SECRET};
+pub use link::{Link, Rule, Way};
 pub use process::{alive, Process};
 
 /// The errors of the harness, which say what failed.

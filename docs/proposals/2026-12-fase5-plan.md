@@ -132,7 +132,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 0 | Este plan, con DE1 a DE9 | — | ✅ |
 | S1 | Spike: Caddy con el SSE, los dos navegadores y la CA de prueba | DE3 | ✅ |
 | 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ✅ |
-| 2 | El proxy de las particiones | 1, DE4 | ⏳ |
+| 2 | El proxy de las particiones | 1, DE4 | ✅ |
 | 3 | El cliente como proceso, el registro de escrituras y el oráculo | 1, DE5, DE6 | ⏳ |
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ⏳ |
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
@@ -217,6 +217,39 @@ El código no se mergea (`docs/METODOLOGIA.md` §3). Preguntas, en Linux:
 ### Lote 2 · El proxy de las particiones
 **Tests exigidos:** uno por cada falla de DE4, contra un servidor de eco; curar la red después de cada una; una conexión enmudecida no retiene memoria sin tope en el proxy.
 
+**Hecho** (30 de Diciembre de 2026).
+
+*Qué hay.* `Link` (`tools/e2e/src/link.rs`), una red delante de un puerto. `cut` cierra las conexiones y rechaza las nuevas; `set` y `each` le dan a cada conexión, por su número, una regla en cada sentido (`Pass`, `Mute`, `Delay`, `Rate`, `CutAfter`); `heal` la cura. Va en los dos lugares: `Deployment::link` pone una entre un cliente y Caddy, y `Deployment::start_apart` otra entre Caddy y el servidor. Un cambio vale desde que vuelve: ningún byte pasa después bajo la regla anterior. Lo que se le manda a una conexión enmudecida no se pierde: llega al curar, como lo reenviaría TCP.
+
+*Tests agregados:* 14 de la red y 2 de los dos lugares, con el binario y Caddy (`tests/link.rs`). Que algo no pasa se comprueba sin esperar un rato: otra conexión de la misma red, que anda, va y vuelve 50 veces mientras tanto. De los 11 primeros, 9 se vieron fallar contra un esqueleto que solo reenvía; pasaban el de la red sana y el de la memoria, que se reforzó. Los otros 5 son de las mutaciones y de la revisión.
+
+*Mutaciones:* 32, una por vez, cada una detectada, con un control sin mutar en verde.
+- La de escribir bajo la regla anterior sobrevivía: es una carrera entre hilos, y las otras pruebas corren en uno solo. La detecta un test que cambia la red 2.000 veces, en momentos distintos de su trabajo; mutado, falló siempre antes del cambio 232.
+- Sin test, por no tener un efecto que se pueda comprobar sin medir tiempos: `set_nodelay`, y contar la demora desde la lectura y no desde el cambio de regla.
+
+*La revisión de delta* no encontró nada Alto. Tres Medios, corregidos, con su test:
+- **Una respuesta perdida:** si el servidor contestaba y cerraba sin leer todo el pedido, la escritura que fallaba cortaba también la vuelta. Le tocaba de lleno al 413 del Lote 6.
+- **Megabytes en camino:** el sistema retenía hasta 4 MB ya pasados, que le llegaban a un lector lento con la red ya muda. Ahora el buffer de envío es chico.
+- **El corte de un sentido** cerraba bien la conexión entera, pero ningún test lo comprobaba.
+
+De las Bajas se corrigió, entre otras, que una conexión nueva con la red muda llegaba hasta el servidor, o se cerraba si estaba caído.
+
+*Interacciones revisadas:*
+- **El TLS y el nombre:** el cliente detrás de una red usa `localhost` con otro puerto, y Caddy lo atiende igual.
+- **El keepalive de Caddy:** cortar la red entre Caddy y el servidor da 502, y el primer pedido después de curarla, 200 o el que corresponda. También matar y volver a arrancar el servidor detrás de ella.
+- **`finish`** con la red muda y sin pedidos en vuelo termina enseguida (56 ms, medido en la revisión). Con un pedido en vuelo detrás de una red muda, Caddy podría esperarlo (no se probó): conviene curarla antes de terminar.
+- **`Network`, la de la app de referencia:** sigue igual. Corta dentro del proceso del cliente, y no conoce las demás fallas.
+
+*Desvíos y límites:*
+- Quien se conecta encuentra el puerto abierto aunque la red esté cortada o muda: la conexión se cierra enseguida, o queda en silencio. Una máquina apagada no contestaría.
+- `cut` y `heal` seguidos no cierran una conexión que la red todavía no había tomado.
+- `CutAfter` es exacto si quien recibe lee; si no lee y lo que manda tampoco pasa, puede perder los últimos bytes.
+
+*Para los lotes que siguen:*
+- **Lote 3:** `client_process` siempre recibe la URL de Caddy; un cliente detrás de una red necesita la de `url_through`.
+- **Lote 5:** Caddy anuncia HTTP/3 en su propio puerto (`alt-svc`). Un navegador que lo use saltea la red, que es TCP: conviene `protocols h1 h2` en el `Caddyfile`. No se probó con navegadores.
+- **Lote 6:** también sin la red, Caddy a veces da un 502 en vez del 401 que el servidor contestó sin leer un cuerpo grande (entre 2 y 5 de 30 pedidos, según la corrida, con 2 y 30 MB). Va a pasar lo mismo con el 413.
+
 ### Lote 3 · El cliente como proceso y las verificaciones
 **Tests exigidos** (el verificador, contra registros fabricados): detecta una confirmada que falta, una duplicada, una rechazada que tuvo efecto, una sin mandar que aparece y dos réplicas distintas. Un verificador que nunca falló no prueba nada.
 
@@ -271,4 +304,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, está hecho. **Lo que sigue:** el Lote 2.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, y el Lote 2, el proxy de las particiones, están hechos. **Lo que sigue:** el Lote 3.

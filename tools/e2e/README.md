@@ -20,8 +20,9 @@ The binary of the server is the one of `target/debug` of the root, or that of `Z
 
 - `src/process.rs`: a process with its log in a file, which does not outlive its test: it is killed when it is dropped, unless the process of the tests is itself killed. It does not inherit the environment, but for the `PATH` and little else. One that ends by itself, with an error or with a panic in its log fails the test, with the end of its log.
 - `src/deployment.rs`: a `Deployment`, a server and its proxy on ports and in a directory of their own, `target/e2e/<name>-<pid>-<n>`, which can be killed, stopped and started again on the same data. Caddy makes a CA in that directory, and the clients get it in `SSL_CERT_FILE`: the store of the system is not touched.
+- `src/link.rs`: a `Link`, a network in front of a port, which a test breaks and heals: it closes the connections (`cut`), or gives each one a `Rule`, which in each direction mutes it, delays it, limits its rate or closes it after some bytes (`Way`). It does not know what goes through it. `Deployment::link` puts one between a client and the proxy, as a device that loses its network, and `Deployment::start_apart` one between the proxy and the server, where the proxy still answers, with a 502. What a muted connection was sent is not lost: it arrives once the network heals, as TCP would send it again.
 - `src/bin/ranking.rs`: the reference app of the native SDK (`crates/client/examples/ranking`) as a client in a process of its own. Its devices follow the room with the events, and then a write has to reach a raw event stream: a heartbeat may hide from a replica an event that the proxy holds, and there it cannot.
-- `tests/harness.rs`, the harness itself, and `tests/ranking.rs`, the scenarios of the app.
+- `tests/harness.rs`, the harness itself, `tests/link.rs`, the network, in front of an echo server and in a deployment, and `tests/ranking.rs`, the scenarios of the app.
 
 ## Rules
 

@@ -1,7 +1,7 @@
 //! The deployment of a test: a server and its proxy, on ports and in a directory of their own.
 
 use crate::process::{command, Process, DEADLINE};
-use crate::Result;
+use crate::{Link, Result};
 use reqwest::{Certificate, Client};
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -38,6 +38,8 @@ pub struct Deployment {
 struct Site {
     dir: PathBuf,
     server_port: u16,
+    /// Where the proxy finds the server: its port, or that of the network between them.
+    upstream: u16,
     port: u16,
     /// How many processes started, which number their logs.
     started: AtomicU32,
@@ -47,12 +49,31 @@ impl Deployment {
     /// Starts a server, with `settings` in its environment, and its proxy, and waits until the
     /// proxy answers. `name` names its directory, `target/e2e/<name>-<pid>-<n>`.
     pub async fn start(name: &str, settings: &[(&str, &str)]) -> Result<Self> {
+        let server_port = free_port()?;
+        Self::on(name, settings, server_port, server_port).await
+    }
+
+    /// As [`start`](Self::start), with a network between the proxy and the server.
+    pub async fn start_apart(name: &str, settings: &[(&str, &str)]) -> Result<(Self, Link)> {
+        let server_port = free_port()?;
+        let link = Link::to(server_port).await?;
+        let deployment = Self::on(name, settings, server_port, link.port()).await?;
+        Ok((deployment, link))
+    }
+
+    async fn on(
+        name: &str,
+        settings: &[(&str, &str)],
+        server_port: u16,
+        upstream: u16,
+    ) -> Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = format!("target/e2e/{name}-{}-{n}", std::process::id());
         let site = Site {
             dir: Path::new(HERE).join(dir),
-            server_port: free_port()?,
+            server_port,
+            upstream,
             port: free_port()?,
             started: AtomicU32::new(0),
         };
@@ -76,6 +97,17 @@ impl Deployment {
     /// The URL of the server for the clients, that of the proxy.
     pub fn url(&self) -> String {
         self.site.url()
+    }
+
+    /// A network of its own for a client, to the proxy.
+    pub async fn link(&self) -> Result<Link> {
+        Link::to(self.site.port).await
+    }
+
+    /// The URL of the server for a client behind `link`. It has the same name, so TLS and the
+    /// proxy take it as they take [`url`](Self::url).
+    pub fn url_through(&self, link: &Link) -> String {
+        format!("https://localhost:{}", link.port())
     }
 
     /// An HTTP client that trusts the CA of the proxy.
@@ -176,7 +208,7 @@ impl Site {
             .env("HOME", &self.dir)
             .env("E2E_CADDY_DIR", self.dir.join("caddy"))
             .env("E2E_PORT", self.port.to_string())
-            .env("E2E_SERVER_PORT", self.server_port.to_string());
+            .env("E2E_SERVER_PORT", self.upstream.to_string());
         let mut caddy = self.process("caddy", command)?;
         // It listens before it has its certificate, so only an answer over TLS says it is ready.
         let answers = || async {
