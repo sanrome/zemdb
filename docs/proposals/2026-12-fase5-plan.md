@@ -133,7 +133,8 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | S1 | Spike: Caddy con el SSE, los dos navegadores y la CA de prueba | DE3 | ✅ |
 | 1 | El arnés: procesos, Caddy, backend y el primer escenario; el job de la CI | S1, DE2, DE7, DE8 | ✅ |
 | 2 | El proxy de las particiones | 1, DE4 | ✅ |
-| 3 | El cliente como proceso, el registro de escrituras y el oráculo | 1, DE5, DE6 | ⏳ |
+| 3a | El registro de escrituras, el oráculo y el verificador | 1, DE6 | ✅ |
+| 3b | El cliente como proceso y el archivista | 3a, DE5, DE6 | ⏳ |
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ⏳ |
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
 | 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ⏳ |
@@ -253,6 +254,34 @@ De las Bajas se corrigió, entre otras, que una conexión nueva con la red muda 
 ### Lote 3 · El cliente como proceso y las verificaciones
 **Tests exigidos** (el verificador, contra registros fabricados): detecta una confirmada que falta, una duplicada, una rechazada que tuvo efecto, una sin mandar que aparece y dos réplicas distintas. Un verificador que nunca falló no prueba nada.
 
+**Partido en dos** por su tamaño: **3a**, el registro de escrituras, el oráculo y el verificador, con los tests exigidos; **3b**, el cliente como proceso y el archivista que baja el log.
+
+**3a, hecho** (30 de Diciembre de 2026).
+
+*Qué hay,* en `tools/e2e/src/`:
+- `writes.rs`: `Registry`, el archivo donde un cliente anota cada escritura antes de hacerla, y su final. Lo anotado sobrevive a un `SIGKILL`. Cada escritura lleva una marca propia en la columna `write` de su fila, y con ella se la encuentra en el log sin mirar adentro del cliente. Un delete no tiene columnas y se reconoce por su clave: a lo sumo uno de los de una clave puede haber salido.
+- `verify.rs`: `verify` aplica el log entero al modelo de referencia del storage y dice todo lo que no se cumple, una línea por problema. Además de lo que pide DE6, cada operación del log tiene que ser lo que pidió una escritura, con sus valores y su dueño, y el motivo de cada rechazo, el del modelo.
+- `board.rs`: el esquema de los escenarios, con todas las reglas que rechazan una escritura.
+
+*Tests agregados:* 19 (`tests/verify.rs`), contra registros y logs fabricados. De los 14 primeros, 13 se vieron fallar contra un esqueleto que acepta todo; el otro es el del caso correcto. De los 5 que salieron de la revisión, o que ella amplió, también se vio fallar lo que corregía código.
+
+*Mutaciones:* 42, una por vez, cada una detectada, con un control sin mutar en verde. Cinco sobrevivían al principio: cuatro motivos de rechazo y la tabla de la operación. Sin test, porque no se puede provocar a voluntad: que cada línea del registro salga en una sola llamada al sistema.
+
+*La revisión de delta* no encontró nada Alto. Una Media, corregida con su test: un `SIGKILL` que cortaba el registro en medio de un carácter como la `ñ` lo dejaba ilegible entero (medido con procesos reales). De las Bajas se corrigió:
+- que el dueño de una operación no se comprobaba;
+- que un delete que terminó `Offline` y se repetía contaba como dos de la misma clave;
+- que se ignoraba una tabla que no es del esquema.
+
+*Interacciones revisadas:*
+- **El final de una escritura:** la clasificación es la de `Client::write_in`. Después de un intento incierto todo error sale como `OutcomeUnknown`, y los demás errores salen solo sin efecto. La revisión leyó todas sus salidas y no encontró una que lo contradiga.
+- **El modelo de referencia** se incluye por ruta, sin copiarlo ni cambiarlo.
+- **Filas cortas:** una columna que falta y un nulo son lo mismo, en el modelo y en la réplica.
+
+*Para los lotes que siguen:*
+- **Lote 4 en adelante:** si todas las escrituras terminan inciertas, `verify` pasa sin probar casi nada: cada escenario tiene que exigir sus confirmadas.
+- **Lote 7:** el modelo recorre la tabla entera por cada `UNIQUE`; 8.000 inserts en `teams` tardaron 26 s en debug, y en `players`, 0,14 s. Y un reintento fuera de la ventana de deduplicación se secuencia dos veces, un límite aceptado de INV-K2: si el escenario junta saturación con respuestas perdidas, tiene que dimensionarla.
+- **El registro es JSON,** que no conserva todos los `Float`: el esquema no tiene ninguno.
+
 ### Lote 4 · Particiones, offline y caídas
 1. **Un dispositivo sin red** lee su tabla de posiciones, su voto termina `Offline` sin mandar nada, y al volver recibe en orden lo que votaron los demás.
 2. **Una sala partida:** la mitad de los clientes sigue escribiendo; al curar, todas las réplicas son iguales.
@@ -304,4 +333,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, y el Lote 2, el proxy de las particiones, están hechos. **Lo que sigue:** el Lote 3.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, y el Lote 2, el proxy de las particiones, están hechos; del Lote 3, partido en dos, la primera mitad. **Lo que sigue:** el Lote 3b.

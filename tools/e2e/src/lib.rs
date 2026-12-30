@@ -3,13 +3,26 @@
 //!
 //! Every wait is for a condition, with a long deadline that only cuts a test that hangs.
 
+mod board;
 mod deployment;
 mod link;
+// The reference model of a replica, which shares no code with the storage.
+#[allow(dead_code)]
+#[path = "../../../crates/storage/tests/common/oracle.rs"]
+mod oracle;
 mod process;
+#[allow(dead_code)]
+#[path = "../../../crates/storage/tests/common/rng.rs"]
+mod rng;
+mod verify;
+mod writes;
 
+pub use board::board;
 pub use deployment::{Deployment, ADMIN_SECRET};
 pub use link::{Link, Rule, Way};
 pub use process::{alive, Process};
+pub use verify::{verify, Replica, Tables};
+pub use writes::{read_writes, Change, Registry, Write, Written, MARK};
 
 /// The errors of the harness, which say what failed.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
