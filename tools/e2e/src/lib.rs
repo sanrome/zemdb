@@ -3,6 +3,7 @@
 //!
 //! Every wait is for a condition, with a long deadline that only cuts a test that hangs.
 
+mod archivist;
 mod board;
 mod deployment;
 mod device;
@@ -18,6 +19,7 @@ mod rng;
 mod verify;
 mod writes;
 
+pub use archivist::{ending, Archivist, Ending};
 pub use board::board;
 pub use deployment::{Deployment, ADMIN_SECRET, ROOM};
 pub use device::{Answer, Ask, Device, Ends, Order, Reply, Setup, Tokens};

@@ -1,7 +1,7 @@
 //! The deployment of a test: a server and its proxy, on ports and in a directory of their own.
 
 use crate::process::{command, Process, DEADLINE};
-use crate::{board, Device, Link, Result, Setup};
+use crate::{board, Archivist, Device, Link, Result, Setup};
 use reqwest::{Certificate, Client};
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -160,6 +160,12 @@ impl Deployment {
         Ok(())
     }
 
+    /// The last sequence that the server gave in the room.
+    pub async fn head(&self) -> Result<u64> {
+        let room = self.admin(&format!("rooms/{ROOM}"), None).await?;
+        Ok(room["head_seq"].as_u64().ok_or("A room without a head")?)
+    }
+
     /// A request to the Control Plane, straight to the server, whatever happens to the proxy: a
     /// post, if it has a `body`. Its response, in JSON.
     async fn admin(
@@ -201,6 +207,11 @@ impl Deployment {
         let mut device = Device::new(name, program, self.site.ca(), setup);
         device.open().await?;
         Ok(device)
+    }
+
+    /// The archivist of the room, straight to the server.
+    pub async fn archivist(&self) -> Result<Archivist> {
+        Archivist::open(self.site.server_url(), &self.site.dir.join("archivist")).await
     }
 
     /// Ends a test that passes: stops the proxy and the server, which have to run and to end with

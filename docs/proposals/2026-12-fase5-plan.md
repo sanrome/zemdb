@@ -135,7 +135,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 2 | El proxy de las particiones | 1, DE4 | ✅ |
 | 3a | El registro de escrituras, el oráculo y el verificador | 1, DE6 | ✅ |
 | 3b | El cliente como proceso | 3a, DE5 | ✅ |
-| 3c | El archivista y la verificación del final | 3b, DE6 | ⏳ |
+| 3c | El archivista y la verificación del final | 3b, DE6 | ✅ |
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ⏳ |
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
 | 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ⏳ |
@@ -299,6 +299,24 @@ De las Bajas se corrigió, entre otras, que una conexión nueva con la red muda 
 - **Una orden que falla o entra en pánico dentro del cliente** termina el proceso y dice por qué. Antes nadie se enteraba y el test esperaba para siempre: lo encontró la revisión, y es justo lo que los lotes que siguen buscan. Un cliente que no contesta falla a los 60 s, más que `write_timeout`.
 - **Una reapertura que falla** no impide la siguiente.
 
+**3c, hecho** (30 de Diciembre de 2026).
+
+*Qué hay,* en `tools/e2e/src/archivist.rs`: el `Archivist`, un cliente en el proceso del test que no escribe, va directo al servidor y anota cada operación de los `SyncBatch` que recibe; y `ending`, que espera a que cada réplica llegue por sus medios al head del servidor y junta el log, los registros y las réplicas para `verify`. Dos operaciones en una misma secuencia, o una que no llegó, son un error.
+
+*Tests agregados:* 6. Tres del log (`src/tests/archivist.rs`) y tres escenarios con procesos (`tests/endings.rs`): tres clientes que escriben las mismas filas a la vez; un `SIGKILL` con una escritura secuenciada y sin confirmar, que queda una sola vez en el log; y un archivista que llega después de las escrituras. En los dos primeros, el mismo resultado alterado tiene que fallar.
+
+*Mutaciones de 3b y 3c:* 26, una por vez, cada una detectada, con un control sin mutar en verde. Encontraron cinco tests flojos y una espera sin tope en `ending`, que habría colgado el test si el servidor perdiera operaciones, que es lo que busca el Lote 4.
+
+*La revisión de delta de los dos* no encontró nada Alto. La Media es la de la orden que falla, en 3b. De las Bajas se corrigió la reapertura; el sondeo sin tope de un test; que `ending` no decía qué réplica se atrasó; y que su comentario no pedía haber esperado los finales de las escrituras: con alguna en vuelo, da una falla que no es tal.
+
+*Interacciones revisadas:*
+- **Una escritura que llega tarde,** después de la muerte de su cliente: las réplicas pasan del head leído, y `ending` vuelve a empezar con el nuevo. Si no lo alcanzan, o si el servidor queda detrás de ellas, falla a los 60 s y dice dónde está cada uno.
+- **La poda y la caída del servidor,** probadas por la revisión: con el log podado hasta la secuencia 7.081 de 7.140, el archivista tenía las 7.140; con el servidor muerto y reabierto, 85 rondas sin una falla.
+
+*Para los lotes que siguen:*
+- **Lote 4 en adelante:** `ending` se llama con las redes curadas y con el final de cada escritura en la mano, o con su cliente muerto.
+- **Lote 7:** `Deployment` da el `head_seq`, y no el `tail_seq`, que hace falta para comprobar que hubo poda.
+
 ### Lote 4 · Particiones, offline y caídas
 1. **Un dispositivo sin red** lee su tabla de posiciones, su voto termina `Offline` sin mandar nada, y al volver recibe en orden lo que votaron los demás.
 2. **Una sala partida:** la mitad de los clientes sigue escribiendo; al curar, todas las réplicas son iguales.
@@ -350,4 +368,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, y el Lote 2, el proxy de las particiones, están hechos; del Lote 3, partido en tres, el 3a y el 3b. **Lo que sigue:** el Lote 3c.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. **Lo que sigue:** el Lote 4.
