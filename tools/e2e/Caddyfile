@@ -6,10 +6,19 @@
 	local_certs
 	skip_install_trust
 	storage file_system {$E2E_CADDY_DIR}
+	# Without HTTP/3: a browser that took it, over UDP, would go around the networks of the tests.
+	servers {
+		protocols h1 h2
+	}
 }
 
 https://localhost:{$E2E_PORT} {
 	bind 127.0.0.1
+	# The page of the tabs, of the same origin as the server, which answers no other one.
+	handle_path /page/* {
+		root * {$E2E_PAGE}
+		file_server
+	}
 	reverse_proxy 127.0.0.1:{$E2E_SERVER_PORT} {
 		transport http {
 			keepalive 5s

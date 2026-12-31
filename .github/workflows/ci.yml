@@ -192,12 +192,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: wasm32-unknown-unknown
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             .
             tools/e2e
+            packages/zemdb
       # The harness only: with --all it would also check the crates of the root, as the job fmt.
       - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -210,6 +212,28 @@ jobs:
           echo "$SHA512  $RUNNER_TEMP/caddy.tar.gz" | sha512sum --check --strict
           tar -xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP" caddy
           echo "CADDY_BIN=$RUNNER_TEMP/caddy" >> "$GITHUB_ENV"
+      # The page of the tabs: the package, as its job builds it, and the reference app, whose Vite
+      # builds the page.
+      - run: >-
+          cargo install wasm-bindgen-cli --locked --version
+          "$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print }' ../../packages/zemdb/Cargo.lock)"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            packages/zemdb/package-lock.json
+            packages/zemdb/example/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: packages/zemdb
+      - run: npm ci && npx tsc -p ../../../tools/e2e/page && npx vite build ../../../tools/e2e/page
+        working-directory: packages/zemdb/example
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-firefox-${{ hashFiles('packages/zemdb/package-lock.json') }}
+      - run: npx playwright install --with-deps chromium firefox
+        working-directory: packages/zemdb
       # The binary that the tests deploy.
       - run: cargo build -p zemdb-server
         working-directory: .

@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use zemdb_client::{ClientConfig, ClientError, Key, RoomStatus, Row, TokenError, TokenProvider};
-use zemdb_core::{ClientId, RoomId};
+use zemdb_core::{ClientId, RoomId, Schema};
 use zemdb_server::generate_client_token;
 
 /// How a write ended.
@@ -37,6 +37,10 @@ pub struct Setup {
     /// The file of its [`Registry`](crate::Registry), a new one.
     pub writes: PathBuf,
     pub config: ClientConfig,
+    /// That of the room.
+    pub schema: Schema,
+    /// The socket of its browser, if it is a tab (`src/bin/tab.rs`).
+    pub browser: Option<PathBuf>,
 }
 
 /// Each line after the first: `ask`, whose [`Reply`] has the same `id`. Those at once run at once.
@@ -54,6 +58,10 @@ pub enum Ask {
     Status,
     /// The rows of the replica, at a single head.
     Replica,
+    /// Of a tab: its page loads again and opens its client again, as a person does, with the
+    /// writes in flight that it has, whose end nobody has then. No other order may be in flight,
+    /// and none goes until it is answered.
+    Reload,
 }
 
 /// The reply of the order `id`, or, with the id 0, of the open.
@@ -229,6 +237,11 @@ impl Device {
 
     pub fn sync(&self) -> Ends {
         self.done(Ask::Sync)
+    }
+
+    /// Loads the page of a tab again. The order is out when this returns.
+    pub fn reload(&self) -> Ends {
+        self.done(Ask::Reload)
     }
 
     pub async fn status(&self) -> Result<RoomStatus> {

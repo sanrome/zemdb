@@ -1,0 +1,7 @@
+{
+  "extends": "../../../packages/zemdb/example/tsconfig.json",
+  "compilerOptions": {
+    "paths": { "zemdb": ["../../../packages/zemdb/dist/index.d.ts"] }
+  },
+  "include": ["page.ts"]
+}

@@ -5,6 +5,7 @@
 
 mod archivist;
 mod board;
+mod browser;
 mod deployment;
 mod device;
 mod link;
@@ -21,6 +22,7 @@ mod writes;
 
 pub use archivist::{ending, Archivist, Ending};
 pub use board::board;
+pub use browser::{Browser, FromTab, ToTab};
 pub use deployment::{Deployment, ADMIN_SECRET, AUTH_SECRET, ROOM};
 pub use device::{Answer, Ask, Device, Ends, Order, Reply, Setup, Tokens};
 pub use link::{Link, Rule, Way};

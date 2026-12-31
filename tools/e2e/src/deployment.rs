@@ -1,13 +1,15 @@
 //! The deployment of a test: a server and its proxy, on ports and in a directory of their own.
 
 use crate::process::{command, Process, DEADLINE};
-use crate::{board, Archivist, Device, Link, Result, Setup};
+use crate::{board, Archivist, Browser, Device, Link, Result, Setup};
 use reqwest::{Certificate, Client, ClientBuilder};
 use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 use zemdb_client::ClientConfig;
+use zemdb_core::Schema;
 
 /// The secret of the client tokens. The server only listens on `127.0.0.1`, for the tests.
 pub const AUTH_SECRET: &str = "end-to-end tests of zemdb: client tokens";
@@ -16,9 +18,11 @@ pub const ADMIN_SECRET: &str = "end-to-end tests of zemdb: control plane";
 
 /// The room of a scenario.
 pub const ROOM: &str = "room";
+/// The name of its schema in the server.
+const SCHEMA: &str = "scenario";
 
 /// The directory of the harness.
-const HERE: &str = env!("CARGO_MANIFEST_DIR");
+pub(crate) const HERE: &str = env!("CARGO_MANIFEST_DIR");
 
 /// The ports of the tests: below those that the systems give to outgoing connections, so that no
 /// connection takes the port of a server while it is down.
@@ -34,6 +38,8 @@ pub struct Deployment {
     pub caddy: Process,
     /// The settings of the server that the test chose, also when it starts again.
     settings: Vec<(OsString, OsString)>,
+    /// That with which the room was created.
+    schema: OnceLock<Schema>,
     site: Site,
 }
 
@@ -89,6 +95,7 @@ impl Deployment {
             server: site.start_server(&settings).await?,
             caddy: site.start_caddy().await?,
             settings,
+            schema: OnceLock::new(),
             site,
         })
     }
@@ -164,20 +171,33 @@ impl Deployment {
     /// Creates the room [`ROOM`] of the scenarios, with the schema [`board`], and `lifecycle`,
     /// the settings in which it differs from those of the server.
     pub async fn create_room(&self, lifecycle: serde_json::Value) -> Result<()> {
-        let schema = serde_json::json!({ "schema_id": "board", "schema": board() });
-        self.admin("schemas", Some(schema)).await?;
-        self.create_another_room(ROOM, lifecycle).await
+        self.create_room_of(board(), lifecycle).await
+    }
+
+    /// As [`create_room`](Self::create_room), with `schema`, each of whose tables has the column
+    /// [`MARK`](crate::MARK).
+    pub async fn create_room_of(&self, schema: Schema, lifecycle: serde_json::Value) -> Result<()> {
+        let register = serde_json::json!({ "schema_id": SCHEMA, "schema": schema });
+        self.admin("schemas", Some(register)).await?;
+        self.create_another_room(ROOM, lifecycle).await?;
+        let created = self.schema.set(schema);
+        created.map_err(|_| "The deployment has a room already".into())
     }
 
     /// Creates the room `id`, with the schema of [`ROOM`], which was created before.
     pub async fn create_another_room(&self, id: &str, lifecycle: serde_json::Value) -> Result<()> {
         let room = serde_json::json!({
             "room_id": id,
-            "schema_id": "board",
+            "schema_id": SCHEMA,
             "lifecycle": lifecycle,
         });
         self.admin("rooms", Some(room)).await?;
         Ok(())
+    }
+
+    /// The schema of the room: [`board`], unless it was created with another one.
+    pub(crate) fn schema(&self) -> Schema {
+        self.schema.get().cloned().unwrap_or_else(board)
     }
 
     /// The last sequence that the server gave in the room.
@@ -227,11 +247,45 @@ impl Deployment {
         url: &str,
         config: ClientConfig,
     ) -> Result<Device> {
+        self.open(program, name, url, config, None).await
+    }
+
+    /// Starts `browser`, `chromium` or `firefox`.
+    pub async fn browser(&self, browser: &str) -> Result<Browser> {
+        let n = self.site.started.fetch_add(1, Ordering::Relaxed) + 1;
+        Browser::start(browser, &self.site.dir, &format!("{n}-{browser}")).await
+    }
+
+    /// As [`device`](Self::device), a client in a tab of `browser`, which shares its replica with
+    /// the other tabs of its person there. `program` is `src/bin/tab.rs`. The page is the reference
+    /// app, so the room has its schema, with the marks.
+    pub async fn tab(
+        &self,
+        program: &str,
+        browser: &Browser,
+        name: &str,
+        url: &str,
+        config: ClientConfig,
+    ) -> Result<Device> {
+        let socket = Some(browser.socket());
+        self.open(program, name, url, config, socket).await
+    }
+
+    async fn open(
+        &self,
+        program: &str,
+        name: &str,
+        url: &str,
+        config: ClientConfig,
+        browser: Option<PathBuf>,
+    ) -> Result<Device> {
         let setup = Setup {
             url: url.to_string(),
             dir: self.site.dir.join("devices").join(name),
             writes: PathBuf::new(),
             config,
+            schema: self.schema(),
+            browser,
         };
         let mut device = Device::new(name, program, self.site.ca(), setup);
         device.open().await?;
@@ -314,6 +368,7 @@ impl Site {
             // Where it keeps what does not go in its `storage`.
             .env("HOME", &self.dir)
             .env("E2E_CADDY_DIR", self.dir.join("caddy"))
+            .env("E2E_PAGE", Path::new(HERE).join("page/dist"))
             .env("E2E_PORT", self.port.to_string())
             .env("E2E_SERVER_PORT", self.upstream.to_string());
         let mut caddy = self.process("caddy", command)?;

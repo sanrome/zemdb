@@ -2,7 +2,7 @@
 
 use crate::deployment::AUTH_SECRET;
 use crate::process::DEADLINE;
-use crate::{board, verify, Deployment, Device, Replica, Result, Tokens, Written, ROOM};
+use crate::{verify, Deployment, Device, Replica, Result, Tokens, Written, ROOM};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,7 +12,7 @@ use zemdb_client::{
     endpoint, ClientConfig, FileMetadata, RoomHandle, TransportClient, TransportError, ZemdbClient,
 };
 use zemdb_core::{
-    decode_message, encode_message, ClientMessage, Operation, RoomId, SequencedOperation,
+    decode_message, encode_message, ClientMessage, Operation, RoomId, Schema, SequencedOperation,
     ServerMessage,
 };
 use zemdb_storage::{DiskStorageEngine, DiskStorageOptions};
@@ -121,6 +121,8 @@ impl Archivist {
 /// What there is at the end of a scenario, once its faults are healed.
 #[derive(Debug)]
 pub struct Ending {
+    /// That of the room.
+    pub schema: Schema,
     pub log: Vec<SequencedOperation>,
     pub writes: Vec<Written>,
     pub replicas: Vec<Replica>,
@@ -129,7 +131,7 @@ pub struct Ending {
 impl Ending {
     /// Checks it all ([`verify`]).
     pub fn verify(&self) -> Result<()> {
-        verify(&board(), &self.log, &self.writes, &self.replicas)
+        verify(&self.schema, &self.log, &self.writes, &self.replicas)
     }
 }
 
@@ -161,6 +163,7 @@ pub async fn ending(
     };
     let writes: Result<Vec<_>> = devices.iter().map(Device::writes).collect();
     Ok(Ending {
+        schema: deployment.schema(),
         log: archivist.log(head).await?,
         writes: writes?.concat(),
         replicas,
