@@ -389,6 +389,8 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 *Para los lotes que siguen:* una pestaña necesita el esquema de la app, no el de `board`; y mientras se recarga, solo puede tener escrituras en vuelo.
 
+*Un test intermitente, preexistente, que apareció en la CI de este lote en `main`:* `the_wait_for_the_handles_counts_from_the_lock` (`crates/client/src/tests/metadata.rs`, en Chrome) exigía que abrir el store tardara menos de 300 ms, y la máquina tardó 374. El código contaba bien. Ahora el test compara con el tiempo que pasó de verdad, y el margen de los demás tests del archivo pasa de 400 ms a 2,5 s, debajo de los 5 s que esperan los reintentos. Con una apertura demorada 600 ms a propósito, caen 3 de los tests de antes y ninguno de los de ahora; contar la espera desde antes del lock, o reintentar un error que no se reintenta, los sigue haciendo caer.
+
 ### Lote 6 · Los límites y los bytes hostiles
 - **El borde:** un frame de exactamente `MAX_FRAME_SIZE` pasa y uno con un byte más recibe 413, por HTTP/1.1 y HTTP/2, directo y a través de Caddy.
 - **Largos mentirosos:** un `Content-Length` mayor o menor que el cuerpo, un header de frame que declara más de lo que trae, cuerpos cortados y goteados.

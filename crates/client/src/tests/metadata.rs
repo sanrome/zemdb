@@ -20,8 +20,9 @@ use zemdb_storage::files::OpfsFiles;
 
 wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
-/// A margin for a moment in which a slow machine stalls.
-const LATE: Duration = Duration::from_millis(400);
+/// Longer than a slow machine takes for anything that does not wait, and shorter than
+/// [`RELEASE_WAIT`], for which a file is tried again.
+const LATE: Duration = Duration::from_millis(2500);
 
 /// A directory of its own for a test.
 fn dir() -> String {
@@ -157,12 +158,17 @@ async fn the_wait_for_the_handles_counts_from_the_lock() {
     let mut opening = pin!(store.open());
     let early = rt::timeout(Duration::from_millis(500), opening.as_mut()).await;
     assert!(early.is_err(), "the open did not wait for the lock");
+    let released = rt::now();
     drop(holder);
     let opened = rt::timeout(LATE, opening).await;
     opened.expect("the open did not come").unwrap();
     let wait = store.taken_wait();
-    let since_the_lock = RELEASE_WAIT - Duration::from_millis(300);
-    assert!(wait > since_the_lock && wait <= RELEASE_WAIT, "{wait:?}");
+    // It got the lock after this one let it go, so its wait is not over before this.
+    let since_the_lock = rt::now().saturating_duration_since(released);
+    assert!(
+        wait + since_the_lock >= RELEASE_WAIT && wait <= RELEASE_WAIT,
+        "{wait:?} left, {since_the_lock:?} after the lock"
+    );
     store.close().await;
     assert_eq!(store.taken_wait(), Duration::ZERO);
 }
