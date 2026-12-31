@@ -2,7 +2,7 @@
 
 use crate::process::{command, Process, DEADLINE};
 use crate::{board, Archivist, Device, Link, Result, Setup};
-use reqwest::{Certificate, Client};
+use reqwest::{Certificate, Client, ClientBuilder};
 use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use zemdb_client::ClientConfig;
 
 /// The secret of the client tokens. The server only listens on `127.0.0.1`, for the tests.
-pub(crate) const AUTH_SECRET: &str = "end-to-end tests of zemdb: client tokens";
+pub const AUTH_SECRET: &str = "end-to-end tests of zemdb: client tokens";
 /// The secret of the Control Plane.
 pub const ADMIN_SECRET: &str = "end-to-end tests of zemdb: control plane";
 
@@ -103,6 +103,16 @@ impl Deployment {
         self.site.url()
     }
 
+    /// The URL of the server itself, without the proxy.
+    pub fn server_url(&self) -> String {
+        self.site.server_url()
+    }
+
+    /// The certificate of the CA of the proxy.
+    pub fn ca(&self) -> PathBuf {
+        self.site.ca()
+    }
+
     /// A network of its own for a client, to the proxy.
     pub async fn link(&self) -> Result<Link> {
         Link::to(self.site.port).await
@@ -117,6 +127,11 @@ impl Deployment {
     /// An HTTP client that trusts the CA of the proxy.
     pub fn client(&self) -> Result<Client> {
         self.site.client()
+    }
+
+    /// As [`client`](Self::client), for a test to choose the rest, as its version of HTTP.
+    pub fn client_builder(&self) -> Result<ClientBuilder> {
+        self.site.client_builder()
     }
 
     /// Starts the server again, once it was killed or stopped, on the same data and port.
@@ -151,8 +166,13 @@ impl Deployment {
     pub async fn create_room(&self, lifecycle: serde_json::Value) -> Result<()> {
         let schema = serde_json::json!({ "schema_id": "board", "schema": board() });
         self.admin("schemas", Some(schema)).await?;
+        self.create_another_room(ROOM, lifecycle).await
+    }
+
+    /// Creates the room `id`, with the schema of [`ROOM`], which was created before.
+    pub async fn create_another_room(&self, id: &str, lifecycle: serde_json::Value) -> Result<()> {
         let room = serde_json::json!({
-            "room_id": ROOM,
+            "room_id": id,
             "schema_id": "board",
             "lifecycle": lifecycle,
         });
@@ -249,12 +269,13 @@ impl Site {
     }
 
     fn client(&self) -> Result<Client> {
+        Ok(self.client_builder()?.build()?)
+    }
+
+    fn client_builder(&self) -> Result<ClientBuilder> {
         let ca = Certificate::from_pem(&std::fs::read(self.ca())?)?;
-        let client = Client::builder()
-            .no_proxy()
-            .tls_certs_only([ca])
-            .timeout(DEADLINE);
-        Ok(client.build()?)
+        let client = Client::builder().no_proxy().tls_certs_only([ca]);
+        Ok(client.timeout(DEADLINE))
     }
 
     fn process(&self, name: &str, command: std::process::Command) -> Result<Process> {

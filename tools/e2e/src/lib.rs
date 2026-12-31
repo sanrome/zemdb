@@ -21,10 +21,10 @@ mod writes;
 
 pub use archivist::{ending, Archivist, Ending};
 pub use board::board;
-pub use deployment::{Deployment, ADMIN_SECRET, ROOM};
+pub use deployment::{Deployment, ADMIN_SECRET, AUTH_SECRET, ROOM};
 pub use device::{Answer, Ask, Device, Ends, Order, Reply, Setup, Tokens};
 pub use link::{Link, Rule, Way};
-pub use process::{alive, Process};
+pub use process::{alive, Memory, Process};
 pub use verify::{verify, Replica, Tables};
 pub use writes::{read_writes, Change, Registry, Write, Written, MARK};
 

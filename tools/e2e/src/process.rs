@@ -58,6 +58,35 @@ pub(crate) async fn eventually<T, F: Future<Output = Result<Option<T>>>>(
     answered.map_err(|_| format!("Not {what} in {DEADLINE:?}"))?
 }
 
+/// The memory of a process, in bytes: the resident one, with what it maps of its binary.
+#[derive(Clone, Copy, Debug)]
+pub struct Memory {
+    pub now: u64,
+    /// The most that it had so far.
+    pub peak: u64,
+    /// The most that it had reserved so far, touched or not: its address space, with the stacks of
+    /// its threads.
+    pub reserved: u64,
+}
+
+impl Memory {
+    fn of(pid: u32) -> Result<Self> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let field = |name: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name));
+            // One that ended, and that nobody waited for, does not have them.
+            let kib = line.and_then(|line| line.trim().strip_suffix(" kB"));
+            let kib: u64 = kib.ok_or_else(|| format!("{pid} has no {name}"))?.parse()?;
+            Result::<_>::Ok(kib * 1024)
+        };
+        Ok(Self {
+            now: field("VmRSS:")?,
+            peak: field("VmHWM:")?,
+            reserved: field("VmPeak:")?,
+        })
+    }
+}
+
 /// A process with its output in a log. Dropped, it is killed, and gone once the drop returns.
 #[derive(Debug)]
 pub struct Process {
@@ -110,6 +139,22 @@ impl Process {
     /// What it wrote so far.
     pub fn log(&self) -> Result<String> {
         Ok(String::from_utf8_lossy(&std::fs::read(&self.log)?).into_owned())
+    }
+
+    /// The memory that it has, as the system counts it. An error, if it ended. Linux only.
+    pub fn memory(&self) -> Result<Memory> {
+        Memory::of(self.pid())
+    }
+
+    /// Waits until its memory `is` as `what` says.
+    pub async fn until_memory(&mut self, what: &str, is: impl Fn(Memory) -> bool) -> Result<()> {
+        let pid = self.pid();
+        let holds = || {
+            let holds = Memory::of(pid).is_ok_and(&is);
+            async move { holds }
+        };
+        let waited = self.until(what, holds).await;
+        waited.map_err(|err| format!("With {:?}: {err}", self.memory()).into())
     }
 
     /// Waits until `is`, or fails if the process ends before, or if it takes too long.

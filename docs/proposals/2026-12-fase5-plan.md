@@ -138,7 +138,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 3c | El archivista y la verificación del final | 3b, DE6 | ✅ |
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ✅ |
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
-| 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ⏳ |
+| 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ✅ |
 | 7 | Saturación: deltas masivos y retención; las versiones largas | 4 | ⏳ |
 | 8 | La revisión de cierre y los documentos; la fase cierra | todos | ⏳ |
 
@@ -357,6 +357,39 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 - **Fuzzing** de cada ruta del Data Plane con un token válido y sin él, y de la ruta del SSE.
 - **Mientras tanto,** los clientes honestos de otra sala siguen escribiendo y convergen (INV-A3, INV-B5, INV-W1 ★). Al final, el servidor responde, no entró en pánico, y su memoria volvió a una cota escrita de antemano, a partir de los presupuestos de `ARCHITECTURE.md` §7.3.
 
+**Hecho** (31 de Diciembre de 2026).
+
+*Qué hay:* `tools/e2e/tests/limits/`: un miembro hostil de otra sala, y quien no tiene token, contra el servidor, por HTTP/1.1 y HTTP/2, directo y a través de Caddy, mientras los clientes de la sala de siempre escriben sin pausa y cada escritura se confirma. Un escenario prueba el borde exacto del frame, el de `/register` y los largos mentirosos; el otro, 300 pedidos al azar por vía con semilla fija, y un asedio que retiene cuerpos, respuestas y streams. Los dos juntos tardan entre 7 y 14 s. En el arnés, `Process::memory` y `until_memory`, y `Deployment::create_another_room`.
+
+*Las cotas de memoria,* escritas de antemano:
+- **En reposo, 43 MiB:** los eventos (1), el log en RAM de las dos salas (10) y 32 para el resto. Es la del final, y dos cuerpos de 16 MiB perdidos la pasan.
+- **Mientras se pide, 75 MiB:** la anterior más el presupuesto de respuestas (32). El asedio la pasa a propósito.
+- **Reservada, 256 MiB,** para los cuerpos que mienten: la memoria que se reserva y no se toca no aparece en la residente.
+
+*Tests agregados:* 3 de la memoria, vistos fallar contra un esqueleto, y los 2 escenarios, vistos fallar con mutaciones del servidor (en una copia) y del arnés, con el control en verde. La versión final pasó 20 veces seguidas y 24 con carga de CPU.
+
+*La revisión de delta* no encontró nada Alto. Encontró variantes del servidor que pasaban (cuerpos perdidos, 400 MiB reservados por mensaje, la reserva de una respuesta cortada que no vuelve, `/register` sin su tope), y ahora caen. Quitar solo `MAX_MESSAGE_VALUES` no hace caer nada: un mensaje de cliente lleva una sola operación, y `MAX_COLUMNS` corta antes; al quitar los dos, cae.
+
+*Un defecto encontrado, para decidir (DE9).* El servidor que rechaza un pedido sin haber leído todo su cuerpo cierra la conexión sin avisarlo con `connection: close`. Caddy la reusa y contesta 502, también a pedidos de otros: entre el 4 y el 7 % en las reproducciones, contra ninguno sin el ataque. Alcanza con cuerpos de 50 bytes y no hace falta un token válido. El SDK reintenta, y no se perdió ninguna escritura. Severidad propuesta: Media, preexistente; la revisión lo confirmó, y un prototipo que avisa el cierre lo llevó a cero. Mientras tanto, el pedido que recibe ese 502 se repite directo al servidor, y se juzga esa respuesta (`Wire::send`). **Cuando se arregle, hay que sacar esa repetición,** y el 502 que se le acepta al proxy en los cuerpos que llegan tarde.
+
+*Dos observaciones, para decidir:*
+- **Los cuerpos en vuelo no tienen presupuesto global,** ni está escrito como aceptado. Los acotan su tamaño, sus plazos y `max_connections`: 32 pedidos por conexión HTTP/2 son hasta 512 MiB por conexión. Hace falta un token.
+- **Con la configuración de fábrica del asignador, la memoria del servidor no vuelve:** queda en unos 350 MiB después de oleadas de 12 a 24 cuerpos, contra unos 20 con `MALLOC_MMAP_THRESHOLD_`, medido por la revisión. No crece. El escenario del asedio usa la variable, así que mide lo que el servidor retiene.
+
+*Interacciones revisadas:*
+- **El presupuesto de respuestas:** cada `snapshot/chunk` reserva un frame entero, así que el fuzzing los pide de a uno; varios a la vez reciben un 503 legítimo.
+- **Los snapshots enteros:** una sala toma dos a la vez, así que las vías prueban el borde una después de la otra.
+- **El asedio:** con la parte de un cliente llena, el resto alcanza para que otro entre, sincronice y abra su stream. Al soltarla, vuelve a ser suya.
+
+*Desvíos y límites:*
+- Por HTTP/1.1, Caddy entrega la respuesta temprana del servidor cuando termina de llegar el cuerpo, o al minuto: ahí no se prueba el cuerpo que queda mudo.
+- Un solo cuerpo perdido no pasa la cota.
+- Las respuestas y los streams retenidos van solo directo, por HTTP/1.1.
+- No se prueban HTTP/3 ni un token vencido con firma válida.
+
+*Para los lotes que siguen:*
+- **Lote 7:** `send_at_random` recibe la semilla y la cantidad de casos.
+
 ### Lote 7 · Saturación
 - **Deltas masivos:** un cliente vuelve con decenas de miles de operaciones de atraso y se pone al día por páginas (`has_more`), sin hueco ni repetición, mientras otros siguen escribiendo.
 - **Retención bajo saturación:** una cuota de disco chica y escritores sin pausa podan lo que un cliente atrasado necesita: recibe `BehindCompaction`, baja el snapshot de otro miembro y converge (INV-R4, INV-Y3 ★).
@@ -390,4 +423,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, también. **Lo que sigue:** los Lotes 5, 6 y 7, que se hacen en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conserva su revisión, su visto bueno y su commit.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, y el Lote 6, los límites, también. **Lo que sigue:** los Lotes 5 y 7, que, como el 6, se hacen en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conserva su revisión, su visto bueno y su commit.

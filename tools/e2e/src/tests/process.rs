@@ -95,3 +95,42 @@ async fn a_process_does_not_inherit_the_environment() {
     let mut names = env.lines().filter_map(|line| line.split('=').next());
     assert!(env.contains("PATH=") && names.all(known), "{env}");
 }
+
+#[tokio::test]
+async fn the_memory_of_a_process_is_what_it_holds_now_and_the_most_that_it_held() {
+    const TAKEN: u64 = 32 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    assert!(Command::new("mkfifo").arg(&go).status().unwrap().success());
+    // It takes 32 MiB, gives them back once it is told to, and waits.
+    let take = format!("taken=$(head -c {TAKEN} /dev/zero | tr '\\0' a)");
+    let wait = format!("read -r _ < {}", go.display());
+    let mut process = sh(&dir, &format!("{take}; {wait}; taken=; {wait}"));
+    let holds = process.until_memory("it holds it", |memory| memory.now >= TAKEN);
+    holds.await.unwrap();
+    std::fs::write(&go, "\n").unwrap();
+    let gave = process.until_memory("it gave it back", |memory| memory.now < TAKEN / 2);
+    gave.await.unwrap();
+    let memory = process.memory().unwrap();
+    assert!(memory.now > 0 && memory.now < TAKEN / 2, "{memory:?}");
+    assert!(memory.peak >= TAKEN, "{memory:?}");
+    assert!(memory.reserved > memory.peak, "{memory:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_memory_that_does_not_come_reaches_the_deadline_and_says_what_there_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut process = sh(&dir, "exec sleep 600");
+    let never = process.until_memory("it grew", |memory| memory.now > 1 << 40);
+    let err = never.await.unwrap_err().to_string();
+    assert!(err.contains("not it grew in 60s"), "{err}");
+    assert!(err.contains("Memory { now: "), "{err}");
+}
+
+#[tokio::test]
+async fn a_process_that_ended_has_no_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut process = sh(&dir, "exit 0");
+    process.exit().await.unwrap();
+    assert!(process.memory().is_err());
+}
