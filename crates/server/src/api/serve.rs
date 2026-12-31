@@ -28,6 +28,7 @@ use tokio::time::Instant;
 use tracing::{debug, error, info};
 
 use crate::api::router::{build_router, AppState, ResponseBudget, ShutdownSignal};
+use crate::api::unread_body::track_body;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 
@@ -64,7 +65,8 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 ///   not taken, so an SSE stream without events is never cut, and a client reading at least
 ///   one frame per timeout gets its whole response.
 ///
-/// The header timeout does not apply while a request is in progress.
+/// The header timeout does not apply while a request is in progress. An HTTP/1.1 request
+/// answered before its body was read is the last one of its connection, and its response says so.
 pub async fn serve_until_shutdown<F>(
     listener: TcpListener,
     state: AppState,
@@ -259,9 +261,11 @@ async fn serve_connection(
         let app = TowerToHyperService::new(app);
         hyper::service::service_fn(move |request: Request<Incoming>| {
             let in_progress = activity.begin_request();
+            let (request, unread) = track_body(request);
             let response = app.call(request);
             async move {
                 let mut response = response.await?;
+                unread.close_after(&mut response);
                 let budget = response.extensions_mut().remove::<ResponseBudget>();
                 // The request stays in progress until its response body is done or dropped.
                 Ok::<_, Infallible>(

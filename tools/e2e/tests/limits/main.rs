@@ -12,7 +12,9 @@ mod common;
 mod fuzz;
 mod wire;
 
-use attacks::{edge, hold_answers, hold_bodies, hold_streams, lies, send_at_random, Taken};
+use attacks::{
+    edge, hold_answers, hold_bodies, hold_streams, lies, send_at_random, send_refused, Taken,
+};
 use common::device;
 use futures::future::join_all;
 use reqwest::Method;
@@ -94,6 +96,39 @@ async fn hostile(wire: &Wire) -> Member {
     let reply = wire.ask(&member, &member.commit(0, team_of(0, 1))).await;
     assert_eq!(reply.status, 200, "{:?}", reply.message());
     member
+}
+
+/// How many requests of a member go through the proxy beside those that the server refuses.
+const REQUESTS: usize = 1000;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_costs_no_other_its_answer() {
+    let deployment = Deployment::start("refused", &[]).await.unwrap();
+    let room = deployment.create_room(serde_json::json!({}));
+    room.await.unwrap();
+    let [.., http1, http2] = Wire::all(&deployment);
+    let ana = Member::new(ROOM, "ana");
+    ana.join(&http2).await;
+    // The proxy sends them all through the connections that it keeps with the server.
+    let ended = AtomicBool::new(false);
+    let small = (0..4).map(|_| send_refused(&http1, &ana, 50, &ended));
+    let attack =
+        async { tokio::join!(join_all(small), send_refused(&http1, &ana, 2 << 20, &ended)) };
+    let asks = async {
+        for n in 0..REQUESTS {
+            let reply = http2.ask(&ana, &ana.heartbeat()).await;
+            assert_eq!(reply.status, 200, "the request {n}: {reply:?}");
+        }
+        ended.store(true, Ordering::Relaxed);
+    };
+    let ((small, large), ()) = tokio::join!(attack, asks);
+    assert!(
+        small.iter().all(|sent| *sent > 0) && large > 0,
+        "{small:?} {large}"
+    );
+    // The proxy waits 5 s to stop for each connection of a client that brought no request.
+    drop([http1, http2]);
+    deployment.finish().await.unwrap();
 }
 
 const MIB: u64 = 1 << 20;

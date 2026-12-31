@@ -1,7 +1,7 @@
 //! The ways to the server, and who sends it bytes through them: requests of the HTTP client, and
 //! raw HTTP/1.1, which may lie about its lengths.
 
-use reqwest::{Client, Method, RequestBuilder, Response, Url};
+use reqwest::{Client, Method, RequestBuilder, Response};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -28,8 +28,6 @@ pub struct Wire {
     pub http2: bool,
     pub proxied: bool,
     url: String,
-    /// The server itself, past the proxy.
-    server: Url,
     http: Client,
     tls: TlsConnector,
 }
@@ -56,7 +54,6 @@ impl Wire {
                 http2,
                 proxied,
                 url,
-                server: deployment.server_url().parse().unwrap(),
                 http: http.build().unwrap(),
                 tls: tls.clone(),
             }
@@ -85,35 +82,7 @@ impl Wire {
     pub async fn ask(&self, member: &Member, message: &ClientMessage) -> Reply {
         let request = self.post(&endpoint(message), &member.token);
         let request = request.body(encode_message(message).unwrap());
-        let response = self.send(|| request.try_clone().unwrap()).await;
-        Reply::of(response.unwrap()).await.unwrap()
-    }
-
-    /// The response of the server to `request`, which gives the same one each time.
-    ///
-    /// The server answers a request that it refuses by its headers without waiting for its body,
-    /// and closes the connection without saying so. The proxy then answers 502 to it, or to the
-    /// next one that it sends there, of whoever it is. So a 502 of the proxy says nothing of the
-    /// server, and the same request goes straight to it: its response is the one to judge, and a
-    /// server that breaks with it has none.
-    pub async fn send(&self, request: impl Fn() -> RequestBuilder) -> reqwest::Result<Response> {
-        let response = request().send().await?;
-        let of_proxy = response.status() == 502 && response.content_length() == Some(0);
-        if !(self.proxied && of_proxy) {
-            return Ok(response);
-        }
-        let mut straight = request().build()?;
-        let url = straight.url_mut();
-        let (path, query) = (url.path().to_string(), url.query().map(str::to_string));
-        *url = self.server.clone();
-        url.set_path(&path);
-        url.set_query(query.as_deref());
-        self.http.execute(straight).await
-    }
-
-    /// Whether `response`, of [`send`](Self::send), came this way, and not straight after a 502.
-    pub fn brought(&self, response: &Response) -> bool {
-        !self.proxied || response.url().port() != self.server.port()
+        Reply::to(request).await.unwrap()
     }
 
     /// A connection of its own, for raw bytes.

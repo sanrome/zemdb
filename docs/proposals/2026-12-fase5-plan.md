@@ -139,6 +139,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ✅ |
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
 | 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ✅ |
+| 6b | El cierre avisado de un pedido rechazado sin leer su cuerpo: los 502 que encontró el Lote 6 | 6, DE9 | ✅ |
 | 7 | Saturación: deltas masivos y retención; las versiones largas | 4 | ⏳ |
 | 8 | La revisión de cierre y los documentos; la fase cierra | todos | ⏳ |
 
@@ -370,7 +371,7 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 *La revisión de delta* no encontró nada Alto. Encontró variantes del servidor que pasaban (cuerpos perdidos, 400 MiB reservados por mensaje, la reserva de una respuesta cortada que no vuelve, `/register` sin su tope), y ahora caen. Quitar solo `MAX_MESSAGE_VALUES` no hace caer nada: un mensaje de cliente lleva una sola operación, y `MAX_COLUMNS` corta antes; al quitar los dos, cae.
 
-*Un defecto encontrado, para decidir (DE9).* El servidor que rechaza un pedido sin haber leído todo su cuerpo cierra la conexión sin avisarlo con `connection: close`. Caddy la reusa y contesta 502, también a pedidos de otros: entre el 4 y el 7 % en las reproducciones, contra ninguno sin el ataque. Alcanza con cuerpos de 50 bytes y no hace falta un token válido. El SDK reintenta, y no se perdió ninguna escritura. Severidad propuesta: Media, preexistente; la revisión lo confirmó, y un prototipo que avisa el cierre lo llevó a cero. Mientras tanto, el pedido que recibe ese 502 se repite directo al servidor, y se juzga esa respuesta (`Wire::send`). **Cuando se arregle, hay que sacar esa repetición,** y el 502 que se le acepta al proxy en los cuerpos que llegan tarde.
+*Un defecto encontrado, para decidir (DE9).* El servidor que rechaza un pedido sin haber leído todo su cuerpo cierra la conexión sin avisarlo con `connection: close`. Caddy la reusa y contesta 502, también a pedidos de otros: entre el 4 y el 7 % en las reproducciones, contra ninguno sin el ataque. Alcanza con cuerpos de 50 bytes y no hace falta un token válido. El SDK reintenta, y no se perdió ninguna escritura. Severidad propuesta: Media, preexistente; la revisión lo confirmó, y un prototipo que avisa el cierre lo llevó a cero. Mientras tanto, el pedido que recibe ese 502 se repite directo al servidor, y se juzga esa respuesta (`Wire::send`). **Lo arregla el Lote 6b,** que saca esa repetición, y el 502 que se le aceptaba al proxy en los cuerpos que llegan tarde.
 
 *Dos observaciones, para decidir:*
 - **Los cuerpos en vuelo no tienen presupuesto global,** ni está escrito como aceptado. Los acotan su tamaño, sus plazos y `max_connections`: 32 pedidos por conexión HTTP/2 son hasta 512 MiB por conexión. Hace falta un token.
@@ -389,6 +390,27 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 *Para los lotes que siguen:*
 - **Lote 7:** `send_at_random` recibe la semilla y la cantidad de casos.
+
+### Lote 6b · El cierre avisado de un pedido rechazado
+El arreglo del defecto que encontró el Lote 6 (DE9: Media, preexistente; el dueño del proyecto eligió arreglarlo en un lote propio).
+
+**Hecho** (31 de Diciembre de 2026).
+
+*Qué hay:* `crates/server/src/api/unread_body.rs`. En HTTP/1.1, si alguien contesta un pedido sin leer su cuerpo hasta el final:
+- **la respuesta avisa** con `Connection: close` que la conexión se cierra, así que el proxy no manda ahí el pedido siguiente;
+- **el servidor descarta el resto del cuerpo,** hasta `MAX_FRAME_SIZE` y por 5 s, así que quien todavía lo está mandando llega a leer su respuesta. No espera nada de un cuerpo cortado por tiempo (408), ni de quien mandó `Expect: 100-continue` y no recibió el permiso.
+
+*Medido con Caddy:* con cuerpos de 50 bytes que llegan 1 ms después de los headers, los 502 a pedidos ajenos pasan de 180 de 4000 a ninguno. Con cuerpos de 2 MiB, los del propio pedido rechazado pasan de 48 de 60 a ninguno.
+
+*Tests agregados:* 8 en `http_edge_tests`; 5 se vieron fallar sin el arreglo, y los otros 3 fijan lo que no tiene que cambiar. En `tools/e2e`, un escenario que falla siempre con el servidor anterior (5 de 5). Las tolerancias del Lote 6 salieron: `Wire::send` y el 502 en los cuerpos que llegan tarde. Sigue aceptado solo cuando el propio cliente corta su cuerpo.
+
+*Mutación inversa:* 10 mutaciones del arreglo, cada una con al menos un test que cae, y el control en verde. El escenario de `tools/e2e` no ve que falte solo el aviso, porque el descarte ya achica la ventana; eso lo fijan los tests del servidor.
+
+*La revisión de delta* no encontró nada Alto. Encontró, y se arreglaron acá:
+- **Media:** un pedido con `Expect: 100-continue` que ya había recibido el permiso y pasaba su límite seguía recibiendo 502 (52 de 60 a través de Caddy).
+- **Bajas:** un cuerpo mal formado cerraba sin avisar; el tope de tamaño y la exclusión de HTTP/2 no tenían un test que los fijara; y los documentos decían que el largo declarado alcanza para rechazar.
+
+*Aceptado:* un pedido rechazado cuyo cuerpo ya había llegado entero también cierra su conexión, que antes podía seguir. Cuesta una conexión nueva por rechazo.
 
 ### Lote 7 · Saturación
 - **Deltas masivos:** un cliente vuelve con decenas de miles de operaciones de atraso y se pone al día por páginas (`has_more`), sin hueco ni repetición, mientras otros siguen escribiendo.
@@ -423,4 +445,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, y el Lote 6, los límites, también. **Lo que sigue:** los Lotes 5 y 7, que, como el 6, se hacen en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conserva su revisión, su visto bueno y su commit.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, y el Lote 6, los límites, también, y el Lote 6b arregló los 502 que encontró el 6. **Lo que sigue:** los Lotes 5 y 7, que, como el 6, se hacen en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conserva su revisión, su visto bueno y su commit.

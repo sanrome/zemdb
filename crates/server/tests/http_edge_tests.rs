@@ -1022,3 +1022,197 @@ async fn a_stream_ends_when_its_token_expires() {
     assert!(!text.contains("event: ops"), "{text}");
     server.shutdown().await;
 }
+
+/// The head of a `POST` to `path` with `token`, whose body has what `length` says.
+fn post_head(path: &str, token: &str, length: &str) -> Vec<u8> {
+    format!(
+        "POST {path} HTTP/1.1\r\nhost: zemdb\r\nauthorization: Bearer {token}\r\n{length}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// Reads one response, whose body has a `Content-Length`, and returns its head in lowercase.
+async fn read_response(stream: &mut TcpStream) -> String {
+    let mut received = Vec::new();
+    loop {
+        if let Some(end) = received.windows(4).position(|end| end == b"\r\n\r\n") {
+            let head = String::from_utf8(received[..end].to_vec()).unwrap();
+            let head = head.to_lowercase();
+            let mut lines = head.lines();
+            let length = lines.find_map(|line| line.strip_prefix("content-length: "));
+            let length: usize = length.unwrap().parse().unwrap();
+            if received.len() >= end + 4 + length {
+                return head;
+            }
+        }
+        assert_ne!(stream.read_buf(&mut received).await.unwrap(), 0);
+    }
+}
+
+fn says_close(head: &str) -> bool {
+    head.lines().any(|line| line == "connection: close")
+}
+
+#[tokio::test]
+async fn a_request_refused_before_its_body_arrives_closes_its_connection_and_says_so() {
+    let server = start_server(|_| ()).await;
+    let room = format!("/rooms/{}", server.room_id);
+    let (short, long) = ("content-length: 50", "content-length: 1000000");
+    let refusals = [
+        (format!("{room}/commit"), short, 0, "401"),
+        (
+            format!("{room}/commit"),
+            "transfer-encoding: chunked",
+            0,
+            "401",
+        ),
+        // Longer than a registration may be, and still on its way.
+        (format!("{room}/register"), long, 100_000, "413"),
+        ("/nothing".to_string(), short, 0, "404"),
+    ];
+    for (path, length, sent, status) in refusals {
+        let mut stream = TcpStream::connect(server.addr).await.unwrap();
+        let request = [post_head(&path, "bad", length), vec![0; sent]].concat();
+        stream.write_all(&request).await.unwrap();
+        let head = read_response(&mut stream).await;
+        assert!(head.starts_with(&format!("http/1.1 {status}")), "{head}");
+        assert!(says_close(&head), "{path}: {head}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_body_of_a_refused_request_is_taken_until_its_end() {
+    let server = start_server(|_| ()).await;
+    let path = format!("/rooms/{}/commit", server.room_id);
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let length = 8 << 20;
+    let head = post_head(&path, "bad", &format!("content-length: {length}"));
+    stream.write_all(&head).await.unwrap();
+    assert!(says_close(&read_response(&mut stream).await));
+    // A client that still sends it finds the connection open, and then closed without an error.
+    stream.write_all(&vec![0; length]).await.unwrap();
+    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_request_does_not_hold_its_connection_for_a_body_without_an_end() {
+    let server = start_server(|_| ()).await;
+    let path = format!("/rooms/{}/commit", server.room_id);
+    let head = post_head(&path, "bad", "content-length: 1000000000");
+    let mut silent = TcpStream::connect(server.addr).await.unwrap();
+    silent.write_all(&head).await.unwrap();
+    let mut endless = TcpStream::connect(server.addr).await.unwrap();
+    endless.write_all(&head).await.unwrap();
+    let start = Instant::now();
+    // One that sends without a pause is cut by how much it sends.
+    let sends = async {
+        let mut sent = 0;
+        while endless.write_all(&[0; 64 * 1024]).await.is_ok() {
+            sent += 64 * 1024;
+        }
+        sent
+    };
+    let waits = assert_closed_after(&mut silent, start, Duration::from_secs(4));
+    let (sent, ()) = tokio::join!(sends, waits);
+    assert!(sent < 4 * MAX_FRAME_SIZE, "{sent}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_request_that_waits_to_send_its_body_is_not_asked_for_it() {
+    let server = start_server(|_| ()).await;
+    let path = format!("/rooms/{}/commit", server.room_id);
+    let length = "content-length: 50\r\nexpect: 100-continue";
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let start = Instant::now();
+    stream
+        .write_all(&post_head(&path, "bad", length))
+        .await
+        .unwrap();
+    let received = String::from_utf8(read_until_closed(&mut stream).await).unwrap();
+    assert!(received.starts_with("HTTP/1.1 401"), "{received}");
+    assert!(start.elapsed() < Duration::from_secs(4));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_whose_body_was_read_leaves_its_connection_open() {
+    let server = start_server(|_| ()).await;
+    let path = format!("/rooms/{}/register", server.room_id);
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let body = server.register_frame();
+    let whole = format!("content-length: {}", body.len());
+    let whole = [post_head(&path, &server.token, &whole), body.clone()].concat();
+    let mut chunked = post_head(&path, &server.token, "transfer-encoding: chunked");
+    chunked.extend(format!("{:x}\r\n", body.len()).into_bytes());
+    chunked.extend(body);
+    chunked.extend(b"\r\n0\r\n\r\n");
+    for request in [&whole, &chunked, &whole] {
+        stream.write_all(request).await.unwrap();
+        let head = read_response(&mut stream).await;
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(!says_close(&head), "{head}");
+    }
+    // One without a body, neither.
+    get_not_found(&mut stream).await;
+    get_not_found(&mut stream).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_request_that_was_asked_for_its_body_can_send_it() {
+    let server = start_server(|_| ()).await;
+    let path = format!("/rooms/{}/register", server.room_id);
+    let len = 4 << 20;
+    let length = format!("content-length: {len}\r\nexpect: 100-continue");
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let head = post_head(&path, "bad", &length);
+    stream.write_all(&head).await.unwrap();
+    assert!(read_head(&mut stream).await.starts_with(b"HTTP/1.1 100"));
+    stream.write_all(&vec![0; len]).await.unwrap();
+    let head = read_response(&mut stream).await;
+    assert!(
+        head.starts_with("http/1.1 413") && says_close(&head),
+        "{head}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_whose_body_is_broken_closes_its_connection_and_says_so() {
+    let server = start_server(|_| ()).await;
+    let path = format!("/rooms/{}/register", server.room_id);
+    let mut request = post_head(&path, "bad", "transfer-encoding: chunked");
+    request.extend(b"zz\r\n");
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    stream.write_all(&request).await.unwrap();
+    let head = read_response(&mut stream).await;
+    assert!(
+        head.starts_with("http/1.1 400") && says_close(&head),
+        "{head}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_refused_over_http2_ends_only_its_stream_and_at_once() {
+    let server = start_server(|config| config.max_connections = 1).await;
+    let client = http2_client();
+    let (body, rest) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(1);
+    let rest = futures::stream::unfold(rest, |mut rest| async {
+        rest.recv().await.map(|part| (part, rest))
+    });
+    let url = server.url(&format!("/rooms/{}/commit", server.room_id));
+    let request = client.post(url).bearer_auth("bad");
+    let request = request.body(reqwest::Body::wrap_stream(rest));
+    assert_eq!(request.send().await.unwrap().status(), 401);
+    // Nothing takes the rest of its body.
+    let ended = tokio::time::timeout(Duration::from_secs(4), body.closed());
+    ended.await.expect("the stream must end");
+    // The connection goes on: the server takes no other.
+    let other = client.get(server.url("/nothing")).send().await;
+    assert_eq!(other.unwrap().status(), 404);
+    server.shutdown().await;
+}

@@ -6,8 +6,8 @@ use crate::wire::{team_of, Member, Reply, Socket, Wire};
 use futures::future::join_all;
 use futures::StreamExt;
 use reqwest::Method;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -46,15 +46,13 @@ pub async fn edge(wire: &Wire, member: &Member) {
     let snapshot = snapshot(MAX_FRAME_SIZE);
     let hash = ServerMessage::compute_snapshot_hash(&snapshot);
     let head = member.head(wire).await;
-    // How many answers of each status came this way: a 502 of the proxy is not one of them.
-    let brought = RefCell::new(BTreeMap::<_, usize>::new());
     for says_its_length in [true, false] {
         let post = |route: &'static str, body: Vec<u8>| {
-            let request = move || {
+            let request = {
                 let request = wire.post(&member.path(route), &member.token);
                 let request = request.header("x-snapshot-head-seq", head.get());
                 match says_its_length {
-                    true => request.body(body.clone()),
+                    true => request.body(body),
                     false => {
                         let parts: Vec<_> = body.chunks(1 << 20).map(<[u8]>::to_vec).collect();
                         let parts = futures::stream::iter(parts).map(Ok::<_, std::io::Error>);
@@ -62,14 +60,7 @@ pub async fn edge(wire: &Wire, member: &Member) {
                     }
                 }
             };
-            let brought = &brought;
-            async move {
-                let response = wire.send(request).await?;
-                let came = usize::from(wire.brought(&response));
-                let reply = Reply::of(response).await?;
-                *brought.borrow_mut().entry(reply.status).or_default() += came;
-                reqwest::Result::Ok(reply)
-            }
+            Reply::to(request)
         };
         let over = |mut body: Vec<u8>| {
             body.push(0);
@@ -108,10 +99,27 @@ pub async fn edge(wire: &Wire, member: &Member) {
             assert!(refused, "{context}: {route}: {reply:?}");
         }
     }
-    let brought = brought.into_inner();
-    for status in [200, 400, 401, 413] {
-        assert!(brought[&status] > 0, "{}: {status}: {brought:?}", wire.name);
+}
+
+/// Requests of whoever has no token, one after the other until `ended`, whose body is of `len`
+/// bytes and comes a moment after its head: the server may refuse them before it arrives. Each one
+/// is told so. Gives how many.
+pub async fn send_refused(wire: &Wire, member: &Member, len: usize, ended: &AtomicBool) -> usize {
+    let mut sent = 0;
+    while !ended.load(Ordering::Relaxed) {
+        let body = futures::stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Ok::<_, std::io::Error>(vec![0; len])
+        });
+        let request = wire.post(&member.path("commit"), "bad");
+        let request = request.header("content-length", len);
+        let reply = Reply::to(request.body(reqwest::Body::wrap_stream(body))).await;
+        let refused = |reply: &Reply| reply.is_error(401, ErrorCode::Unauthorized);
+        let told = reply.as_ref().is_ok_and(refused);
+        assert!(told, "{}: {len} bytes, after {sent}: {reply:?}", wire.name);
+        sent += 1;
     }
+    sent
 }
 
 /// The registration of `member` with `token`.
@@ -151,8 +159,7 @@ pub async fn lies(wire: &Wire, member: &Member) {
     }
     for (route, frame) in frames_that_say_more(member) {
         let request = wire.post(&member.path(route), &member.token).body(frame);
-        let response = wire.send(|| request.try_clone().unwrap()).await;
-        let reply = Reply::of(response.unwrap()).await.unwrap();
+        let reply = Reply::to(request).await.unwrap();
         let refused = reply.is_error(400, ErrorCode::BadRequest);
         assert!(refused, "{}: {route}: {reply:?}", wire.name);
     }
@@ -256,13 +263,12 @@ async fn http2_lies(wire: &Wire, member: &Member, commit: &[u8]) {
 }
 
 /// Refused by the server, with its frame or before its routes; or by the proxy, whose request to
-/// the server broke. One that is `late` has to be told so, unless the proxy was still sending it
-/// when the server, which had answered, closed the connection.
+/// the server broke with the one it was given. One that is `late` has to be told so.
 fn assert_refused(wire: &Wire, name: &str, reply: &Reply, late: bool) {
     let refused = match reply.status {
         408 => reply.is_error(408, ErrorCode::RequestTimeout),
-        502 => wire.proxied && reply.body.is_empty(),
         _ if late => false,
+        502 => wire.proxied && reply.body.is_empty(),
         400..=499 => reply.body.is_empty() || reply.is_error(400, ErrorCode::BadRequest),
         _ => false,
     };
@@ -402,8 +408,7 @@ async fn stray(wire: &Wire, member: &Member) {
     for (method, path) in strays.into_iter().chain(methods) {
         let request = wire.request(method.clone(), path, Some(&member.token));
         let request = request.body("ZM");
-        let response = wire.send(|| request.try_clone().unwrap()).await;
-        let reply = Reply::of(response.unwrap()).await.unwrap();
+        let reply = Reply::to(request).await.unwrap();
         let refused = [400, 404, 405].contains(&reply.status);
         let refused = refused && reply.is_error(reply.status, ErrorCode::BadRequest);
         assert!(refused, "{}: {method} {path}: {reply:?}", wire.name);
@@ -462,8 +467,8 @@ async fn random(
             .body(body.clone());
     }
     let sent = format!("{token:?} {seq:?}, damaged: {damaged}, {body:02x?}");
-    let mut response = wire
-        .send(|| request.try_clone().unwrap())
+    let mut response = request
+        .send()
         .await
         .map_err(|err| format!("{err:?}: {sent}"))?;
     let status = response.status().as_u16();
