@@ -162,8 +162,17 @@ impl Deployment {
 
     /// The last sequence that the server gave in the room.
     pub async fn head(&self) -> Result<u64> {
+        self.bound("head_seq").await
+    }
+
+    /// The first sequence that the server keeps in the log of the room: past 1, it pruned it.
+    pub async fn tail(&self) -> Result<u64> {
+        self.bound("tail_seq").await
+    }
+
+    async fn bound(&self, name: &str) -> Result<u64> {
         let room = self.admin(&format!("rooms/{ROOM}"), None).await?;
-        Ok(room["head_seq"].as_u64().ok_or("A room without a head")?)
+        Ok((room[name].as_u64()).ok_or_else(|| format!("A room without {name}: {room}"))?)
     }
 
     /// A request to the Control Plane, straight to the server, whatever happens to the proxy: a

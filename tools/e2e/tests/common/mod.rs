@@ -1,8 +1,14 @@
-//! The clients of the scenarios and their rows, in the schema of [`zemdb_e2e::board`].
+//! The clients of the scenarios and their rows, in the schema of [`zemdb_e2e::board`], and how a
+//! scenario ends. Each file of tests uses a part.
+
+#![allow(dead_code)]
 
 use std::time::Duration;
 use zemdb_client::{ClientConfig, Key, Row};
-use zemdb_e2e::{Deployment, Device};
+use zemdb_e2e::{ending, Archivist, Deployment, Device, Ending};
+
+/// The longest that a condition may take: it only cuts a test that hangs.
+const LIMIT: Duration = Duration::from_secs(60);
 
 pub const CLIENT: &str = env!("CARGO_BIN_EXE_client");
 
@@ -29,4 +35,32 @@ pub fn team(id: i64, name: &str) -> Row {
 
 pub fn id(id: i64) -> Key {
     Key::new().with("id", id)
+}
+
+/// Waits until `is`, which is `what`.
+pub async fn until(what: &str, mut is: impl AsyncFnMut() -> bool) {
+    let holds = async {
+        while !is().await {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let held = tokio::time::timeout(LIMIT, holds).await;
+    held.unwrap_or_else(|_| panic!("Not {what} in {LIMIT:?}"));
+}
+
+/// Ends a scenario that heals: every replica reaches the log by itself, which verifies them and
+/// every write, and every process ends well.
+pub async fn converge(
+    deployment: Deployment,
+    archivist: Archivist,
+    devices: Vec<Device>,
+) -> Ending {
+    let ending = ending(&deployment, &archivist, &devices).await.unwrap();
+    ending.verify().unwrap();
+    for device in devices {
+        device.stop().await.unwrap();
+    }
+    archivist.stop().await.unwrap();
+    deployment.finish().await.unwrap();
+    ending
 }

@@ -136,7 +136,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 3a | El registro de escrituras, el oráculo y el verificador | 1, DE6 | ✅ |
 | 3b | El cliente como proceso | 3a, DE5 | ✅ |
 | 3c | El archivista y la verificación del final | 3b, DE6 | ✅ |
-| 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ⏳ |
+| 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ✅ |
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
 | 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ⏳ |
 | 7 | Saturación: deltas masivos y retención; las versiones largas | 4 | ⏳ |
@@ -325,6 +325,28 @@ De las Bajas se corrigió, entre otras, que una conexión nueva con la red muda 
 5. **`SIGKILL` de un cliente** mientras escribe, y mientras instala un snapshot: reabre sobre su directorio y converge.
 6. **El servidor caído y Caddy vivo:** los 502 se tratan como fallas de red, no como una respuesta del servidor (INV-K17).
 
+**Hecho** (30 de Diciembre de 2026).
+
+*Qué hay:* los seis escenarios, en `tools/e2e/tests/faults.rs`, con clientes como procesos. Cada uno termina en `converge` (`tests/common/mod.rs`): toda réplica llega por sus medios al head, se verifica el log entero, y todo proceso termina bien. Al arnés le faltaba solo `Deployment::tail`.
+
+*Tests agregados:* 7; el escenario 5 son dos. Cada uno exige sus escrituras confirmadas, y no solo que el final verifique:
+- **La sala partida:** se confirman todas las de la mitad que siguió, y ninguna escritura queda incierta. Las que iban en camino al cortar terminan confirmadas u `Offline`, según cómo encontraron la red.
+- **La respuesta perdida,** de tres formas: tarde, con la red muda; perdida con su conexión, y pedida otra vez; y fuera de `write_timeout`.
+- **Las muertes:** una cuenta solo si encontró algo a medias (escrituras en vuelo, o el snapshot sin su nombre final), y el test sigue hasta juntar cuatro. Suponer que siempre quedaba algo en vuelo hizo fallar una repetición.
+- **Los eventos:** un cliente de la sala partida y uno de la caída del servidor siguen la sala por el stream, con el heartbeat más largo que admite la configuración. Si el stream no vuelve, se nota antes de que el heartbeat lo tape.
+
+*Mutaciones:* 12, once del servidor, el cliente y el storage y una del arnés, cada una detectada, con un control sin mutar en verde. Entre ellas: confirmar sin escribir en el log, olvidar la deduplicación al reiniciar, instalar el snapshot sin un archivo aparte, y no reabrir el stream. Una encontró que nadie comprobaba `tail`.
+
+*La revisión de delta* no encontró nada Alto ni un defecto del producto. La Media: un bucle sin tope en el escenario 1, que con un cliente que no se recupera colgaba el test; también lo mostró una mutación. De las Bajas, se corrigieron las tres: el orden se comprobaba casi solo al final, ningún escenario usaba los eventos, y un comentario no era cierto.
+
+*Interacciones revisadas:*
+- **La caída del servidor:** en 47 de las 48 caídas que midió la revisión había escrituras secuenciadas y sin confirmar; ninguna se perdió ni se repitió.
+- **Un `SIGKILL` no prueba el `fsync`:** el sistema operativo conserva lo escrito.
+- **El 502 de Caddy:** no detiene al worker ni cambia la réplica. Queda a la vista que cuenta como conexión: con el servidor caído, la escritura termina `OutcomeUnknown` y no `Offline`. No rompe ninguna invariante; el test admite los dos finales hasta que se decida.
+
+*Para los lotes que siguen:*
+- **Lote 7:** el atraso del escenario 1 entra en un solo lote, así que la puesta al día por páginas queda sin probar.
+
 ### Lote 5 · Navegadores y nativos a la vez
 Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y procesos nativos, en una misma sala. Votan todos a la vez; una página se recarga; una pestaña líder se cierra con escrituras de otra en vuelo; un nativo sube el snapshot que instala un navegador, y al revés. Las filas se comparan entre lenguajes.
 **Interacción a revisar:** los scripts de hoy de la app en TypeScript usan las rutas `/harness/...` de `tools/browser`; acá las contesta el arnés, detrás del mismo origen.
@@ -368,4 +390,4 @@ Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y pro
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. **Lo que sigue:** el Lote 4.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, también. **Lo que sigue:** los Lotes 5, 6 y 7, que se hacen en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conserva su revisión, su visto bueno y su commit.
