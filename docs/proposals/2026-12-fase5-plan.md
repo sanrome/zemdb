@@ -140,7 +140,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ✅ |
 | 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ✅ |
 | 6b | El cierre avisado de un pedido rechazado sin leer su cuerpo: los 502 que encontró el Lote 6 | 6, DE9 | ✅ |
-| 7 | Saturación: deltas masivos y retención; las versiones largas | 4 | ⏳ |
+| 7 | Saturación: deltas masivos y retención; las versiones largas | 4 | ✅ |
 | 8 | La revisión de cierre y los documentos; la fase cierra | todos | ⏳ |
 
 Los Lotes 5, 6 y 7 no dependen entre sí.
@@ -457,6 +457,41 @@ El arreglo del defecto que encontró el Lote 6 (DE9: Media, preexistente; el due
 - **Los topes:** más streams que `max_sse_streams` y más conexiones que `max_connections`. Lo que se rechaza es reintentable, y termina al soltar la carga.
 - **Las versiones largas** de los Lotes 4 a 7, con semillas al azar, en `randomized.yml`.
 
+**Hecho** (31 de Diciembre de 2026).
+
+*Qué hay:* `tools/e2e/tests/saturation.rs`, con cuatro escenarios que terminan con la verificación contra el log. No hizo falta cambiar producción.
+- **Muy atrasado:** un cliente se pone al día con 20.000 operaciones, por páginas, mientras los demás escriben.
+- **Detrás de la cuota:** la cuota chica poda lo que a un cliente le falta. Recibe `BehindCompaction`, sigue desde el snapshot que sube otro miembro y converge.
+- **Sin lugar para el stream:** con `max_sse_streams` lleno, el cliente recibe `RateLimited`, sigue al día sin eventos y abre el stream cuando hay lugar.
+- **Sin conexión:** con `max_connections` lleno, el cliente espera y termina bien al soltar la carga.
+
+Las versiones largas corren en el job `e2e` de `randomized.yml`, con tres semillas cada una (de 20.000 a 80.000 operaciones la primera). La semilla se imprime siempre.
+
+*Tests agregados:* 4 cortos y 4 largos. Pasaron a la primera, así que se vieron fallar con las mutaciones. Las largas pasaron 4 de 4 en release también sobre los Lotes 4 a 6b, en 342 s.
+
+*Mutaciones:* 16, cada una detectada, con controles sin mutar en verde.
+- **Servidor (12):** la cuota que no poda; la poda que ignora a los atrasados; `has_more` siempre falso; una página con un hueco y una con una repetición; «estás al día» en vez de `BehindCompaction`; no designar quién sube el snapshot; streams sin tope; un lugar que no se libera; el tope contestado como `EventsDisabled`; conexiones sin tope; un permiso de conexión que no vuelve.
+- **Cliente (4):** no volver a pedir el stream; dejar de paginar; no bajar el snapshot; perder el contenido de páginas.
+- La de dejar de paginar sobrevivía, porque los latidos seguidos la tapaban. Ahora el atrasado se pone al día en un solo `sync`.
+
+*La revisión de delta* no encontró nada Alto. Un Medio, corregido: el atrasado podía perder páginas enteras sin que se viera, porque las filas se reescribían. Ahora una escritura de cada 50 tiene una fila propia. También se corrigieron cinco Bajas.
+
+*Interacciones revisadas:*
+- **La cuota** se aplica cada 30 s, y antes de podar comprime hasta 4 segmentos por pasada. Por eso la espera de la poda llega a 180 s, y no a los 60 s del resto del arnés.
+- **La poda** la retiene un cliente conectado y atrasado, hasta que vence su lease de 90 s.
+- **El snapshot:** la demanda, la designación y la subida por otro miembro.
+- **Los streams:** los reintentos tras el 429, y el tope de 2 por cliente y sala.
+- **Las conexiones:** las que no entran esperan en el backlog de TCP, también los pedidos que Caddy o el cliente ya abandonaron.
+- **La CI:** el job `e2e` de cada push suma entre 35 y 50 s.
+
+*Desvíos y límites:*
+- Con el servidor lleno, también puede esperar un cliente que ya tenía una conexión abierta, si su cliente HTTP marca otra. No es un defecto.
+- Las corridas semanales en macOS y Windows, sin TLS, quedan pendientes: el arnés es solo para Linux.
+- Las versiones largas de los Lotes 4, 5 y 6, que este lote también tenía que traer, no están hechas.
+- El job nuevo de `randomized.yml` no se corrió en GitHub.
+
+*Para los lotes que siguen:* el job semanal corre todo lo marcado `#[ignore]` en `tools/e2e`. Las versiones largas de los Lotes 4, 5 y 6 se van a enganchar solas con esa marca y `common::seeds`. Si alguna necesita algo más que Caddy, como un navegador, hay que instalarlo en el job.
+
 ### Lote 8 · La revisión de cierre y los documentos
 - **La revisión** (`docs/METODOLOGIA.md` §6), de contexto fresco y solo lectura, sobre el delta de la fase. Además del criterio de `INVARIANTES.md` §1.4, responde si cada escenario falla cuando se rompe a propósito lo que dice probar.
 - **Los documentos:** la receta de despliegue del `README.md`, con lo que mostraron las pruebas; `ARCHITECTURE.md` §9.2 con `tools/e2e`; `ROADMAP.md`; y qué falta para publicar la v0.1.
@@ -484,4 +519,4 @@ El arreglo del defecto que encontró el Lote 6 (DE9: Media, preexistente; el due
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, y el Lote 6, los límites, también, y el Lote 6b arregló los 502 que encontró el 6. El Lote 5, los navegadores y los nativos a la vez, también está hecho. **Lo que sigue:** el Lote 7, que, como el 5 y el 6, se hizo en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conservó su revisión, su visto bueno y su commit.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, y el Lote 6, los límites, también, y el Lote 6b arregló los 502 que encontró el 6. El Lote 5, los navegadores y los nativos a la vez, también está hecho. El Lote 7, la saturación, también. Los Lotes 5, 6 y 7 se hicieron en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conservó su revisión, su visto bueno y su commit. **Lo que sigue:** el Lote 8, la revisión de cierre, y las versiones largas de los Lotes 4, 5 y 6, que faltan.

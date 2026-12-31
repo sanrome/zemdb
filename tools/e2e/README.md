@@ -28,6 +28,12 @@ cd packages/zemdb/example && npm ci && npx tsc -p ../../../tools/e2e/page && npx
 
 `E2E_BROWSERS` gives the two browsers, `chromium firefox` by default. A machine without Firefox runs them with `E2E_BROWSERS="chromium chromium"`.
 
+The long tests are ignored, and run every week (`randomized.yml`). They take their choices from a seed, which they print: `E2E_SEED` sets the first one, and `E2E_SEEDS` how many.
+
+```bash
+cargo test --release -- --ignored --nocapture --test-threads=1
+```
+
 ## What there is
 
 - `src/process.rs`: a process with its log in a file, which does not outlive its test: it is killed when it is dropped, unless the process of the tests is itself killed. It does not inherit the environment, but for the `PATH` and little else. One that ends by itself, with an error or with a panic in its log fails the test, with the end of its log. It also tells the memory of the process: what it has now, its peak, and the most that it reserved.
@@ -43,10 +49,11 @@ cd packages/zemdb/example && npm ci && npx tsc -p ../../../tools/e2e/page && npx
 - `page/browser.mjs` and `src/browser.rs`: a `Browser`, driven with Playwright, whose tabs share their storage.
 - `src/bin/tab.rs`: the process of a tab, which takes the orders of a `Device` and passes them to its page. It keeps the registry of the writes, which outlives the page. Killed, its tab closes, as when a person closes it.
 - `tests/browsers.rs`: browsers and native clients in the same room.
+- `tests/saturation.rs`: a client far behind, one behind what the quota prunes, and more streams and more connections than the server takes, each with a long version.
 - `tests/harness.rs`, the harness itself, `tests/link.rs`, the network, in front of an echo server and in a deployment, `tests/clients.rs`, the clients, `tests/endings.rs`, their endings, verified against the log, `tests/faults.rs`, the scenarios where the network, the server or a client fails, `tests/verify.rs`, the verification, against logs and registries made up, and `tests/ranking.rs`, the scenarios of the app.
 - `tests/limits/`: the limits of the server, against a hostile member of a second room (`Deployment::create_another_room`) and whoever has no token, in HTTP/1.1 and HTTP/2, straight and through the proxy: the largest frame and the largest registration, and one byte more, bodies that lie about their length or never arrive, requests at random to every route, and bodies, responses and streams held on purpose. Meanwhile the clients of the other room write, and at the end they converge and the memory of the server (`Process::until_memory`) is under a bound that follows from its budgets. The seed is fixed, and a failure says it with the case and the request. A third test sends requests without a token whose bodies come after their heads, through the proxy, beside the requests of a member: every one gets its own answer, and none a 502 of the proxy.
 
 ## Rules
 
-- **No fixed waits:** a test waits for a condition, with a long deadline (60 s) that only cuts one that hangs. No test is retried: one that fails at times is looked into as a defect.
+- **No fixed waits:** a test waits for a condition, with a long deadline (60 s) that only cuts one that hangs. The wait for the quota to prune is the exception, with 180 s: the server applies it every 30 s. No test is retried: one that fails at times is looked into as a defect.
 - **`finish` ends a test that passes.** It checks that the server and the proxy still ran and that they stop well, and deletes the directory. A test that fails leaves it, with the logs and the data of the server; the CI uploads it.

@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zemdb_client::{ClientConfig, Key, Row};
 use zemdb_e2e::{ending, Archivist, Deployment, Device, Ending};
 
@@ -63,4 +63,24 @@ pub async fn converge(
     archivist.stop().await.unwrap();
     deployment.finish().await.unwrap();
     ending
+}
+
+/// The milliseconds of the clock.
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_millis().try_into().unwrap()
+}
+
+/// The seeds of a long test: as many as `E2E_SEEDS`, or `count`, from `E2E_SEED`, or from the
+/// clock. Each is printed before it runs. It repeats what the test chooses, and not how the
+/// processes interleave.
+pub fn seeds(count: u64) -> impl Iterator<Item = u64> {
+    let setting = |name| std::env::var(name).ok().map(|value| value.parse().unwrap());
+    let first: u64 = setting("E2E_SEED").unwrap_or_else(now);
+    let count = setting("E2E_SEEDS").unwrap_or(count);
+    (0..count)
+        .map(move |n| first.wrapping_add(n))
+        .inspect(|seed| {
+            println!("E2E_SEED={seed} E2E_SEEDS=1 repeats what this run chooses");
+        })
 }
