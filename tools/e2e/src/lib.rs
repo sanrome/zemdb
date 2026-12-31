@@ -13,7 +13,6 @@ mod link;
 #[path = "../../../crates/storage/tests/common/oracle.rs"]
 mod oracle;
 mod process;
-#[allow(dead_code)]
 #[path = "../../../crates/storage/tests/common/rng.rs"]
 mod rng;
 mod verify;
@@ -25,6 +24,7 @@ pub use deployment::{Deployment, ADMIN_SECRET, AUTH_SECRET, ROOM};
 pub use device::{Answer, Ask, Device, Ends, Order, Reply, Setup, Tokens};
 pub use link::{Link, Rule, Way};
 pub use process::{alive, Memory, Process};
+pub use rng::Rng;
 pub use verify::{verify, Replica, Tables};
 pub use writes::{read_writes, Change, Registry, Write, Written, MARK};
 

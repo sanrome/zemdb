@@ -23,3 +23,42 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --release -- --ignored
+
+  # The long scenarios of the deployment, one at a time: every test of tools/e2e marked #[ignore].
+  # Each prints its seeds before it runs them; E2E_SEED and E2E_SEEDS repeat one in a local run.
+  e2e:
+    name: Long end-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: tools/e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tools/e2e
+      # As in the e2e job of ci.yml.
+      - name: Install Caddy
+        env:
+          VERSION: 2.11.9
+          SHA512: 0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/caddy.tar.gz" "https://github.com/caddyserver/caddy/releases/download/v$VERSION/caddy_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA512  $RUNNER_TEMP/caddy.tar.gz" | sha512sum --check --strict
+          tar -xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP" caddy
+          echo "CADDY_BIN=$RUNNER_TEMP/caddy" >> "$GITHUB_ENV"
+      - run: cargo build --release -p zemdb-server
+        working-directory: .
+      - run: cargo test --release --no-fail-fast -- --ignored --nocapture --test-threads=1
+        env:
+          ZEMDB_SERVER_BIN: ${{ github.workspace }}/target/release/zemdb-server
+      - uses: actions/upload-artifact@v4
+        if: failure() || cancelled()
+        with:
+          name: long-e2e
+          path: tools/e2e/target/e2e
+          if-no-files-found: ignore
