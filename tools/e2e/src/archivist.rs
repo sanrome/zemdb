@@ -6,6 +6,7 @@ use crate::{verify, Deployment, Device, Replica, Result, Tokens, Written, ROOM};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use zemdb_client::{
@@ -54,11 +55,15 @@ struct Recorder {
     url: String,
     http: reqwest::Client,
     log: Arc<Mutex<Log>>,
+    away: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl TransportClient for Recorder {
     async fn send(&self, message: &ClientMessage, token: &str) -> Result<Vec<u8>, TransportError> {
+        if self.away.load(Ordering::Relaxed) {
+            return Err(TransportError("The archivist is away".to_string()));
+        }
         let exchange = async {
             let request = self.http.post(format!("{}{}", self.url, endpoint(message)));
             let request = request.bearer_auth(token).body(encode_message(message)?);
@@ -80,17 +85,20 @@ pub struct Archivist {
     client: ZemdbClient,
     room: RoomHandle,
     log: Arc<Mutex<Log>>,
+    away: Arc<AtomicBool>,
 }
 
 impl Archivist {
     pub(crate) async fn open(url: String, dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let log = Arc::new(Mutex::new(Log(Ok(BTreeMap::new()))));
+        let away = Arc::new(AtomicBool::new(false));
         let http = reqwest::Client::builder().no_proxy().timeout(DEADLINE);
         let recorder = Recorder {
             url,
             http: http.build()?,
             log: Arc::clone(&log),
+            away: Arc::clone(&away),
         };
         let config = ClientConfig {
             heartbeat_interval: Duration::from_millis(100),
@@ -103,7 +111,19 @@ impl Archivist {
         let tokens = Tokens(AUTH_SECRET.to_string());
         let client = ZemdbClient::open(config, storage, metadata, recorder, tokens, None).await?;
         let room = client.room(RoomId::new(ROOM)?).await?;
-        Ok(Self { client, room, log })
+        Ok(Self {
+            client,
+            room,
+            log,
+            away,
+        })
+    }
+
+    /// Leaves it without its network, or gives it back, for less than its lease: the server keeps
+    /// for it what it lacks of the log, and asks a client that wrote after it for the snapshot of a
+    /// new one, and not the archivist.
+    pub fn away(&self, away: bool) {
+        self.away.store(away, Ordering::Relaxed);
     }
 
     /// The whole log up to `head`, which the server reached.
