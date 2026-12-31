@@ -137,7 +137,7 @@ Se clasifica con las severidades y los orígenes de `INVARIANTES.md` §1:
 | 3b | El cliente como proceso | 3a, DE5 | ✅ |
 | 3c | El archivista y la verificación del final | 3b, DE6 | ✅ |
 | 4 | Particiones, modo offline y caídas, con clientes nativos | 2, 3 | ✅ |
-| 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ⏳ |
+| 5 | Navegadores y nativos a la vez, en las mismas salas | 4 | ✅ |
 | 6 | Los límites: 16 MiB y bytes hostiles | 2, 3 | ✅ |
 | 6b | El cierre avisado de un pedido rechazado sin leer su cuerpo: los 502 que encontró el Lote 6 | 6, DE9 | ✅ |
 | 7 | Saturación: deltas masivos y retención; las versiones largas | 4 | ⏳ |
@@ -352,6 +352,43 @@ De las Bajas se corrigió, entre otras, que una conexión nueva con la red muda 
 Páginas de Chromium y de Firefox, con la app de referencia en TypeScript, y procesos nativos, en una misma sala. Votan todos a la vez; una página se recarga; una pestaña líder se cierra con escrituras de otra en vuelo; un nativo sube el snapshot que instala un navegador, y al revés. Las filas se comparan entre lenguajes.
 **Interacción a revisar:** los scripts de hoy de la app en TypeScript usan las rutas `/harness/...` de `tools/browser`; acá las contesta el arnés, detrás del mismo origen.
 
+**Hecho** (31 de Diciembre de 2026), en dos partes por su tamaño: **5a**, la pestaña como cliente, la votación de todos a la vez y la CI; **5b**, los demás escenarios.
+
+*Qué hay,* en `tools/e2e/`:
+
+5a:
+- `page/page.ts`: la app de referencia en TypeScript como cliente de los escenarios, compilada con Vite sobre el paquete. Caddy la sirve en `/page/`, bajo el origen del servidor.
+- `page/browser.mjs` y `src/browser.rs`: un navegador con Playwright; sus pestañas comparten el almacenamiento.
+- `src/bin/tab.rs`: el proceso de una pestaña. Habla como `client.rs`, así que es un `Device`, y `ending` y `verify` no la distinguen. Lleva el registro, que sobrevive a la página, y emite los tokens.
+- `Deployment::{create_room_of, browser, tab}` y `Device::reload`. El esquema de la sala se registra como `scenario`, sea el de `board` o el de la app.
+- El job `e2e` de la CI compila el paquete y la página, e instala Chromium y Firefox.
+
+5b:
+- Los cinco escenarios que faltaban, cada uno en los dos navegadores, y `Archivist::away`.
+
+*Tests agregados:* 13 (`tests/browsers.rs`): 3 en 5a y 10 en 5b. La sala usa el esquema de la app, con la columna de las marcas y las notas en claro. El de la votación se vio fallar contra una página que no escribe; los demás, con mutaciones.
+
+*Mutaciones:* 20, una por vez, cada una detectada, con un control sin mutar en verde. Una es del sistema: un paquete que repite una escritura incierta. Se corrieron antes de llevar el lote sobre los Lotes 4 y 6; después se repitieron los tests de `tools/e2e`, no las mutaciones.
+
+*La revisión de delta* no encontró nada Alto. Tres Medios, corregidos:
+- el escenario de la líder pasaba sin que la líder se cerrara, porque `write_timeout` también termina en `OutcomeUnknown`: ahora las pestañas esperan más que el test;
+- una pestaña podía conectarse antes de que el navegador escuchara (reproducido con la CPU saturada);
+- si el navegador terminaba, su motivo a veces se perdía.
+
+*Interacciones revisadas:*
+- **Las rutas `/harness/...`** no hacen falta: la página usa `app.ts`, no los scripts de los escenarios.
+- **HTTP/3:** `protocols h1 h2`; Caddy ya no lo anuncia.
+- **La página y la red:** enmudecer la red entre Caddy y el servidor deja las escrituras en vuelo, y la página carga igual.
+- **El archivista** puede ser el designado para subir el snapshot; `away` lo aparta.
+
+*Desvíos y límites:*
+- 5a pasa de las 300 líneas de producción (unas 500): la página, el proceso de la pestaña y la CI no se prueban por separado.
+- Se agregó una pestaña sin red, que queda `Offline`.
+- Matar una pestaña la cierra como lo hace una persona, con su `pagehide`; no es una caída del navegador.
+- Firefox no se probó en el entorno del lote, que bloquea su descarga: corrió por primera vez en la CI de la rama, donde los 13 tests pasaron con los dos navegadores y el job tardó 5 min 30 s.
+
+*Para los lotes que siguen:* una pestaña necesita el esquema de la app, no el de `board`; y mientras se recarga, solo puede tener escrituras en vuelo.
+
 ### Lote 6 · Los límites y los bytes hostiles
 - **El borde:** un frame de exactamente `MAX_FRAME_SIZE` pasa y uno con un byte más recibe 413, por HTTP/1.1 y HTTP/2, directo y a través de Caddy.
 - **Largos mentirosos:** un `Content-Length` mayor o menor que el cuerpo, un header de frame que declara más de lo que trae, cuerpos cortados y goteados.
@@ -445,4 +482,4 @@ El arreglo del defecto que encontró el Lote 6 (DE9: Media, preexistente; el due
 
 ## 7. Seguimiento
 
-**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, y el Lote 6, los límites, también, y el Lote 6b arregló los 502 que encontró el 6. **Lo que sigue:** los Lotes 5 y 7, que, como el 6, se hacen en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conserva su revisión, su visto bueno y su commit.
+**Avance:** el Lote 0 (este plan) cerró el 29 de Diciembre de 2026, con DE1 a DE9 adoptadas. El paso S1, hecho el mismo día, confirma DE3. El Lote 1, el arnés, el Lote 2, el proxy de las particiones, y el Lote 3, los clientes y las verificaciones, están hechos. El Lote 4, las particiones y las caídas, y el Lote 6, los límites, también, y el Lote 6b arregló los 502 que encontró el 6. El Lote 5, los navegadores y los nativos a la vez, también está hecho. **Lo que sigue:** el Lote 7, que, como el 5 y el 6, se hizo en paralelo a pedido del dueño del proyecto (30 de Diciembre de 2026); cada uno conservó su revisión, su visto bueno y su commit.

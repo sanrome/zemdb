@@ -10,11 +10,11 @@
 mod app;
 mod common;
 
-use common::{config, device};
+use common::{config, device, until};
 use std::time::Duration;
 use zemdb_client::{ClientConfig, ClientError, Row, Violation};
 use zemdb_core::{Schema, Value};
-use zemdb_e2e::{ending, Archivist, Browser, Deployment, Device, Ends, MARK};
+use zemdb_e2e::{ending, Archivist, Browser, Deployment, Device, Ends, Link, Rule, Way, MARK};
 
 const TAB: &str = env!("CARGO_BIN_EXE_tab");
 
@@ -164,6 +164,213 @@ async fn browsers_and_natives_that_vote_at_once_converge_on_the_log() {
     let err = ending.verify().unwrap_err().to_string();
     assert!(err.contains("beto-tab has other rows in votes"), "{err}");
     end(deployment, archivist, all, vec![one, other]).await;
+}
+
+/// Everything that the server answers waits, and what it is asked arrives. The proxy still gives
+/// the page.
+fn mute_the_server(network: &Link) {
+    network.set(Rule {
+        down: Way::Mute,
+        ..Rule::default()
+    });
+}
+
+/// The votes of `tab` in the first `rounds`, once the server gave them their sequences and while
+/// their confirmations wait.
+async fn votes_in_flight(
+    deployment: &Deployment,
+    network: &Link,
+    tab: &Device,
+    rounds: u8,
+) -> Vec<Ends> {
+    let head = deployment.head().await.unwrap();
+    mute_the_server(network);
+    let votes = (0..rounds).map(|round| vote(tab, round, "carla")).collect();
+    let all = head + u64::from(rounds);
+    until("the votes in the log", async || {
+        deployment.head().await.unwrap() == all
+    })
+    .await;
+    votes
+}
+
+/// Checks that `voter`, whose first vote is in the log and has no known end, has it all the same:
+/// the second is a duplicate. And that it goes on writing.
+async fn votes_once(voter: &Device, rounds: u8) {
+    for round in 0..rounds {
+        let again = vote(voter, round, "ana").await.unwrap();
+        assert_eq!(again, rejected(Violation::Duplicate));
+    }
+    vote(voter, rounds, "carla").await.unwrap().unwrap();
+}
+
+async fn a_page_reloads(browser: &str) {
+    let (deployment, network) = Deployment::start_apart("reload", &[]).await.unwrap();
+    let empty = serde_json::json!({});
+    deployment.create_room_of(ranking(), empty).await.unwrap();
+    let archivist = deployment.archivist().await.unwrap();
+    let browser = deployment.browser(browser).await.unwrap();
+    let ana = tab(&deployment, &browser, "ana", "ana").await;
+    let carla = device(&deployment, "carla", "carla").await;
+    play(&carla, &[&ana], 6).await;
+    let votes = votes_in_flight(&deployment, &network, &ana, 5).await;
+    let reload = ana.reload();
+    // The page that wrote is gone, and its replica stays.
+    for vote in votes {
+        assert_eq!(vote.await.unwrap(), Err(ClientError::OutcomeUnknown));
+    }
+    network.heal();
+    reload.await.unwrap().unwrap();
+    votes_once(&ana, 5).await;
+    // Without the server, the page still has its replica.
+    network.cut();
+    ana.reload().await.unwrap().unwrap();
+    assert!(!ana.status().await.unwrap().registered);
+    assert_eq!(ana.replica().await.unwrap().tables["votes"].len(), 6);
+    network.heal();
+    let devices = vec![ana, carla];
+    let ending = ending(&deployment, &archivist, &devices).await.unwrap();
+    ending.verify().unwrap();
+    assert_eq!(ending.replicas[0].tables["votes"].len(), 6);
+    end(deployment, archivist, devices, vec![browser]).await;
+}
+
+async fn a_leader_closes(browser: &str) {
+    let (deployment, network) = Deployment::start_apart("leader", &[]).await.unwrap();
+    let empty = serde_json::json!({});
+    deployment.create_room_of(ranking(), empty).await.unwrap();
+    let archivist = deployment.archivist().await.unwrap();
+    let browser = deployment.browser(browser).await.unwrap();
+    // The first tab that opens has the replica, and the second one reaches it through the first.
+    let mut leader = tab(&deployment, &browser, "ana-leads", "ana").await;
+    let follower = tab(&deployment, &browser, "ana-follows", "ana").await;
+    let carla = device(&deployment, "carla", "carla").await;
+    play(&carla, &[&leader], 6).await;
+    let votes = votes_in_flight(&deployment, &network, &follower, 5).await;
+    leader.kill().unwrap();
+    for vote in votes {
+        assert_eq!(vote.await.unwrap(), Err(ClientError::OutcomeUnknown));
+    }
+    network.heal();
+    votes_once(&follower, 5).await;
+    // The tab opens again, and now it follows.
+    leader.open().await.unwrap();
+    let again = vote(&leader, 5, "ana").await.unwrap();
+    assert_eq!(again, rejected(Violation::Duplicate));
+    let devices = vec![leader, follower, carla];
+    let ending = ending(&deployment, &archivist, &devices).await.unwrap();
+    ending.verify().unwrap();
+    assert_eq!(ending.replicas[1].tables["votes"].len(), 6);
+    end(deployment, archivist, devices, vec![browser]).await;
+}
+
+/// Ana's device gives the snapshot from which that of Beto, new, starts: one of them is a tab, and
+/// the other one a process.
+async fn a_snapshot_crosses(browser: &str, from_the_tab: bool) {
+    let deployment = Deployment::start("snapshot", &[]).await.unwrap();
+    let short = serde_json::json!({ "ram_max_ops": 5 });
+    deployment.create_room_of(ranking(), short).await.unwrap();
+    let archivist = deployment.archivist().await.unwrap();
+    let browser = deployment.browser(browser).await.unwrap();
+    let person = async |name: &str, in_a_tab: bool| match in_a_tab {
+        true => tab(&deployment, &browser, name, name).await,
+        false => device(&deployment, name, name).await,
+    };
+    let ana = person("ana", from_the_tab).await;
+    play(&ana, &[], 12).await;
+    until("the log is pruned", async || {
+        deployment.tail().await.unwrap() > 1
+    })
+    .await;
+    // With the archivist away, the server can only ask Ana, who writes the last operation.
+    archivist.away(true);
+    vote(&ana, 0, "ana").await.unwrap().unwrap();
+    let beto = person("beto", !from_the_tab).await;
+    beto.reaches(deployment.head().await.unwrap())
+        .await
+        .unwrap();
+    archivist.away(false);
+    let log = deployment.server.log().unwrap();
+    let asked: Vec<_> = (log.lines())
+        .filter(|line| line.contains("designated to upload a snapshot"))
+        .collect();
+    assert!(!asked.is_empty(), "{log}");
+    assert!(asked.iter().all(|line| line.contains("ana#")), "{asked:?}");
+    // Both decide on the rows of the snapshot.
+    join(&beto, "Beto").await;
+    vote(&beto, 0, "ana").await.unwrap().unwrap();
+    let title = Row::new()
+        .with("ranking_id", RANKING)
+        .with("round_id", round_id(99))
+        .with("title", "Round 3")
+        .with("notes", "Again");
+    let constraint = "rounds_title".to_string();
+    let taken = beto.insert("rounds", title).await.unwrap();
+    assert_eq!(taken, rejected(Violation::Unique { constraint }));
+    let devices = vec![ana, beto];
+    let ending = ending(&deployment, &archivist, &devices).await.unwrap();
+    ending.verify().unwrap();
+    assert_eq!(ending.replicas[1].tables["rounds"].len(), 12);
+    end(deployment, archivist, devices, vec![browser]).await;
+}
+
+async fn a_tab_loses_its_network(browser: &str) {
+    let deployment = Deployment::start("offline-tab", &[]).await.unwrap();
+    let empty = serde_json::json!({});
+    deployment.create_room_of(ranking(), empty).await.unwrap();
+    let archivist = deployment.archivist().await.unwrap();
+    let browser = deployment.browser(browser).await.unwrap();
+    let network = deployment.link().await.unwrap();
+    let url = deployment.url_through(&network);
+    let ana = deployment.tab(TAB, &browser, "ana", &url, config("ana"));
+    let ana = ana.await.unwrap();
+    let carla = device(&deployment, "carla", "carla").await;
+    play(&carla, &[&ana], 2).await;
+    ana.reaches(deployment.head().await.unwrap()).await.unwrap();
+    network.cut();
+    until("the tab without its network", async || {
+        let worker = ana.status().await.unwrap().worker.unwrap();
+        worker.connected == Some(false)
+    })
+    .await;
+    vote(&carla, 0, "ana").await.unwrap().unwrap();
+    let offline = vote(&ana, 0, "carla").await.unwrap();
+    assert!(matches!(offline, Err(ClientError::Offline(_))));
+    assert_eq!(ana.replica().await.unwrap().tables["votes"].len(), 0);
+    network.heal();
+    ana.reaches(deployment.head().await.unwrap()).await.unwrap();
+    vote(&ana, 0, "carla").await.unwrap().unwrap();
+    let devices = vec![ana, carla];
+    let ending = ending(&deployment, &archivist, &devices).await.unwrap();
+    ending.verify().unwrap();
+    assert_eq!(ending.log.len(), 7);
+    end(deployment, archivist, devices, vec![browser]).await;
+}
+
+/// The scenarios of a browser, in the first of [`browsers`] and in the second.
+macro_rules! in_each_browser {
+    ($($name:ident: $scenario:ident($($given:expr),*);)*) => {
+        mod first {
+            $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $name() {
+                super::$scenario(&super::browsers()[0], $($given),*).await;
+            })*
+        }
+        mod second {
+            $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $name() {
+                super::$scenario(&super::browsers()[1], $($given),*).await;
+            })*
+        }
+    };
+}
+
+in_each_browser! {
+    a_page_that_reloads_with_writes_in_flight_has_them_once: a_page_reloads();
+    a_tab_goes_on_when_its_leader_closes_with_its_writes_in_flight: a_leader_closes();
+    a_native_starts_from_the_snapshot_of_a_tab: a_snapshot_crosses(true);
+    a_tab_starts_from_the_snapshot_of_a_native: a_snapshot_crosses(false);
+    a_tab_without_its_network_reads_and_is_offline: a_tab_loses_its_network();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

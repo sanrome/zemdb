@@ -16,6 +16,18 @@ cd tools/e2e && cargo test
 
 The binary of the server is the one of `target/debug` of the root, or that of `ZEMDB_SERVER_BIN`: the tests do not build it, so build it again after a change of the server.
 
+The tests of the browsers also need Node 22, the Chromium and the Firefox of Playwright, and the page of the tabs, built over the package (`packages/zemdb/README.md`). Build it again after a change of the package, of the app or of the page: the tests only check that it is there. From the root of the repository:
+
+```bash
+cd packages/zemdb && npm ci && npm run build && npx playwright install chromium firefox
+```
+
+```bash
+cd packages/zemdb/example && npm ci && npx tsc -p ../../../tools/e2e/page && npx vite build ../../../tools/e2e/page
+```
+
+`E2E_BROWSERS` gives the two browsers, `chromium firefox` by default. A machine without Firefox runs them with `E2E_BROWSERS="chromium chromium"`.
+
 ## What there is
 
 - `src/process.rs`: a process with its log in a file, which does not outlive its test: it is killed when it is dropped, unless the process of the tests is itself killed. It does not inherit the environment, but for the `PATH` and little else. One that ends by itself, with an error or with a panic in its log fails the test, with the end of its log. It also tells the memory of the process: what it has now, its peak, and the most that it reserved.
@@ -27,6 +39,10 @@ The binary of the server is the one of `target/debug` of the root, or that of `Z
 - `src/archivist.rs`: the `Archivist`, a client in the process of the test that writes nothing and receives the whole log of the room, straight from the server, whatever happens to the other networks; and `ending`, which waits until every replica is by itself at the head of the server, and gives what `verify` checks.
 - `src/bin/client.rs` and `src/device.rs`: a client of a scenario, the facade over a replica on disk, in a process of its own, and the `Device` that gives it orders from the test, by its standard input, as many at once as the test wants. It can be killed and opened again on its directory, and its URL may be that of a network of its own (`Deployment::url_through`). One that fails in an order, or that never answers it, fails the test, with its log.
 - `src/bin/ranking.rs`: the reference app of the native SDK (`crates/client/examples/ranking`) as a client in a process of its own. Its devices follow the room with the events, and then a write has to reach a raw event stream: a heartbeat may hide from a replica an event that the proxy holds, and there it cannot.
+- `page/page.ts`: the reference app in TypeScript as a client of the scenarios, in a page that Caddy serves under the origin of the server. Its room has the schema of the app, with the marks.
+- `page/browser.mjs` and `src/browser.rs`: a `Browser`, driven with Playwright, whose tabs share their storage.
+- `src/bin/tab.rs`: the process of a tab, which takes the orders of a `Device` and passes them to its page. It keeps the registry of the writes, which outlives the page. Killed, its tab closes, as when a person closes it.
+- `tests/browsers.rs`: browsers and native clients in the same room.
 - `tests/harness.rs`, the harness itself, `tests/link.rs`, the network, in front of an echo server and in a deployment, `tests/clients.rs`, the clients, `tests/endings.rs`, their endings, verified against the log, `tests/faults.rs`, the scenarios where the network, the server or a client fails, `tests/verify.rs`, the verification, against logs and registries made up, and `tests/ranking.rs`, the scenarios of the app.
 - `tests/limits/`: the limits of the server, against a hostile member of a second room (`Deployment::create_another_room`) and whoever has no token, in HTTP/1.1 and HTTP/2, straight and through the proxy: the largest frame and the largest registration, and one byte more, bodies that lie about their length or never arrive, requests at random to every route, and bodies, responses and streams held on purpose. Meanwhile the clients of the other room write, and at the end they converge and the memory of the server (`Process::until_memory`) is under a bound that follows from its budgets. The seed is fixed, and a failure says it with the case and the request. A third test sends requests without a token whose bodies come after their heads, through the proxy, beside the requests of a member: every one gets its own answer, and none a 502 of the proxy.
 
